@@ -1,0 +1,25 @@
+[package]
+name = "rudis"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ahash = "0.8"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+parking_lot = "0.12"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+criterion = "0.5"
+
+[[bench]]
+name = "command_dispatch"
+harness = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
