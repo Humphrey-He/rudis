@@ -1,11 +1,6 @@
 use crate::protocol::{Frame, Parser, ProtocolError};
 use bytes::BytesMut;
-use std::{
-    io,
-    path::Path,
-    sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
-};
+use std::{io, path::Path, time::Duration};
 use thiserror::Error;
 use tokio::{
     fs::{File, OpenOptions},

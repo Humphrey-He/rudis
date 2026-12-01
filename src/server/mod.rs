@@ -1,4 +1,4 @@
-use crate::{protocol::Parser, CommandExecution, CommandExecutor};
+use crate::{protocol::Parser, CommandExecutor};
 use bytes::BytesMut;
 use std::{io, net::SocketAddr, sync::Arc};
 use tokio::{

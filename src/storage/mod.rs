@@ -853,7 +853,7 @@ impl ShardedDb {
             DataValue::Set(set) => Ok(set.contains(member)),
             _ => Err(StorageError::WrongType),
         })
-        .map(Option::unwrap_or(false))
+        .map(|value| value.unwrap_or(false))
     }
 
     fn read_live<T>(

@@ -36,7 +36,10 @@ impl Frame {
             }
             Self::BulkString(Some(value)) => {
                 dst.put_u8(b'$');
-                encode_unsigned(value.len(), dst);
+                encode_unsigned(
+                    u64::try_from(value.len()).expect("bulk string length must fit in u64"),
+                    dst,
+                );
                 dst.extend_from_slice(b"\r\n");
                 dst.extend_from_slice(value);
                 dst.extend_from_slice(b"\r\n");
@@ -44,7 +47,10 @@ impl Frame {
             Self::BulkString(None) => dst.extend_from_slice(b"$-1\r\n"),
             Self::Array(Some(values)) => {
                 dst.put_u8(b'*');
-                encode_unsigned(values.len(), dst);
+                encode_unsigned(
+                    u64::try_from(values.len()).expect("array length must fit in u64"),
+                    dst,
+                );
                 dst.extend_from_slice(b"\r\n");
                 for value in values {
                     value.encode(dst);
