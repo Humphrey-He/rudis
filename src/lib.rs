@@ -1,6 +1,9 @@
 use std::{future::Future, pin::Pin};
 
+#[cfg(feature = "admin-ui")]
+pub mod admin;
 pub mod cmd;
+pub mod metrics;
 pub mod persistence;
 pub mod protocol;
 pub mod server;

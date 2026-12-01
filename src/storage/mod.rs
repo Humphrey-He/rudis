@@ -14,6 +14,8 @@ const CLEANUP_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_SAMPLED_SHARDS: usize = 8;
 const EVICTION_SAMPLE_SIZE: usize = 5;
 const ENTRY_OVERHEAD_BYTES: usize = 64;
+const MAX_SCAN_RESULTS: usize = 200;
+const MAX_SCAN_BATCH: usize = 512;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum DbError {
@@ -52,6 +54,44 @@ pub enum DataValue {
     Hash(HashMap<Bytes, Bytes>),
     List(VecDeque<Bytes>),
     Set(HashSet<Bytes>),
+}
+
+impl DataValue {
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Self::String(_) => "string",
+            Self::Hash(_) => "hash",
+            Self::List(_) => "list",
+            Self::Set(_) => "set",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeySnapshot {
+    pub value: DataValue,
+    pub ttl_ms: i64,
+    pub size_bytes: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeySummary {
+    pub key: Bytes,
+    pub value_type: &'static str,
+    pub ttl_ms: i64,
+    pub size_bytes: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyScanPage {
+    pub keys: Vec<KeySummary>,
+    pub next_cursor: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShardSnapshot {
+    pub keys: usize,
+    pub memory_bytes: usize,
 }
 
 impl DataValue {
@@ -256,6 +296,150 @@ impl ShardedDb {
 
     pub fn shard_count(&self) -> usize {
         self.shards.len()
+    }
+
+    pub fn shard_snapshots(&self) -> Vec<ShardSnapshot> {
+        self.shards
+            .iter()
+            .map(|shard| {
+                let shard = shard.read();
+                ShardSnapshot {
+                    keys: shard.entries.len(),
+                    memory_bytes: shard.memory_usage,
+                }
+            })
+            .collect()
+    }
+
+    /// Scans keys from one shard at a time. The cursor packs the shard index
+    /// into its high 32 bits and the offset within that shard into its low 32 bits.
+    pub fn scan_keys(
+        &self,
+        cursor: u64,
+        pattern: Option<&[u8]>,
+        type_filter: Option<&str>,
+        limit: usize,
+    ) -> KeyScanPage {
+        let mut shard_index = usize::try_from(cursor >> 32).unwrap_or(usize::MAX);
+        let mut offset = usize::try_from(cursor as u32).unwrap_or(usize::MAX);
+        let limit = limit.clamp(1, MAX_SCAN_RESULTS);
+        let scan_budget = limit.saturating_mul(4).clamp(64, MAX_SCAN_BATCH);
+        let mut keys = Vec::with_capacity(limit);
+        let mut scanned = 0usize;
+        let now = Instant::now();
+
+        while shard_index < self.shards.len() {
+            let shard = self.shards[shard_index].read();
+            let shard_len = shard.entries.len();
+            if offset >= shard_len {
+                shard_index += 1;
+                offset = 0;
+                continue;
+            }
+            let mut visited = 0usize;
+            let batch_size = (shard_len - offset).min(scan_budget - scanned);
+
+            for (key, entry) in shard.entries.iter().skip(offset).take(batch_size) {
+                visited = visited.saturating_add(1);
+                scanned = scanned.saturating_add(1);
+                if entry.expires_at.is_some_and(|expires_at| expires_at <= now) {
+                    continue;
+                }
+                if pattern.is_some_and(|pattern| !glob_matches(pattern, key.as_ref())) {
+                    continue;
+                }
+                if type_filter.is_some_and(|type_filter| {
+                    !entry.value.type_name().eq_ignore_ascii_case(type_filter)
+                }) {
+                    continue;
+                }
+
+                keys.push(KeySummary {
+                    key: key.clone(),
+                    value_type: entry.value.type_name(),
+                    ttl_ms: remaining_ttl_millis(entry.expires_at),
+                    size_bytes: entry.estimated_bytes,
+                });
+
+                if keys.len() == limit {
+                    let next_offset = offset.saturating_add(visited);
+                    let next_cursor =
+                        scan_cursor_after(shard_index, next_offset, shard_len, self.shards.len());
+                    return KeyScanPage { keys, next_cursor };
+                }
+            }
+
+            if scanned >= scan_budget {
+                let next_offset = offset.saturating_add(visited);
+                let next_cursor =
+                    scan_cursor_after(shard_index, next_offset, shard_len, self.shards.len());
+                return KeyScanPage { keys, next_cursor };
+            }
+
+            shard_index += 1;
+            offset = 0;
+        }
+
+        KeyScanPage {
+            keys,
+            next_cursor: 0,
+        }
+    }
+
+    pub fn key_snapshot(&self, key: &Bytes) -> Option<KeySnapshot> {
+        let shard = &self.shards[self.shard_index(key.as_ref())];
+        {
+            let guard = shard.read();
+            if let Some(entry) = guard.entries.get(key) {
+                let now = Instant::now();
+                if entry.expires_at.is_none_or(|expires_at| expires_at > now) {
+                    return Some(KeySnapshot {
+                        value: entry.value.clone(),
+                        ttl_ms: remaining_ttl_millis(entry.expires_at),
+                        size_bytes: entry.estimated_bytes,
+                    });
+                }
+            } else {
+                return None;
+            }
+        }
+
+        shard.write().remove_if_expired(key, Instant::now());
+        None
+    }
+
+    pub fn set_value_with_ttl(
+        &self,
+        key: Bytes,
+        value: DataValue,
+        ttl: Option<Duration>,
+    ) -> Result<(), ExpirationError> {
+        let shard_index = self.shard_index(key.as_ref());
+        let mut shard = self.shards[shard_index].write();
+        let now = Instant::now();
+        let expires_at = ttl
+            .map(|ttl| now.checked_add(ttl).ok_or(ExpirationError::OutOfRange))
+            .transpose()?;
+        let expires_at_unix_ms = ttl
+            .map(|ttl| {
+                unix_time_ms()
+                    .checked_add(duration_millis(ttl)?)
+                    .ok_or(ExpirationError::OutOfRange)
+            })
+            .transpose()?;
+        let entry = Entry::new(
+            &key,
+            value,
+            expires_at,
+            expires_at_unix_ms,
+            self.next_access(),
+        );
+        shard.insert_entry(key, entry);
+        Ok(())
+    }
+
+    pub fn delete_key(&self, key: &Bytes) -> bool {
+        self.delete_many(std::slice::from_ref(key)) > 0
     }
 
     pub fn set_with_condition(
@@ -1046,6 +1230,58 @@ impl Default for ShardedDb {
     }
 }
 
+fn remaining_ttl_millis(expires_at: Option<Instant>) -> i64 {
+    let Some(expires_at) = expires_at else {
+        return -1;
+    };
+    i64::try_from(
+        expires_at
+            .saturating_duration_since(Instant::now())
+            .as_millis(),
+    )
+    .unwrap_or(i64::MAX)
+}
+
+fn scan_cursor_after(
+    shard_index: usize,
+    next_offset: usize,
+    shard_length: usize,
+    shard_count: usize,
+) -> u64 {
+    if next_offset >= shard_length {
+        if shard_index + 1 == shard_count {
+            0
+        } else {
+            ((shard_index + 1) as u64) << 32
+        }
+    } else {
+        ((shard_index as u64) << 32) | next_offset as u64
+    }
+}
+
+fn glob_matches(pattern: &[u8], value: &[u8]) -> bool {
+    let mut reachable = vec![false; value.len() + 1];
+    reachable[0] = true;
+
+    for token in pattern {
+        let mut next = vec![false; value.len() + 1];
+        if *token == b'*' {
+            next[0] = reachable[0];
+            for index in 1..=value.len() {
+                next[index] = reachable[index] || next[index - 1];
+            }
+        } else {
+            for index in 1..=value.len() {
+                next[index] =
+                    reachable[index - 1] && (*token == b'?' || *token == value[index - 1]);
+            }
+        }
+        reachable = next;
+    }
+
+    reachable[value.len()]
+}
+
 fn parse_integer(value: &[u8]) -> Result<i64, IncrementError> {
     std::str::from_utf8(value)
         .map_err(|_| IncrementError::NotInteger)?
@@ -1107,6 +1343,47 @@ mod tests {
             Err(DbError::InvalidShardCount(3))
         ));
         assert_eq!(ShardedDb::default().shard_count(), 64);
+    }
+
+    #[test]
+    fn scan_keys_pages_results_filters_patterns_and_reports_type_and_ttl() {
+        let db = ShardedDb::new(8).unwrap();
+        db.set_with_condition(
+            Bytes::from_static(b"user:one"),
+            Bytes::from_static(b"value"),
+            Some(Duration::from_secs(20)),
+            SetCondition::Always,
+        )
+        .unwrap();
+        db.set_value_with_ttl(
+            Bytes::from_static(b"user:two"),
+            super::DataValue::List(vec![Bytes::from_static(b"item")].into()),
+            None,
+        )
+        .unwrap();
+        db.set_with_condition(
+            Bytes::from_static(b"other"),
+            Bytes::from_static(b"ignored"),
+            None,
+            SetCondition::Always,
+        )
+        .unwrap();
+
+        let first = db.scan_keys(0, Some(b"user:*"), None, 1);
+        assert_eq!(first.keys.len(), 1);
+        assert_ne!(first.next_cursor, 0);
+        let second = db.scan_keys(first.next_cursor, Some(b"user:*"), None, 1);
+        assert_eq!(second.keys.len(), 1);
+        assert_eq!(second.next_cursor, 0);
+
+        let list = db.scan_keys(0, Some(b"user:*"), Some("list"), 10);
+        assert_eq!(list.keys.len(), 1);
+        assert_eq!(list.keys[0].value_type, "list");
+        assert_eq!(list.keys[0].ttl_ms, -1);
+
+        let snapshot = db.key_snapshot(&Bytes::from_static(b"user:one")).unwrap();
+        assert_eq!(snapshot.value.type_name(), "string");
+        assert!(snapshot.ttl_ms > 0);
     }
 
     #[test]

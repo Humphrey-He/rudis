@@ -1,3 +1,4 @@
+use crate::metrics::MetricsRegistry;
 use crate::persistence::AofWriterHandle;
 use crate::protocol::Frame;
 use crate::storage::{ExpirationError, IncrementError, SetCondition, ShardedDb, StorageError};
@@ -6,34 +7,93 @@ use bytes::Bytes;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 pub struct Dispatcher {
     database: Arc<ShardedDb>,
+    metrics: Arc<MetricsRegistry>,
     aof: Option<AofWriterHandle>,
     write_order: Arc<Mutex<()>>,
 }
 
 impl Dispatcher {
     pub fn new(database: Arc<ShardedDb>) -> Self {
+        let metrics = Arc::new(MetricsRegistry::new(database.shard_count()));
+        Self::with_metrics(database, metrics)
+    }
+
+    pub fn with_metrics(database: Arc<ShardedDb>, metrics: Arc<MetricsRegistry>) -> Self {
         Self {
             database,
+            metrics,
             aof: None,
             write_order: Arc::new(Mutex::new(())),
         }
     }
 
     pub fn with_aof(database: Arc<ShardedDb>, aof: AofWriterHandle) -> Self {
+        let metrics = Arc::new(MetricsRegistry::new(database.shard_count()));
+        Self::with_aof_and_metrics(database, aof, metrics)
+    }
+
+    pub fn with_aof_and_metrics(
+        database: Arc<ShardedDb>,
+        aof: AofWriterHandle,
+        metrics: Arc<MetricsRegistry>,
+    ) -> Self {
         Self {
             database,
+            metrics,
             aof: Some(aof),
             write_order: Arc::new(Mutex::new(())),
         }
     }
 
     pub fn execute_sync(&self, request: Frame) -> Frame {
-        self.dispatch(request)
+        self.execute_recorded(request)
+    }
+
+    fn execute_recorded(&self, request: Frame) -> Frame {
+        let started = Instant::now();
+        let command = request_command(&request).cloned();
+        let response = self.dispatch(request);
+        self.record_execution(command.as_deref(), &response, started.elapsed());
+        response
+    }
+
+    fn record_execution(&self, command: Option<&[u8]>, response: &Frame, elapsed: Duration) {
+        self.metrics
+            .record_command(command.unwrap_or_default(), elapsed);
+        let Some(command) = command else {
+            return;
+        };
+
+        let access =
+            if command.eq_ignore_ascii_case(b"GET") || command.eq_ignore_ascii_case(b"HGET") {
+                match response {
+                    Frame::BulkString(Some(_)) => Some((1, 0)),
+                    Frame::BulkString(None) => Some((0, 1)),
+                    _ => None,
+                }
+            } else if command.eq_ignore_ascii_case(b"MGET") {
+                match response {
+                    Frame::Array(Some(values)) => Some(values.iter().fold(
+                        (0, 0),
+                        |(hits, misses), value| match value {
+                            Frame::BulkString(Some(_)) => (hits + 1, misses),
+                            Frame::BulkString(None) => (hits, misses + 1),
+                            _ => (hits, misses),
+                        },
+                    )),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+        if let Some((hits, misses)) = access.filter(|(hits, misses)| hits + misses > 0) {
+            self.metrics.record_keyspace_access(hits, misses);
+        }
     }
 
     fn dispatch(&self, request: Frame) -> Frame {
@@ -578,16 +638,21 @@ impl Dispatcher {
         aof: AofWriterHandle,
         lock: impl Future<Output = OwnedMutexGuard<()>> + Send + 'a,
     ) -> Frame {
+        let started = Instant::now();
+        let command = request_command(&request).cloned();
         let _write_order = lock.await;
         let original = request.clone();
         let response = self.dispatch(request);
         let Some(record) = self.persistence_record(&original, &response) else {
+            self.record_execution(command.as_deref(), &response, started.elapsed());
             return response;
         };
-        match aof.append(&record).await {
+        let response = match aof.append(&record).await {
             Ok(()) => response,
             Err(aof_error) => error(&format!("MISCONF AOF write failed: {aof_error}")),
-        }
+        };
+        self.record_execution(command.as_deref(), &response, started.elapsed());
+        response
     }
 
     fn persistence_record(&self, request: &Frame, response: &Frame) -> Option<Frame> {
@@ -634,7 +699,7 @@ impl Dispatcher {
 impl CommandExecutor for Dispatcher {
     fn execute(&self, request: Frame) -> CommandExecution<'_> {
         let Some(aof) = self.aof.clone() else {
-            return CommandExecution::ready(self.dispatch(request));
+            return CommandExecution::ready(self.execute_recorded(request));
         };
         if is_write_command(&request) {
             let write_order = Arc::clone(&self.write_order);
@@ -645,7 +710,7 @@ impl CommandExecutor for Dispatcher {
                 };
             CommandExecution::pending(self.execute_with_aof(request, aof, lock))
         } else {
-            CommandExecution::ready(self.dispatch(request))
+            CommandExecution::ready(self.execute_recorded(request))
         }
     }
 }

@@ -1,4 +1,4 @@
-use crate::{protocol::Parser, CommandExecutor};
+use crate::{metrics::MetricsRegistry, protocol::Parser, CommandExecutor};
 use bytes::BytesMut;
 use std::{io, net::SocketAddr, sync::Arc};
 use tokio::{
@@ -20,10 +20,29 @@ pub async fn run(
     serve(listener, executor, shutdown).await
 }
 
+pub async fn run_with_metrics(
+    addr: SocketAddr,
+    executor: Arc<dyn CommandExecutor>,
+    shutdown: watch::Receiver<bool>,
+    metrics: Arc<MetricsRegistry>,
+) -> io::Result<()> {
+    let listener = TcpListener::bind(addr).await?;
+    serve_with_metrics(listener, executor, shutdown, Some(metrics)).await
+}
+
 async fn serve(
     listener: TcpListener,
     executor: Arc<dyn CommandExecutor>,
+    shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    serve_with_metrics(listener, executor, shutdown, None).await
+}
+
+async fn serve_with_metrics(
+    listener: TcpListener,
+    executor: Arc<dyn CommandExecutor>,
     mut shutdown: watch::Receiver<bool>,
+    metrics: Option<Arc<MetricsRegistry>>,
 ) -> io::Result<()> {
     let mut connections = JoinSet::new();
     let mut is_shutting_down = *shutdown.borrow_and_update();
@@ -41,6 +60,7 @@ async fn serve(
                     stream,
                     Arc::clone(&executor),
                     shutdown.clone(),
+                    metrics.clone(),
                 ));
             }
             completed = connections.join_next(), if !connections.is_empty() => {
@@ -65,7 +85,9 @@ async fn handle_connection(
     mut stream: TcpStream,
     executor: Arc<dyn CommandExecutor>,
     mut shutdown: watch::Receiver<bool>,
+    metrics: Option<Arc<MetricsRegistry>>,
 ) -> io::Result<()> {
+    let _connection = metrics.map(ActiveConnectionGuard::new);
     stream.set_nodelay(true)?;
     let mut input = BytesMut::with_capacity(READ_BUFFER_CAPACITY);
     let mut output = BytesMut::with_capacity(WRITE_BUFFER_CAPACITY);
@@ -106,6 +128,21 @@ async fn handle_connection(
             }
             output.clear();
         }
+    }
+}
+
+struct ActiveConnectionGuard(Arc<MetricsRegistry>);
+
+impl ActiveConnectionGuard {
+    fn new(metrics: Arc<MetricsRegistry>) -> Self {
+        metrics.connection_opened();
+        Self(metrics)
+    }
+}
+
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        self.0.connection_closed();
     }
 }
 

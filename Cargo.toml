@@ -8,9 +8,17 @@ ahash = "0.8"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 parking_lot = "0.12"
+axum = { version = "0.8", features = ["json", "query"], optional = true }
+rust-embed = { version = "8", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
+
+[features]
+default = ["admin-ui"]
+admin-ui = ["dep:axum", "dep:rust-embed", "dep:serde", "dep:serde_json"]
 
 [dev-dependencies]
 criterion = "0.5"

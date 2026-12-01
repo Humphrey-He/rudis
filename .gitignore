@@ -1,1 +1,7 @@
 /target/
+/web/node_modules/
+/web/dist/
+/web/*.tsbuildinfo
+/.npm-cache/
+/.npm-logs/
+/.cargo-home/

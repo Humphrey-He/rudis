@@ -8,6 +8,7 @@ use std::{
 use clap::{Parser, ValueEnum};
 use rudis::{
     cmd::Dispatcher,
+    metrics::MetricsRegistry,
     persistence::{self, AofWriter, AppendFsync},
     server,
     storage::ShardedDb,
@@ -43,6 +44,11 @@ struct Args {
 
     #[arg(long, default_value_t = 8192)]
     aof_queue_capacity: usize,
+
+    /// HTTP address for the built-in administration panel.
+    #[cfg(feature = "admin-ui")]
+    #[arg(long, default_value = "127.0.0.1:8080")]
+    admin_addr: SocketAddr,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -91,14 +97,45 @@ async fn main() -> Result<(), Box<dyn Error>> {
         (None, None)
     };
 
+    let metrics = Arc::new(MetricsRegistry::new(args.shards));
+    let aof_enabled = aof_handle.is_some();
     let dispatcher = Arc::new(match aof_handle {
-        Some(aof) => Dispatcher::with_aof(Arc::clone(&db), aof),
-        None => Dispatcher::new(Arc::clone(&db)),
+        Some(aof) => Dispatcher::with_aof_and_metrics(Arc::clone(&db), aof, Arc::clone(&metrics)),
+        None => Dispatcher::with_metrics(Arc::clone(&db), Arc::clone(&metrics)),
     });
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let cleanup_task = tokio::spawn(db.run_expiry_cleanup(shutdown_rx.clone()));
-    let mut server_task = tokio::spawn(server::run(addr, dispatcher.clone(), shutdown_rx));
+    let mut server_task = {
+        let dispatcher = Arc::clone(&dispatcher);
+        let metrics = Arc::clone(&metrics);
+        let server_shutdown = shutdown_rx.clone();
+        #[cfg(feature = "admin-ui")]
+        let admin_shutdown = shutdown_rx.clone();
+        #[cfg(feature = "admin-ui")]
+        let admin_state = rudis::admin::AdminState::new(
+            Arc::clone(&db),
+            Arc::clone(&dispatcher),
+            Arc::clone(&metrics),
+            aof_enabled,
+        );
+
+        tokio::spawn(async move {
+            #[cfg(feature = "admin-ui")]
+            {
+                tokio::select! {
+                    result = server::run_with_metrics(addr, dispatcher, server_shutdown, metrics) => result,
+                    result = rudis::admin::run(args.admin_addr, admin_state, admin_shutdown) => result,
+                }
+            }
+
+            #[cfg(not(feature = "admin-ui"))]
+            {
+                let _ = aof_enabled;
+                server::run_with_metrics(addr, dispatcher, server_shutdown, metrics).await
+            }
+        })
+    };
 
     let server_result = tokio::select! {
         result = &mut server_task => result?,
