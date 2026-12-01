@@ -105,7 +105,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     });
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let cleanup_task = tokio::spawn(db.run_expiry_cleanup(shutdown_rx.clone()));
+    let cleanup_task = tokio::spawn(Arc::clone(&db).run_expiry_cleanup(shutdown_rx.clone()));
     let mut server_task = {
         let dispatcher = Arc::clone(&dispatcher);
         let metrics = Arc::clone(&metrics);

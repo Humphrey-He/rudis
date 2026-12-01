@@ -780,7 +780,6 @@ mod tests {
             tokenize_command("SET message \"hello world\" tail\\ value")
                 .unwrap()
                 .into_iter()
-                .map(String::from)
                 .collect::<Vec<_>>(),
             ["SET", "message", "hello world", "tail value"]
         );
