@@ -17,7 +17,10 @@
 | **Orchestrator（主控）** | `Cargo.toml`, `src/main.rs`, `src/lib.rs`, `docs/` | 需求拆解、公共类型/错误定义、任务派发、PR/代码审查、集成与汇报 |
 | **NetProto-Agent（网络与协议）** | `src/protocol/`, `src/server/` | RESP2/3 零拷贝流式解析、TCP 连接管理、Pipeline 批量读写、优雅停机 |
 | **Engine-Agent（存储与命令）** | `src/storage/`, `src/cmd/`, `src/persistence/` | 分片存储引擎、数据结构、过期与淘汰策略、命令分发、异步 AOF 持久化 |
-| **QA-Bench-Agent（测试与压测）** | `tests/`, `benches/` | 边界单测、并发竞态测试、`clippy` 静态检查、`redis-benchmark` 压测与性能剖析 |
+| **WebUI-Agent（管理面板）** | `web/`, `src/admin/`, `src/metrics/` | 管理面板、管理 API、低开销指标采集与展示 |
+| **QA-Bench-Agent（测试与压测）** | `tests/`, `benches/`, `.github/workflows/` | 边界单测、并发竞态测试、CI 门禁、前端构建、`clippy` 静态检查、`redis-benchmark` 压测与性能剖析 |
+
+管理面板需要修改命令、存储或网络模块时，由主控定义接口并交由对应模块 Agent 修改，避免跨目录直接改动。
 
 ---
 
@@ -27,6 +30,7 @@
 3. **Pipeline 原生支持**：网络层必须批量读取并解析缓冲区内所有完整帧，执行完毕后一次性 `flush` 响应。
 4. **错误处理规范**：使用 `thiserror`。业务/命令错误返回 RESP Error 帧且不断开连接；仅协议破坏或 IO 异常时断开连接。
 5. **代码门禁**：任何子任务提交前必须通过 `cargo test` 和 `cargo clippy -- -D warnings`。
+6. **管理面板构建**：Rust 编译会嵌入 `web/dist/`，执行 Rust 构建与测试前必须在 `web/` 目录运行 `npm ci` 和 `npm run build`。
 
 ---
 
@@ -48,6 +52,7 @@
 
 ### Step 3：质量门禁（QA-Bench-Agent 介入）
 - 开发类子 Agent 完成后，主控调度 `QA-Bench-Agent` 补充集成测试/边界测试，并运行：
+  - 在 `web/` 目录运行 `npm ci` 和 `npm run build`
   - `cargo test --all-targets`
   - `cargo clippy --all-targets -- -D warnings`
   - 若涉及热路径改动，补充 `criterion` 微基准或 `redis-benchmark` 对比数据。
@@ -67,6 +72,7 @@
 ### 1. 本轮交付
 - **[NetProto-Agent]**：一句话说明完成了什么
 - **[Engine-Agent]**：一句话说明完成了什么
+- **[WebUI-Agent]**：一句话说明管理面板与 API 的交付情况
 - **[QA-Bench-Agent]**：测试通过情况（如：单测 42/42 通过，clippy 0 warning）
 
 ### 2. 性能 / 质量指标（如有）
