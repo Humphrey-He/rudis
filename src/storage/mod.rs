@@ -1369,9 +1369,18 @@ mod tests {
         let first = db.scan_keys(0, Some(b"user:*"), None, 1);
         assert_eq!(first.keys.len(), 1);
         assert_ne!(first.next_cursor, 0);
-        let second = db.scan_keys(first.next_cursor, Some(b"user:*"), None, 1);
-        assert_eq!(second.keys.len(), 1);
-        assert_eq!(second.next_cursor, 0);
+        let mut matched_keys = first.keys;
+        let mut cursor = first.next_cursor;
+        for _ in 0..=db.shard_count() {
+            if cursor == 0 {
+                break;
+            }
+            let page = db.scan_keys(cursor, Some(b"user:*"), None, 1);
+            matched_keys.extend(page.keys);
+            cursor = page.next_cursor;
+        }
+        assert_eq!(cursor, 0, "scan cursor should reach the end");
+        assert_eq!(matched_keys.len(), 2);
 
         let list = db.scan_keys(0, Some(b"user:*"), Some("list"), 10);
         assert_eq!(list.keys.len(), 1);
