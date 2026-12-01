@@ -937,6 +937,14 @@ mod tests {
             dispatcher.execute_sync(command(&[b"DECR", b"key"])),
             Frame::Integer(0)
         ));
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"INCR", b"key"])),
+            Frame::Integer(1)
+        );
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"SET", b"key", b"not-an-integer"])),
+            Frame::SimpleString(Bytes::from_static(b"OK"))
+        );
         assert!(matches!(
             dispatcher.execute_sync(command(&[b"INCR", b"key"])),
             Frame::Error(_)

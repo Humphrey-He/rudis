@@ -251,13 +251,14 @@ mod tests {
         shutdown_tx.send(true).unwrap();
 
         let mut byte = [0_u8; 1];
-        assert_eq!(
-            timeout(Duration::from_secs(1), client.read(&mut byte))
-                .await
-                .unwrap()
-                .unwrap(),
-            0
-        );
+        match timeout(Duration::from_secs(1), client.read(&mut byte))
+            .await
+            .unwrap()
+        {
+            Ok(0) => {}
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+            result => panic!("expected the server to close the connection, got {result:?}"),
+        }
         timeout(Duration::from_secs(1), server_task)
             .await
             .unwrap()

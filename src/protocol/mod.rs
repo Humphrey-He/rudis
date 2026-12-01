@@ -403,7 +403,7 @@ mod tests {
         for (bytes, expected) in [
             (&b"?bad\r\n"[..], ProtocolError::UnknownType(b'?')),
             (&b":x\r\n"[..], ProtocolError::InvalidInteger),
-            (&b"$2\r\nx!\r\n"[..], ProtocolError::MissingBulkTerminator),
+            (&b"$2\r\nx!xx"[..], ProtocolError::MissingBulkTerminator),
             (&b"*-2\r\n"[..], ProtocolError::InvalidInteger),
             (&b"+bad\n"[..], ProtocolError::InvalidLineEnding),
         ] {
