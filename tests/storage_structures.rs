@@ -177,7 +177,7 @@ fn per_shard_memory_limit_evicts_the_least_recently_used_sampled_key() {
 
 #[tokio::test]
 async fn background_expiry_cleanup_reclaims_memory() {
-    let db = std::sync::Arc::new(ShardedDb::new(64).expect("valid shard count"));
+    let db = std::sync::Arc::new(ShardedDb::new(1).expect("valid shard count"));
     assert!(db
         .set_with_condition(
             bytes(b"short-lived"),
