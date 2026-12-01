@@ -1,0 +1,1677 @@
+use ahash::RandomState;
+use bytes::Bytes;
+use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, Hash, Hasher};
+use std::mem::size_of;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use thiserror::Error;
+use tokio::sync::watch;
+
+const DEFAULT_SHARD_COUNT: usize = 64;
+const CLEANUP_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_SAMPLED_SHARDS: usize = 8;
+const EVICTION_SAMPLE_SIZE: usize = 5;
+const ENTRY_OVERHEAD_BYTES: usize = 64;
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum DbError {
+    #[error("shard count must be a non-zero power of two, got {0}")]
+    InvalidShardCount(usize),
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ExpirationError {
+    #[error("expiration duration exceeds the supported range")]
+    OutOfRange,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum StorageError {
+    #[error("WRONGTYPE Operation against a key holding the wrong kind of value")]
+    WrongType,
+    #[error("value is not a valid integer")]
+    NotInteger,
+    #[error("integer operation would overflow")]
+    Overflow,
+}
+
+pub type IncrementError = StorageError;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetCondition {
+    Always,
+    IfAbsent,
+    IfPresent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DataValue {
+    String(Bytes),
+    Hash(HashMap<Bytes, Bytes>),
+    List(VecDeque<Bytes>),
+    Set(HashSet<Bytes>),
+}
+
+impl DataValue {
+    fn estimated_bytes(&self) -> usize {
+        match self {
+            Self::String(value) => value.len(),
+            Self::Hash(fields) => {
+                fields
+                    .iter()
+                    .fold(ENTRY_OVERHEAD_BYTES, |total, (field, value)| {
+                        total
+                            .saturating_add(field.len())
+                            .saturating_add(value.len())
+                            .saturating_add(size_of::<Bytes>() * 2)
+                            .saturating_add(16)
+                    })
+            }
+            Self::List(values) => values.iter().fold(ENTRY_OVERHEAD_BYTES, |total, value| {
+                total
+                    .saturating_add(value.len())
+                    .saturating_add(size_of::<Bytes>())
+            }),
+            Self::Set(members) => members.iter().fold(ENTRY_OVERHEAD_BYTES, |total, member| {
+                total
+                    .saturating_add(member.len())
+                    .saturating_add(size_of::<Bytes>())
+                    .saturating_add(16)
+            }),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Entry {
+    pub value: DataValue,
+    pub expires_at: Option<Instant>,
+    pub expires_at_unix_ms: Option<u64>,
+    estimated_bytes: usize,
+    last_access: AtomicU64,
+}
+
+impl Entry {
+    fn new(
+        key: &Bytes,
+        value: DataValue,
+        expires_at: Option<Instant>,
+        expires_at_unix_ms: Option<u64>,
+        last_access: u64,
+    ) -> Self {
+        let estimated_bytes = ENTRY_OVERHEAD_BYTES
+            .saturating_add(key.len())
+            .saturating_add(value.estimated_bytes());
+        Self {
+            value,
+            expires_at,
+            expires_at_unix_ms,
+            estimated_bytes,
+            last_access: AtomicU64::new(last_access),
+        }
+    }
+
+    fn recalculate_bytes(&mut self, key: &Bytes) {
+        self.estimated_bytes = ENTRY_OVERHEAD_BYTES
+            .saturating_add(key.len())
+            .saturating_add(self.value.estimated_bytes());
+    }
+}
+
+type EntryMap = HashMap<Bytes, Entry, RandomState>;
+
+struct Shard {
+    entries: EntryMap,
+    memory_usage: usize,
+    memory_limit: Option<usize>,
+}
+
+impl Shard {
+    fn new(hash_builder: RandomState, memory_limit: Option<usize>) -> Self {
+        Self {
+            entries: HashMap::with_hasher(hash_builder),
+            memory_usage: 0,
+            memory_limit,
+        }
+    }
+
+    fn remove_if_expired(&mut self, key: &Bytes, now: Instant) -> bool {
+        let expired = self
+            .entries
+            .get(key)
+            .and_then(|entry| entry.expires_at)
+            .is_some_and(|expires_at| expires_at <= now);
+        if expired {
+            self.remove_entry(key);
+        }
+        expired
+    }
+
+    fn remove_entry(&mut self, key: &Bytes) -> Option<Entry> {
+        let entry = self.entries.remove(key)?;
+        self.memory_usage = self.memory_usage.saturating_sub(entry.estimated_bytes);
+        Some(entry)
+    }
+
+    fn insert_entry(&mut self, key: Bytes, entry: Entry) {
+        self.remove_entry(&key);
+        self.make_room(entry.estimated_bytes);
+        self.memory_usage = self.memory_usage.saturating_add(entry.estimated_bytes);
+        self.entries.insert(key, entry);
+        self.enforce_limit();
+    }
+
+    fn make_room(&mut self, additional_bytes: usize) {
+        let Some(memory_limit) = self.memory_limit else {
+            return;
+        };
+
+        while self.memory_usage.saturating_add(additional_bytes) > memory_limit {
+            if !self.evict_lru_sample() {
+                break;
+            }
+        }
+    }
+
+    fn enforce_limit(&mut self) {
+        let Some(memory_limit) = self.memory_limit else {
+            return;
+        };
+        while self.memory_usage > memory_limit {
+            if !self.evict_lru_sample() {
+                break;
+            }
+        }
+    }
+
+    fn evict_lru_sample(&mut self) -> bool {
+        let oldest_key = self
+            .entries
+            .iter()
+            .take(EVICTION_SAMPLE_SIZE)
+            .min_by_key(|(_, entry)| entry.last_access.load(Ordering::Relaxed))
+            .map(|(key, _)| key.clone());
+
+        oldest_key.and_then(|key| self.remove_entry(&key)).is_some()
+    }
+
+    fn clean_expired(&mut self, now: Instant) {
+        let mut removed_bytes = 0usize;
+        self.entries.retain(|_, entry| {
+            let keep = entry.expires_at.is_none_or(|expires_at| expires_at > now);
+            if !keep {
+                removed_bytes = removed_bytes.saturating_add(entry.estimated_bytes);
+            }
+            keep
+        });
+        self.memory_usage = self.memory_usage.saturating_sub(removed_bytes);
+    }
+}
+
+pub struct ShardedDb {
+    shards: Vec<RwLock<Shard>>,
+    hash_builder: RandomState,
+    cleanup_sequence: AtomicU64,
+    access_sequence: AtomicU64,
+}
+
+impl ShardedDb {
+    pub fn new(shard_count: usize) -> Result<Self, DbError> {
+        Self::with_maxmemory(shard_count, None)
+    }
+
+    pub fn with_maxmemory(
+        shard_count: usize,
+        max_memory_bytes: Option<usize>,
+    ) -> Result<Self, DbError> {
+        if shard_count == 0 || !shard_count.is_power_of_two() {
+            return Err(DbError::InvalidShardCount(shard_count));
+        }
+
+        let hash_builder = RandomState::new();
+        let shards = (0..shard_count)
+            .map(|index| {
+                let memory_limit = max_memory_bytes
+                    .map(|limit| limit / shard_count + usize::from(index < limit % shard_count));
+                RwLock::new(Shard::new(hash_builder.clone(), memory_limit))
+            })
+            .collect();
+
+        Ok(Self {
+            shards,
+            hash_builder,
+            cleanup_sequence: AtomicU64::new(0),
+            access_sequence: AtomicU64::new(0),
+        })
+    }
+
+    pub fn memory_usage(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| shard.read().memory_usage)
+            .fold(0usize, usize::saturating_add)
+    }
+
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+
+    pub fn set_with_condition(
+        &self,
+        key: Bytes,
+        value: Bytes,
+        expiration: Option<Duration>,
+        condition: SetCondition,
+    ) -> Result<bool, ExpirationError> {
+        let shard_index = self.shard_index(key.as_ref());
+        let mut shard = self.shards[shard_index].write();
+        let now = Instant::now();
+        shard.remove_if_expired(&key, now);
+
+        let expires_at = match expiration {
+            Some(duration) => Some(
+                now.checked_add(duration)
+                    .ok_or(ExpirationError::OutOfRange)?,
+            ),
+            None => None,
+        };
+        let expires_at_unix_ms = match expiration {
+            Some(duration) => Some(
+                unix_time_ms()
+                    .checked_add(duration_millis(duration)?)
+                    .ok_or(ExpirationError::OutOfRange)?,
+            ),
+            None => None,
+        };
+
+        let exists = shard.entries.contains_key(&key);
+        if (condition == SetCondition::IfAbsent && exists)
+            || (condition == SetCondition::IfPresent && !exists)
+        {
+            return Ok(false);
+        }
+
+        let entry = Entry::new(
+            &key,
+            DataValue::String(value),
+            expires_at,
+            expires_at_unix_ms,
+            self.next_access(),
+        );
+        shard.insert_entry(key, entry);
+        Ok(true)
+    }
+
+    pub fn set_with_condition_at_unix_ms(
+        &self,
+        key: Bytes,
+        value: Bytes,
+        timestamp_ms: u64,
+        condition: SetCondition,
+    ) -> Result<bool, ExpirationError> {
+        let shard_index = self.shard_index(key.as_ref());
+        let mut shard = self.shards[shard_index].write();
+        let now = Instant::now();
+        shard.remove_if_expired(&key, now);
+
+        let exists = shard.entries.contains_key(&key);
+        if (condition == SetCondition::IfAbsent && exists)
+            || (condition == SetCondition::IfPresent && !exists)
+        {
+            return Ok(false);
+        }
+
+        let now_unix_ms = unix_time_ms();
+        if timestamp_ms <= now_unix_ms {
+            shard.remove_entry(&key);
+            return Ok(true);
+        }
+        let duration = Duration::from_millis(timestamp_ms - now_unix_ms);
+        let expires_at = now
+            .checked_add(duration)
+            .ok_or(ExpirationError::OutOfRange)?;
+        let entry = Entry::new(
+            &key,
+            DataValue::String(value),
+            Some(expires_at),
+            Some(timestamp_ms),
+            self.next_access(),
+        );
+        shard.insert_entry(key, entry);
+        Ok(true)
+    }
+
+    pub fn get(&self, key: &Bytes) -> Result<Option<Bytes>, StorageError> {
+        let shard = &self.shards[self.shard_index(key.as_ref())];
+
+        {
+            let guard = shard.read();
+            let now = Instant::now();
+            let Some(entry) = guard.entries.get(key) else {
+                return Ok(None);
+            };
+            if entry.expires_at.is_none_or(|expires_at| expires_at > now) {
+                entry
+                    .last_access
+                    .store(self.next_access(), Ordering::Relaxed);
+                return match &entry.value {
+                    DataValue::String(value) => Ok(Some(value.clone())),
+                    _ => Err(StorageError::WrongType),
+                };
+            }
+        }
+
+        let mut guard = shard.write();
+        let now = Instant::now();
+        guard.remove_if_expired(key, now);
+        Ok(None)
+    }
+
+    pub fn delete_many(&self, keys: &[Bytes]) -> usize {
+        if keys.is_empty() {
+            return 0;
+        }
+
+        let shard_indexes = self.shard_indexes(keys);
+        let mut lock_order = shard_indexes.clone();
+        lock_order.sort_unstable();
+        lock_order.dedup();
+        let mut guards = self.write_shards(&lock_order);
+        let now = Instant::now();
+        let mut deleted = 0;
+
+        for (key, shard_index) in keys.iter().zip(shard_indexes) {
+            let guard_index = lock_order
+                .binary_search(&shard_index)
+                .expect("every selected shard is locked");
+            let shard = &mut guards[guard_index];
+            shard.remove_if_expired(key, now);
+            if shard.remove_entry(key).is_some() {
+                deleted += 1;
+            }
+        }
+        deleted
+    }
+
+    pub fn exists_many(&self, keys: &[Bytes]) -> usize {
+        if keys.is_empty() {
+            return 0;
+        }
+
+        let shard_indexes = self.shard_indexes(keys);
+        let mut lock_order = shard_indexes.clone();
+        lock_order.sort_unstable();
+        lock_order.dedup();
+        let mut guards = self.write_shards(&lock_order);
+        let now = Instant::now();
+        let mut found = 0;
+
+        for (key, shard_index) in keys.iter().zip(shard_indexes) {
+            let guard_index = lock_order
+                .binary_search(&shard_index)
+                .expect("every selected shard is locked");
+            let shard = &mut guards[guard_index];
+            shard.remove_if_expired(key, now);
+            if let Some(entry) = shard.entries.get(key) {
+                entry
+                    .last_access
+                    .store(self.next_access(), Ordering::Relaxed);
+                found += 1;
+            }
+        }
+        found
+    }
+
+    pub fn mget(&self, keys: &[Bytes]) -> Vec<Option<Bytes>> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+
+        let shard_indexes = self.shard_indexes(keys);
+        let mut lock_order = shard_indexes.clone();
+        lock_order.sort_unstable();
+        lock_order.dedup();
+        let read_guards = self.read_shards(&lock_order);
+        let now = Instant::now();
+        let found_expired = keys.iter().zip(&shard_indexes).any(|(key, shard_index)| {
+            let guard_index = lock_order
+                .binary_search(shard_index)
+                .expect("every selected shard is locked");
+            read_guards[guard_index]
+                .entries
+                .get(key)
+                .and_then(|entry| entry.expires_at)
+                .is_some_and(|expires_at| expires_at <= now)
+        });
+
+        if !found_expired {
+            let mut values = Vec::with_capacity(keys.len());
+            for (key, shard_index) in keys.iter().zip(&shard_indexes) {
+                let guard_index = lock_order
+                    .binary_search(shard_index)
+                    .expect("every selected shard is locked");
+                let Some(entry) = read_guards[guard_index].entries.get(key) else {
+                    values.push(None);
+                    continue;
+                };
+                entry
+                    .last_access
+                    .store(self.next_access(), Ordering::Relaxed);
+                match &entry.value {
+                    DataValue::String(value) => values.push(Some(value.clone())),
+                    _ => values.push(None),
+                }
+            }
+            return values;
+        }
+        drop(read_guards);
+
+        let mut write_guards = self.write_shards(&lock_order);
+        let now = Instant::now();
+        let mut values = Vec::with_capacity(keys.len());
+        for (key, shard_index) in keys.iter().zip(shard_indexes) {
+            let guard_index = lock_order
+                .binary_search(&shard_index)
+                .expect("every selected shard is locked");
+            let shard = &mut write_guards[guard_index];
+            shard.remove_if_expired(key, now);
+            let Some(entry) = shard.entries.get(key) else {
+                values.push(None);
+                continue;
+            };
+            entry
+                .last_access
+                .store(self.next_access(), Ordering::Relaxed);
+            match &entry.value {
+                DataValue::String(value) => values.push(Some(value.clone())),
+                _ => values.push(None),
+            }
+        }
+        values
+    }
+
+    pub fn mset(&self, pairs: Vec<(Bytes, Bytes)>) {
+        if pairs.is_empty() {
+            return;
+        }
+
+        let shard_indexes = pairs
+            .iter()
+            .map(|(key, _)| self.shard_index(key.as_ref()))
+            .collect::<Vec<_>>();
+        let mut lock_order = shard_indexes.clone();
+        lock_order.sort_unstable();
+        lock_order.dedup();
+        let mut guards = self.write_shards(&lock_order);
+
+        for ((key, value), shard_index) in pairs.into_iter().zip(shard_indexes) {
+            let guard_index = lock_order
+                .binary_search(&shard_index)
+                .expect("every selected shard is locked");
+            let entry = Entry::new(
+                &key,
+                DataValue::String(value),
+                None,
+                None,
+                self.next_access(),
+            );
+            guards[guard_index].insert_entry(key, entry);
+        }
+    }
+
+    pub fn hset(&self, key: Bytes, fields: Vec<(Bytes, Bytes)>) -> Result<usize, StorageError> {
+        let shard_index = self.shard_index(key.as_ref());
+        let mut shard = self.shards[shard_index].write();
+        let now = Instant::now();
+        shard.remove_if_expired(&key, now);
+
+        if let Some(entry) = shard.entries.get(&key) {
+            entry
+                .last_access
+                .store(self.next_access(), Ordering::Relaxed);
+            if !matches!(&entry.value, DataValue::Hash(_)) {
+                return Err(StorageError::WrongType);
+            }
+        }
+        if fields.is_empty() {
+            return Ok(0);
+        }
+
+        let mut entry = shard.remove_entry(&key).unwrap_or_else(|| {
+            Entry::new(
+                &key,
+                DataValue::Hash(HashMap::new()),
+                None,
+                None,
+                self.next_access(),
+            )
+        });
+        let DataValue::Hash(hash) = &mut entry.value else {
+            unreachable!("the entry type was checked before removal")
+        };
+        let mut added = 0;
+        for (field, value) in fields {
+            if hash.insert(field, value).is_none() {
+                added += 1;
+            }
+        }
+        entry
+            .last_access
+            .store(self.next_access(), Ordering::Relaxed);
+        entry.recalculate_bytes(&key);
+        shard.insert_entry(key, entry);
+        Ok(added)
+    }
+
+    pub fn hget(&self, key: &Bytes, field: &Bytes) -> Result<Option<Bytes>, StorageError> {
+        self.read_live(key, |value| match value {
+            DataValue::Hash(hash) => Ok(hash.get(field).cloned()),
+            _ => Err(StorageError::WrongType),
+        })
+        .map(Option::flatten)
+    }
+
+    pub fn hdel(&self, key: &Bytes, fields: &[Bytes]) -> Result<usize, StorageError> {
+        let shard_index = self.shard_index(key.as_ref());
+        let mut shard = self.shards[shard_index].write();
+        let now = Instant::now();
+        shard.remove_if_expired(key, now);
+
+        let Some(existing) = shard.entries.get(key) else {
+            return Ok(0);
+        };
+        existing
+            .last_access
+            .store(self.next_access(), Ordering::Relaxed);
+        if !matches!(&existing.value, DataValue::Hash(_)) {
+            return Err(StorageError::WrongType);
+        }
+        if fields.is_empty() {
+            return Ok(0);
+        }
+
+        let mut entry = shard
+            .remove_entry(key)
+            .expect("the checked hash entry remains present");
+        let DataValue::Hash(hash) = &mut entry.value else {
+            unreachable!("the entry type was checked before removal")
+        };
+        let mut removed = 0;
+        for field in fields {
+            if hash.remove(field).is_some() {
+                removed += 1;
+            }
+        }
+        if !hash.is_empty() {
+            entry
+                .last_access
+                .store(self.next_access(), Ordering::Relaxed);
+            entry.recalculate_bytes(key);
+            shard.insert_entry(key.clone(), entry);
+        }
+        Ok(removed)
+    }
+
+    pub fn hgetall(&self, key: &Bytes) -> Result<Vec<(Bytes, Bytes)>, StorageError> {
+        self.read_live(key, |value| match value {
+            DataValue::Hash(hash) => Ok(hash
+                .iter()
+                .map(|(field, value)| (field.clone(), value.clone()))
+                .collect()),
+            _ => Err(StorageError::WrongType),
+        })
+        .map(Option::unwrap_or_default)
+    }
+
+    pub fn lpush(&self, key: Bytes, values: Vec<Bytes>) -> Result<usize, StorageError> {
+        self.push_list(key, values, true)
+    }
+
+    pub fn rpush(&self, key: Bytes, values: Vec<Bytes>) -> Result<usize, StorageError> {
+        self.push_list(key, values, false)
+    }
+
+    fn push_list(
+        &self,
+        key: Bytes,
+        values: Vec<Bytes>,
+        push_front: bool,
+    ) -> Result<usize, StorageError> {
+        let shard_index = self.shard_index(key.as_ref());
+        let mut shard = self.shards[shard_index].write();
+        let now = Instant::now();
+        shard.remove_if_expired(&key, now);
+
+        if let Some(entry) = shard.entries.get(&key) {
+            entry
+                .last_access
+                .store(self.next_access(), Ordering::Relaxed);
+            if !matches!(&entry.value, DataValue::List(_)) {
+                return Err(StorageError::WrongType);
+            }
+        }
+        if values.is_empty() {
+            return Ok(shard
+                .entries
+                .get(&key)
+                .and_then(|entry| match &entry.value {
+                    DataValue::List(list) => Some(list.len()),
+                    _ => None,
+                })
+                .unwrap_or(0));
+        }
+
+        let mut entry = shard.remove_entry(&key).unwrap_or_else(|| {
+            Entry::new(
+                &key,
+                DataValue::List(VecDeque::new()),
+                None,
+                None,
+                self.next_access(),
+            )
+        });
+        let DataValue::List(list) = &mut entry.value else {
+            unreachable!("the entry type was checked before removal")
+        };
+        for value in values {
+            if push_front {
+                list.push_front(value);
+            } else {
+                list.push_back(value);
+            }
+        }
+        let length = list.len();
+        entry
+            .last_access
+            .store(self.next_access(), Ordering::Relaxed);
+        entry.recalculate_bytes(&key);
+        shard.insert_entry(key, entry);
+        Ok(length)
+    }
+
+    pub fn lpop(&self, key: &Bytes) -> Result<Option<Bytes>, StorageError> {
+        self.pop_list(key, true)
+    }
+
+    pub fn rpop(&self, key: &Bytes) -> Result<Option<Bytes>, StorageError> {
+        self.pop_list(key, false)
+    }
+
+    fn pop_list(&self, key: &Bytes, pop_front: bool) -> Result<Option<Bytes>, StorageError> {
+        let shard_index = self.shard_index(key.as_ref());
+        let mut shard = self.shards[shard_index].write();
+        let now = Instant::now();
+        shard.remove_if_expired(key, now);
+
+        let Some(existing) = shard.entries.get(key) else {
+            return Ok(None);
+        };
+        existing
+            .last_access
+            .store(self.next_access(), Ordering::Relaxed);
+        if !matches!(&existing.value, DataValue::List(_)) {
+            return Err(StorageError::WrongType);
+        }
+
+        let mut entry = shard
+            .remove_entry(key)
+            .expect("the checked list entry remains present");
+        let DataValue::List(list) = &mut entry.value else {
+            unreachable!("the entry type was checked before removal")
+        };
+        let popped = if pop_front {
+            list.pop_front()
+        } else {
+            list.pop_back()
+        };
+        if !list.is_empty() {
+            entry
+                .last_access
+                .store(self.next_access(), Ordering::Relaxed);
+            entry.recalculate_bytes(key);
+            shard.insert_entry(key.clone(), entry);
+        }
+        Ok(popped)
+    }
+
+    pub fn lrange(&self, key: &Bytes, start: i64, stop: i64) -> Result<Vec<Bytes>, StorageError> {
+        self.read_live(key, |value| match value {
+            DataValue::List(list) => {
+                let Some((start, stop)) = normalize_range(list.len(), start, stop) else {
+                    return Ok(Vec::new());
+                };
+                Ok(list
+                    .iter()
+                    .skip(start)
+                    .take(stop - start + 1)
+                    .cloned()
+                    .collect())
+            }
+            _ => Err(StorageError::WrongType),
+        })
+        .map(Option::unwrap_or_default)
+    }
+
+    pub fn sadd(&self, key: Bytes, members: Vec<Bytes>) -> Result<usize, StorageError> {
+        let shard_index = self.shard_index(key.as_ref());
+        let mut shard = self.shards[shard_index].write();
+        let now = Instant::now();
+        shard.remove_if_expired(&key, now);
+
+        if let Some(entry) = shard.entries.get(&key) {
+            entry
+                .last_access
+                .store(self.next_access(), Ordering::Relaxed);
+            if !matches!(&entry.value, DataValue::Set(_)) {
+                return Err(StorageError::WrongType);
+            }
+        }
+        if members.is_empty() {
+            return Ok(0);
+        }
+
+        let mut entry = shard.remove_entry(&key).unwrap_or_else(|| {
+            Entry::new(
+                &key,
+                DataValue::Set(HashSet::new()),
+                None,
+                None,
+                self.next_access(),
+            )
+        });
+        let DataValue::Set(set) = &mut entry.value else {
+            unreachable!("the entry type was checked before removal")
+        };
+        let mut added = 0;
+        for member in members {
+            if set.insert(member) {
+                added += 1;
+            }
+        }
+        entry
+            .last_access
+            .store(self.next_access(), Ordering::Relaxed);
+        entry.recalculate_bytes(&key);
+        shard.insert_entry(key, entry);
+        Ok(added)
+    }
+
+    pub fn srem(&self, key: &Bytes, members: &[Bytes]) -> Result<usize, StorageError> {
+        let shard_index = self.shard_index(key.as_ref());
+        let mut shard = self.shards[shard_index].write();
+        let now = Instant::now();
+        shard.remove_if_expired(key, now);
+
+        let Some(existing) = shard.entries.get(key) else {
+            return Ok(0);
+        };
+        existing
+            .last_access
+            .store(self.next_access(), Ordering::Relaxed);
+        if !matches!(&existing.value, DataValue::Set(_)) {
+            return Err(StorageError::WrongType);
+        }
+        if members.is_empty() {
+            return Ok(0);
+        }
+
+        let mut entry = shard
+            .remove_entry(key)
+            .expect("the checked set entry remains present");
+        let DataValue::Set(set) = &mut entry.value else {
+            unreachable!("the entry type was checked before removal")
+        };
+        let mut removed = 0;
+        for member in members {
+            if set.remove(member) {
+                removed += 1;
+            }
+        }
+        if !set.is_empty() {
+            entry
+                .last_access
+                .store(self.next_access(), Ordering::Relaxed);
+            entry.recalculate_bytes(key);
+            shard.insert_entry(key.clone(), entry);
+        }
+        Ok(removed)
+    }
+
+    pub fn smembers(&self, key: &Bytes) -> Result<Vec<Bytes>, StorageError> {
+        self.read_live(key, |value| match value {
+            DataValue::Set(set) => Ok(set.iter().cloned().collect()),
+            _ => Err(StorageError::WrongType),
+        })
+        .map(Option::unwrap_or_default)
+    }
+
+    pub fn sismember(&self, key: &Bytes, member: &Bytes) -> Result<bool, StorageError> {
+        self.read_live(key, |value| match value {
+            DataValue::Set(set) => Ok(set.contains(member)),
+            _ => Err(StorageError::WrongType),
+        })
+        .map(Option::unwrap_or(false))
+    }
+
+    fn read_live<T>(
+        &self,
+        key: &Bytes,
+        read: impl FnOnce(&DataValue) -> Result<T, StorageError>,
+    ) -> Result<Option<T>, StorageError> {
+        let shard = &self.shards[self.shard_index(key.as_ref())];
+        {
+            let guard = shard.read();
+            let now = Instant::now();
+            if let Some(entry) = guard.entries.get(key) {
+                if entry.expires_at.is_none_or(|expires_at| expires_at > now) {
+                    entry
+                        .last_access
+                        .store(self.next_access(), Ordering::Relaxed);
+                    return read(&entry.value).map(Some);
+                }
+            } else {
+                return Ok(None);
+            }
+        }
+
+        let mut guard = shard.write();
+        let now = Instant::now();
+        guard.remove_if_expired(key, now);
+        Ok(None)
+    }
+
+    pub fn expire_after(&self, key: &Bytes, duration: Duration) -> Result<bool, ExpirationError> {
+        if duration.is_zero() {
+            return Ok(self.delete_many(std::slice::from_ref(key)) > 0);
+        }
+        let shard_index = self.shard_index(key.as_ref());
+        let mut shard = self.shards[shard_index].write();
+        let now = Instant::now();
+        shard.remove_if_expired(key, now);
+        let Some(entry) = shard.entries.get_mut(key) else {
+            return Ok(false);
+        };
+        let expires_at = now
+            .checked_add(duration)
+            .ok_or(ExpirationError::OutOfRange)?;
+        let expires_at_unix_ms = unix_time_ms()
+            .checked_add(duration_millis(duration)?)
+            .ok_or(ExpirationError::OutOfRange)?;
+        entry.expires_at = Some(expires_at);
+        entry.expires_at_unix_ms = Some(expires_at_unix_ms);
+        Ok(true)
+    }
+
+    pub fn expire_at_unix_ms(&self, key: &Bytes) -> Option<u64> {
+        let shard_index = self.shard_index(key.as_ref());
+        let mut shard = self.shards[shard_index].write();
+        shard.remove_if_expired(key, Instant::now());
+        shard
+            .entries
+            .get(key)
+            .and_then(|entry| entry.expires_at_unix_ms)
+    }
+
+    pub fn set_expire_at_unix_ms(
+        &self,
+        key: &Bytes,
+        timestamp_ms: u64,
+    ) -> Result<bool, ExpirationError> {
+        let shard_index = self.shard_index(key.as_ref());
+        let mut shard = self.shards[shard_index].write();
+        let now = Instant::now();
+        shard.remove_if_expired(key, now);
+        let now_unix_ms = unix_time_ms();
+
+        if timestamp_ms <= now_unix_ms {
+            return Ok(shard.remove_entry(key).is_some());
+        }
+        let Some(entry) = shard.entries.get_mut(key) else {
+            return Ok(false);
+        };
+        let duration = Duration::from_millis(timestamp_ms - now_unix_ms);
+        let expires_at = now
+            .checked_add(duration)
+            .ok_or(ExpirationError::OutOfRange)?;
+        entry.expires_at = Some(expires_at);
+        entry.expires_at_unix_ms = Some(timestamp_ms);
+        Ok(true)
+    }
+
+    pub fn ttl(&self, key: &Bytes) -> i64 {
+        let shard = &self.shards[self.shard_index(key.as_ref())];
+        let mut guard = shard.write();
+        let now = Instant::now();
+        guard.remove_if_expired(key, now);
+        let Some(entry) = guard.entries.get(key) else {
+            return -2;
+        };
+        let Some(expires_at) = entry.expires_at else {
+            return -1;
+        };
+        let seconds = expires_at.saturating_duration_since(now).as_secs();
+        i64::try_from(seconds).unwrap_or(i64::MAX)
+    }
+
+    pub fn increment(&self, key: &Bytes, delta: i64) -> Result<i64, IncrementError> {
+        let shard_index = self.shard_index(key.as_ref());
+        let mut shard = self.shards[shard_index].write();
+        let now = Instant::now();
+        shard.remove_if_expired(key, now);
+
+        let (current, expires_at, expires_at_unix_ms) = match shard.entries.get(key) {
+            Some(entry) => {
+                let value = match &entry.value {
+                    DataValue::String(value) => parse_integer(value)?,
+                    _ => return Err(StorageError::WrongType),
+                };
+                (value, entry.expires_at, entry.expires_at_unix_ms)
+            }
+            None => (0, None, None),
+        };
+        let next = current.checked_add(delta).ok_or(IncrementError::Overflow)?;
+
+        let entry = Entry::new(
+            key,
+            DataValue::String(Bytes::from(next.to_string())),
+            expires_at,
+            expires_at_unix_ms,
+            self.next_access(),
+        );
+        shard.insert_entry(key.clone(), entry);
+        Ok(next)
+    }
+
+    pub async fn run_expiry_cleanup(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
+        let mut interval = tokio::time::interval(CLEANUP_INTERVAL);
+        loop {
+            tokio::select! {
+                _ = interval.tick() => self.clean_expired_sample(),
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn clean_expired_sample(&self) {
+        let shard_count = self.shards.len();
+        let sample_count = (shard_count / 8).clamp(1, MAX_SAMPLED_SHARDS);
+        let sequence = self.cleanup_sequence.fetch_add(1, Ordering::Relaxed);
+        let start = self.shard_index(&sequence.to_le_bytes());
+        let now = Instant::now();
+
+        for offset in 0..sample_count {
+            let shard_index = (start + offset) & (shard_count - 1);
+            self.shards[shard_index].write().clean_expired(now);
+        }
+    }
+
+    fn shard_index(&self, key: &[u8]) -> usize {
+        let mut hasher = self.hash_builder.build_hasher();
+        key.hash(&mut hasher);
+        hasher.finish() as usize & (self.shards.len() - 1)
+    }
+
+    fn next_access(&self) -> u64 {
+        self.access_sequence.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn shard_indexes(&self, keys: &[Bytes]) -> Vec<usize> {
+        keys.iter()
+            .map(|key| self.shard_index(key.as_ref()))
+            .collect()
+    }
+
+    fn write_shards<'a>(&'a self, indexes: &[usize]) -> Vec<RwLockWriteGuard<'a, Shard>> {
+        indexes
+            .iter()
+            .map(|index| self.shards[*index].write())
+            .collect()
+    }
+
+    fn read_shards<'a>(&'a self, indexes: &[usize]) -> Vec<RwLockReadGuard<'a, Shard>> {
+        indexes
+            .iter()
+            .map(|index| self.shards[*index].read())
+            .collect()
+    }
+}
+
+impl Default for ShardedDb {
+    fn default() -> Self {
+        Self::new(DEFAULT_SHARD_COUNT).expect("default shard count is valid")
+    }
+}
+
+fn parse_integer(value: &[u8]) -> Result<i64, IncrementError> {
+    std::str::from_utf8(value)
+        .map_err(|_| IncrementError::NotInteger)?
+        .parse::<i64>()
+        .map_err(|_| IncrementError::NotInteger)
+}
+
+fn duration_millis(duration: Duration) -> Result<u64, ExpirationError> {
+    u64::try_from(duration.as_millis()).map_err(|_| ExpirationError::OutOfRange)
+}
+
+fn unix_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64
+}
+
+fn normalize_range(length: usize, start: i64, stop: i64) -> Option<(usize, usize)> {
+    if length == 0 {
+        return None;
+    }
+    let length = i128::try_from(length).unwrap_or(i128::MAX);
+    let mut start = i128::from(start);
+    let mut stop = i128::from(stop);
+    if start < 0 {
+        start += length;
+    }
+    if stop < 0 {
+        stop += length;
+    }
+    if start >= length || stop < 0 {
+        return None;
+    }
+    start = start.max(0);
+    let start = usize::try_from(start).ok()?;
+    let stop = usize::try_from(stop.min(length - 1)).ok()?;
+    (start <= stop).then_some((start, stop))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{unix_time_ms, DbError, IncrementError, SetCondition, ShardedDb, StorageError};
+    use bytes::Bytes;
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn validates_shard_count_and_defaults_to_sixty_four() {
+        assert!(matches!(
+            ShardedDb::new(0),
+            Err(DbError::InvalidShardCount(0))
+        ));
+        assert!(matches!(
+            ShardedDb::new(3),
+            Err(DbError::InvalidShardCount(3))
+        ));
+        assert_eq!(ShardedDb::default().shard_count(), 64);
+    }
+
+    #[test]
+    fn conditional_set_and_expiration_work() {
+        let db = ShardedDb::new(4).unwrap();
+        let key = Bytes::from_static(b"key");
+        let first = db
+            .set_with_condition(
+                key.clone(),
+                Bytes::from_static(b"one"),
+                Some(Duration::from_millis(30)),
+                SetCondition::IfAbsent,
+            )
+            .unwrap();
+        assert!(first);
+        assert!(!db
+            .set_with_condition(
+                key.clone(),
+                Bytes::from_static(b"two"),
+                None,
+                SetCondition::IfAbsent,
+            )
+            .unwrap());
+        assert_eq!(db.get(&key).unwrap(), Some(Bytes::from_static(b"one")));
+        thread::sleep(Duration::from_millis(35));
+        assert_eq!(db.get(&key).unwrap(), None);
+        assert_eq!(db.ttl(&key), -2);
+    }
+
+    #[test]
+    fn conditional_set_rechecks_expiration_after_waiting_for_the_shard_lock() {
+        let db = Arc::new(ShardedDb::new(4).unwrap());
+        let key = Bytes::from_static(b"lock-wait-set");
+        db.set_with_condition(
+            key.clone(),
+            Bytes::from_static(b"old"),
+            Some(Duration::from_millis(80)),
+            SetCondition::Always,
+        )
+        .unwrap();
+
+        let shard_index = db.shard_index(key.as_ref());
+        let shard_guard = db.shards[shard_index].write();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let worker_db = Arc::clone(&db);
+        let worker_key = key.clone();
+        let worker = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            worker_db.set_with_condition(
+                worker_key,
+                Bytes::from_static(b"new"),
+                Some(Duration::from_millis(200)),
+                SetCondition::IfAbsent,
+            )
+        });
+
+        started_rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(90));
+        drop(shard_guard);
+
+        assert!(worker.join().unwrap().unwrap());
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(db.get(&key).unwrap(), Some(Bytes::from_static(b"new")));
+    }
+
+    #[test]
+    fn get_checks_expiration_after_waiting_for_a_shard_read_lock() {
+        let db = Arc::new(ShardedDb::new(4).unwrap());
+        let key = Bytes::from_static(b"lock-wait-get");
+        db.set_with_condition(
+            key.clone(),
+            Bytes::from_static(b"value"),
+            Some(Duration::from_millis(80)),
+            SetCondition::Always,
+        )
+        .unwrap();
+
+        let shard_index = db.shard_index(key.as_ref());
+        let shard_guard = db.shards[shard_index].write();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let worker_db = Arc::clone(&db);
+        let worker_key = key.clone();
+        let worker = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            worker_db.get(&worker_key)
+        });
+
+        started_rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(90));
+        drop(shard_guard);
+
+        assert_eq!(worker.join().unwrap().unwrap(), None);
+        assert_eq!(db.get(&key).unwrap(), None);
+    }
+
+    #[test]
+    fn expire_after_starts_its_ttl_after_waiting_for_the_shard_lock() {
+        let db = Arc::new(ShardedDb::new(4).unwrap());
+        let key = Bytes::from_static(b"lock-wait-expire");
+        db.set_with_condition(
+            key.clone(),
+            Bytes::from_static(b"value"),
+            None,
+            SetCondition::Always,
+        )
+        .unwrap();
+
+        let shard_index = db.shard_index(key.as_ref());
+        let shard_guard = db.shards[shard_index].write();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let worker_db = Arc::clone(&db);
+        let worker_key = key.clone();
+        let worker = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            worker_db.expire_after(&worker_key, Duration::from_millis(300))
+        });
+
+        started_rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(100));
+        drop(shard_guard);
+
+        assert!(worker.join().unwrap().unwrap());
+        let shard = &db.shards[shard_index];
+        let guard = shard.read();
+        let remaining = guard.entries[&key]
+            .expires_at
+            .unwrap()
+            .saturating_duration_since(Instant::now());
+        assert!(remaining >= Duration::from_millis(250));
+    }
+
+    #[test]
+    fn absolute_expiration_is_queryable_and_due_deadlines_delete() {
+        let db = ShardedDb::new(4).unwrap();
+        let key = Bytes::from_static(b"absolute-expiration");
+        db.set_with_condition(
+            key.clone(),
+            Bytes::from_static(b"value"),
+            None,
+            SetCondition::Always,
+        )
+        .unwrap();
+
+        let deadline = unix_time_ms() + 2_000;
+        assert_eq!(db.expire_at_unix_ms(&key), None);
+        assert!(db.set_expire_at_unix_ms(&key, deadline).unwrap());
+        assert_eq!(db.expire_at_unix_ms(&key), Some(deadline));
+        assert!(db.ttl(&key) > 0);
+        assert!(db.set_expire_at_unix_ms(&key, 0).unwrap());
+        assert_eq!(db.get(&key).unwrap(), None);
+
+        let set_key = Bytes::from_static(b"absolute-set");
+        assert!(db
+            .set_with_condition_at_unix_ms(
+                set_key.clone(),
+                Bytes::from_static(b"set-value"),
+                deadline,
+                SetCondition::Always,
+            )
+            .unwrap());
+        assert_eq!(db.expire_at_unix_ms(&set_key), Some(deadline));
+        assert_eq!(
+            db.get(&set_key).unwrap(),
+            Some(Bytes::from_static(b"set-value"))
+        );
+        assert!(!db
+            .set_with_condition_at_unix_ms(
+                set_key.clone(),
+                Bytes::from_static(b"ignored"),
+                deadline,
+                SetCondition::IfAbsent,
+            )
+            .unwrap());
+        assert!(db
+            .set_with_condition_at_unix_ms(
+                set_key.clone(),
+                Bytes::from_static(b"expired"),
+                0,
+                SetCondition::Always,
+            )
+            .unwrap());
+        assert_eq!(db.get(&set_key).unwrap(), None);
+        assert!(!db
+            .set_expire_at_unix_ms(&Bytes::from_static(b"missing"), deadline)
+            .unwrap());
+    }
+
+    #[test]
+    fn hash_operations_count_changes_and_remove_empty_hashes() {
+        let db = ShardedDb::new(4).unwrap();
+        let key = Bytes::from_static(b"hash");
+        let field_a = Bytes::from_static(b"a");
+        let field_b = Bytes::from_static(b"b");
+        assert_eq!(
+            db.hset(
+                key.clone(),
+                vec![
+                    (field_a.clone(), Bytes::from_static(b"one")),
+                    (field_b.clone(), Bytes::from_static(b"two")),
+                    (field_a.clone(), Bytes::from_static(b"updated")),
+                ],
+            ),
+            Ok(2)
+        );
+        assert_eq!(
+            db.hget(&key, &field_a),
+            Ok(Some(Bytes::from_static(b"updated")))
+        );
+        assert_eq!(db.hgetall(&key).unwrap().len(), 2);
+        assert_eq!(db.hdel(&key, &[field_a.clone(), field_a.clone()]), Ok(1));
+        assert_eq!(db.hdel(&key, &[field_b.clone()]), Ok(1));
+        assert!(db.hgetall(&key).unwrap().is_empty());
+        assert_eq!(db.memory_usage(), 0);
+    }
+
+    #[test]
+    fn list_push_order_pop_and_inclusive_ranges_match_redis() {
+        let db = ShardedDb::new(4).unwrap();
+        let key = Bytes::from_static(b"list");
+        assert_eq!(
+            db.lpush(
+                key.clone(),
+                vec![
+                    Bytes::from_static(b"a"),
+                    Bytes::from_static(b"b"),
+                    Bytes::from_static(b"c"),
+                ],
+            ),
+            Ok(3)
+        );
+        assert_eq!(
+            db.lrange(&key, 0, -1).unwrap(),
+            vec![
+                Bytes::from_static(b"c"),
+                Bytes::from_static(b"b"),
+                Bytes::from_static(b"a"),
+            ]
+        );
+        assert_eq!(
+            db.lpush(
+                key.clone(),
+                vec![Bytes::from_static(b"d"), Bytes::from_static(b"e")],
+            ),
+            Ok(5)
+        );
+        assert_eq!(
+            db.rpush(
+                key.clone(),
+                vec![Bytes::from_static(b"f"), Bytes::from_static(b"g")],
+            ),
+            Ok(7)
+        );
+        assert_eq!(
+            db.lrange(&key, -3, -1).unwrap(),
+            vec![
+                Bytes::from_static(b"a"),
+                Bytes::from_static(b"f"),
+                Bytes::from_static(b"g"),
+            ]
+        );
+        assert_eq!(
+            db.lrange(&key, -100, 2).unwrap(),
+            vec![
+                Bytes::from_static(b"e"),
+                Bytes::from_static(b"d"),
+                Bytes::from_static(b"c"),
+            ]
+        );
+        assert!(db.lrange(&key, 9, 12).unwrap().is_empty());
+        assert!(db.lrange(&key, 3, 2).unwrap().is_empty());
+        assert_eq!(db.lpop(&key), Ok(Some(Bytes::from_static(b"e"))));
+        assert_eq!(db.rpop(&key), Ok(Some(Bytes::from_static(b"g"))));
+        for _ in 0..5 {
+            db.lpop(&key).unwrap();
+        }
+        assert_eq!(db.lpop(&key), Ok(None));
+        assert_eq!(db.memory_usage(), 0);
+    }
+
+    #[test]
+    fn set_operations_count_changes_and_remove_empty_sets() {
+        let db = ShardedDb::new(4).unwrap();
+        let key = Bytes::from_static(b"set");
+        let a = Bytes::from_static(b"a");
+        let b = Bytes::from_static(b"b");
+        assert_eq!(
+            db.sadd(key.clone(), vec![a.clone(), b.clone(), a.clone()]),
+            Ok(2)
+        );
+        assert_eq!(db.sadd(key.clone(), vec![a.clone()]), Ok(0));
+        let members = db
+            .smembers(&key)
+            .unwrap()
+            .into_iter()
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            members,
+            [a.clone(), b.clone()].into_iter().collect::<HashSet<_>>()
+        );
+        assert!(db.sismember(&key, &a).unwrap());
+        assert!(!db.sismember(&key, &Bytes::from_static(b"missing")).unwrap());
+        assert_eq!(db.srem(&key, &[a.clone(), a.clone()]), Ok(1));
+        assert_eq!(db.srem(&key, &[b]), Ok(1));
+        assert!(db.smembers(&key).unwrap().is_empty());
+        assert_eq!(db.memory_usage(), 0);
+    }
+
+    #[test]
+    fn structure_operations_return_wrong_type_consistently() {
+        let db = ShardedDb::new(4).unwrap();
+        let string_key = Bytes::from_static(b"string");
+        let other_key = Bytes::from_static(b"other");
+        let value = Bytes::from_static(b"value");
+        db.set_with_condition(
+            string_key.clone(),
+            value.clone(),
+            None,
+            SetCondition::Always,
+        )
+        .unwrap();
+        assert_eq!(
+            db.hset(string_key.clone(), vec![]),
+            Err(StorageError::WrongType)
+        );
+        assert_eq!(db.hget(&string_key, &value), Err(StorageError::WrongType));
+        assert_eq!(db.hdel(&string_key, &[]), Err(StorageError::WrongType));
+        assert_eq!(db.hgetall(&string_key), Err(StorageError::WrongType));
+        assert_eq!(
+            db.lpush(string_key.clone(), vec![]),
+            Err(StorageError::WrongType)
+        );
+        assert_eq!(
+            db.rpush(string_key.clone(), vec![]),
+            Err(StorageError::WrongType)
+        );
+        assert_eq!(db.lpop(&string_key), Err(StorageError::WrongType));
+        assert_eq!(db.rpop(&string_key), Err(StorageError::WrongType));
+        assert_eq!(db.lrange(&string_key, 0, -1), Err(StorageError::WrongType));
+        assert_eq!(
+            db.sadd(string_key.clone(), vec![]),
+            Err(StorageError::WrongType)
+        );
+        assert_eq!(db.srem(&string_key, &[]), Err(StorageError::WrongType));
+        assert_eq!(db.smembers(&string_key), Err(StorageError::WrongType));
+        assert_eq!(
+            db.sismember(&string_key, &value),
+            Err(StorageError::WrongType)
+        );
+
+        db.hset(
+            other_key.clone(),
+            vec![(value.clone(), Bytes::from_static(b"1"))],
+        )
+        .unwrap();
+        assert_eq!(db.get(&other_key), Err(StorageError::WrongType));
+        assert_eq!(db.mget(&[other_key.clone()]), vec![None]);
+        assert_eq!(db.increment(&other_key, 1), Err(IncrementError::WrongType));
+    }
+
+    #[test]
+    fn structure_mutations_preserve_ttl() {
+        let db = ShardedDb::new(4).unwrap();
+        let hash = Bytes::from_static(b"hash-ttl");
+        let list = Bytes::from_static(b"list-ttl");
+        let set = Bytes::from_static(b"set-ttl");
+        db.hset(
+            hash.clone(),
+            vec![(Bytes::from_static(b"a"), Bytes::from_static(b"1"))],
+        )
+        .unwrap();
+        db.lpush(list.clone(), vec![Bytes::from_static(b"a")])
+            .unwrap();
+        db.sadd(set.clone(), vec![Bytes::from_static(b"a")])
+            .unwrap();
+        for key in [&hash, &list, &set] {
+            assert!(db.expire_after(key, Duration::from_secs(30)).unwrap());
+        }
+        let deadlines = [&hash, &list, &set].map(|key| db.expire_at_unix_ms(key).unwrap());
+
+        db.hset(
+            hash.clone(),
+            vec![(Bytes::from_static(b"b"), Bytes::from_static(b"2"))],
+        )
+        .unwrap();
+        db.rpush(list.clone(), vec![Bytes::from_static(b"b")])
+            .unwrap();
+        db.sadd(set.clone(), vec![Bytes::from_static(b"b")])
+            .unwrap();
+        assert_eq!(
+            [&hash, &list, &set].map(|key| db.expire_at_unix_ms(key).unwrap()),
+            deadlines
+        );
+    }
+
+    #[test]
+    fn memory_accounting_and_sampled_lru_eviction_stay_consistent() {
+        let db = ShardedDb::with_maxmemory(4, None).unwrap();
+        let hash = Bytes::from_static(b"hash");
+        let list = Bytes::from_static(b"list");
+        let set = Bytes::from_static(b"set");
+        let string = Bytes::from_static(b"string");
+        db.hset(
+            hash.clone(),
+            vec![(Bytes::from_static(b"field"), Bytes::from_static(b"value"))],
+        )
+        .unwrap();
+        db.rpush(list.clone(), vec![Bytes::from_static(b"value")])
+            .unwrap();
+        db.sadd(set.clone(), vec![Bytes::from_static(b"value")])
+            .unwrap();
+        db.set_with_condition(
+            string.clone(),
+            Bytes::from_static(b"value"),
+            None,
+            SetCondition::Always,
+        )
+        .unwrap();
+        assert!(db.memory_usage() > 0);
+        assert_eq!(db.delete_many(&[hash, list, set, string]), 4);
+        assert_eq!(db.memory_usage(), 0);
+
+        let eviction_db = ShardedDb::with_maxmemory(4, Some(4 * 240)).unwrap();
+        let mut same_shard = Vec::new();
+        let mut target_shard = None;
+        for index in 0..1000 {
+            let key = Bytes::from(format!("evict-{index:04}"));
+            let shard = eviction_db.shard_index(key.as_ref());
+            if target_shard.is_none_or(|target| target == shard) {
+                target_shard = Some(shard);
+                same_shard.push(key);
+                if same_shard.len() == 3 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(same_shard.len(), 3);
+        let value = Bytes::from(vec![b'x'; 40]);
+        for key in same_shard.iter().take(2) {
+            eviction_db
+                .set_with_condition(key.clone(), value.clone(), None, SetCondition::Always)
+                .unwrap();
+        }
+        assert_eq!(
+            eviction_db.get(&same_shard[0]).unwrap(),
+            Some(value.clone())
+        );
+        eviction_db
+            .set_with_condition(
+                same_shard[2].clone(),
+                value.clone(),
+                None,
+                SetCondition::Always,
+            )
+            .unwrap();
+        assert_eq!(
+            eviction_db.get(&same_shard[0]).unwrap(),
+            Some(value.clone())
+        );
+        assert_eq!(eviction_db.get(&same_shard[1]).unwrap(), None);
+        assert_eq!(eviction_db.get(&same_shard[2]).unwrap(), Some(value));
+        assert!(eviction_db.memory_usage() <= 4 * 240);
+    }
+
+    #[test]
+    fn sampled_expiration_cleanup_updates_memory_accounting() {
+        let db = ShardedDb::new(4).unwrap();
+        let key = Bytes::from_static(b"cleanup-memory");
+        db.set_with_condition(
+            key,
+            Bytes::from_static(b"value"),
+            Some(Duration::from_millis(1)),
+            SetCondition::Always,
+        )
+        .unwrap();
+        assert!(db.memory_usage() > 0);
+        thread::sleep(Duration::from_millis(5));
+        for _ in 0..64 {
+            db.clean_expired_sample();
+            if db.memory_usage() == 0 {
+                break;
+            }
+        }
+        assert_eq!(db.memory_usage(), 0);
+    }
+
+    #[test]
+    fn mset_and_mget_preserve_order_and_duplicate_keys() {
+        let db = ShardedDb::new(8).unwrap();
+        let first = Bytes::from_static(b"first");
+        let second = Bytes::from_static(b"second");
+        db.mset(vec![
+            (first.clone(), Bytes::from_static(b"1")),
+            (second.clone(), Bytes::from_static(b"2")),
+        ]);
+        assert_eq!(
+            db.mget(&[second.clone(), first.clone(), second]),
+            vec![
+                Some(Bytes::from_static(b"2")),
+                Some(Bytes::from_static(b"1")),
+                Some(Bytes::from_static(b"2")),
+            ]
+        );
+    }
+
+    #[test]
+    fn increments_are_atomic_and_preserve_expiry() {
+        let db = Arc::new(ShardedDb::new(4).unwrap());
+        let key = Bytes::from_static(b"counter");
+        db.set_with_condition(
+            key.clone(),
+            Bytes::from_static(b"0"),
+            Some(Duration::from_secs(10)),
+            SetCondition::Always,
+        )
+        .unwrap();
+
+        let workers = (0..4)
+            .map(|_| {
+                let db = Arc::clone(&db);
+                let key = key.clone();
+                thread::spawn(move || {
+                    for _ in 0..1000 {
+                        db.increment(&key, 1).unwrap();
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(db.get(&key).unwrap(), Some(Bytes::from_static(b"4000")));
+        assert!(db.ttl(&key) > 0);
+        assert_eq!(db.increment(&Bytes::from_static(b"bad"), 1), Ok(1));
+        db.set_with_condition(
+            Bytes::from_static(b"bad"),
+            Bytes::from_static(b"text"),
+            None,
+            SetCondition::Always,
+        )
+        .unwrap();
+        assert_eq!(
+            db.increment(&Bytes::from_static(b"bad"), 1),
+            Err(IncrementError::NotInteger)
+        );
+    }
+
+    #[test]
+    fn multi_key_commands_count_duplicates_and_skip_expired_keys() {
+        let db = ShardedDb::new(4).unwrap();
+        let key = Bytes::from_static(b"a");
+        db.set_with_condition(
+            key.clone(),
+            Bytes::from_static(b"x"),
+            Some(Duration::from_millis(1)),
+            SetCondition::Always,
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(3));
+        assert_eq!(db.exists_many(&[key.clone(), key.clone()]), 0);
+        assert_eq!(db.delete_many(&[key.clone(), key]), 0);
+    }
+}
