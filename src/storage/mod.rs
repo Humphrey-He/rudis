@@ -1320,7 +1320,7 @@ mod tests {
         );
         assert_eq!(db.hgetall(&key).unwrap().len(), 2);
         assert_eq!(db.hdel(&key, &[field_a.clone(), field_a.clone()]), Ok(1));
-        assert_eq!(db.hdel(&key, &[field_b.clone()]), Ok(1));
+        assert_eq!(db.hdel(&key, std::slice::from_ref(&field_b)), Ok(1));
         assert!(db.hgetall(&key).unwrap().is_empty());
         assert_eq!(db.memory_usage(), 0);
     }
@@ -1465,7 +1465,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(db.get(&other_key), Err(StorageError::WrongType));
-        assert_eq!(db.mget(&[other_key.clone()]), vec![None]);
+        assert_eq!(db.mget(std::slice::from_ref(&other_key)), vec![None]);
         assert_eq!(db.increment(&other_key, 1), Err(IncrementError::WrongType));
     }
 
