@@ -354,7 +354,7 @@ impl Dispatcher {
             return wrong_arity("mset");
         }
         let mut pairs = Vec::with_capacity((arguments.len() - 1) / 2);
-        for pair in arguments[1..].chunks_exact(2) {
+        for pair in arguments[1..].chunks(2) {
             let Some(key) = frame_bytes(&pair[0]).cloned() else {
                 return error("ERR invalid argument type");
             };
@@ -375,7 +375,7 @@ impl Dispatcher {
             return error("ERR invalid argument type");
         };
         let mut fields = Vec::with_capacity((arguments.len() - 2) / 2);
-        for pair in arguments[2..].chunks_exact(2) {
+        for pair in arguments[2..].chunks(2) {
             let Some(field) = frame_bytes(&pair[0]).cloned() else {
                 return error("ERR invalid argument type");
             };

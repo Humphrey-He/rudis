@@ -2,7 +2,6 @@ use ahash::RandomState;
 use bytes::Bytes;
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::hash::{BuildHasher, Hash, Hasher};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -1013,9 +1012,7 @@ impl ShardedDb {
     }
 
     fn shard_index(&self, key: &[u8]) -> usize {
-        let mut hasher = self.hash_builder.build_hasher();
-        key.hash(&mut hasher);
-        hasher.finish() as usize & (self.shards.len() - 1)
+        self.hash_builder.hash_one(key) as usize & (self.shards.len() - 1)
     }
 
     fn next_access(&self) -> u64 {
