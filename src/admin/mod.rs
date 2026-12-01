@@ -727,6 +727,7 @@ struct ApiErrorBody {
     error: String,
 }
 
+#[derive(Debug)]
 struct ApiError {
     status: StatusCode,
     message: String,

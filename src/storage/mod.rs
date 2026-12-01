@@ -390,17 +390,14 @@ impl ShardedDb {
         let shard = &self.shards[self.shard_index(key.as_ref())];
         {
             let guard = shard.read();
-            if let Some(entry) = guard.entries.get(key) {
-                let now = Instant::now();
-                if entry.expires_at.is_none_or(|expires_at| expires_at > now) {
-                    return Some(KeySnapshot {
-                        value: entry.value.clone(),
-                        ttl_ms: remaining_ttl_millis(entry.expires_at),
-                        size_bytes: entry.estimated_bytes,
-                    });
-                }
-            } else {
-                return None;
+            let entry = guard.entries.get(key)?;
+            let now = Instant::now();
+            if entry.expires_at.is_none_or(|expires_at| expires_at > now) {
+                return Some(KeySnapshot {
+                    value: entry.value.clone(),
+                    ttl_ms: remaining_ttl_millis(entry.expires_at),
+                    size_bytes: entry.estimated_bytes,
+                });
             }
         }
 
