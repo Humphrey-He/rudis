@@ -1084,14 +1084,13 @@ mod tests {
         assert_eq!(set_record[1], Frame::BulkString(Some(key.clone())));
         assert_eq!(set_record[2], Frame::BulkString(Some(value)));
         assert_eq!(set_record[3], bulk_frame(b"PXAT"));
-        let deadline = std::str::from_utf8(
-            frame_bytes(&set_record[4])
-                .expect("absolute expiry argument")
-                .as_ref(),
-        )
-        .expect("UTF-8 integer")
-        .parse::<u64>()
-        .expect("integer Unix timestamp");
+        let Frame::BulkString(Some(deadline_bytes)) = &set_record[4] else {
+            panic!("expected absolute expiry argument");
+        };
+        let deadline = std::str::from_utf8(deadline_bytes.as_ref())
+            .expect("UTF-8 integer")
+            .parse::<u64>()
+            .expect("integer Unix timestamp");
         let now = unix_time_ms();
         assert!(deadline > now);
         assert!(deadline <= now + 10_000);
@@ -1121,18 +1120,18 @@ mod tests {
         let (writer, writer_task) = AofWriter::start(&path, AppendFsync::Always, 8)
             .await
             .expect("start AOF writer");
-        let dispatcher = Dispatcher::with_aof(
+        let aof_dispatcher = Dispatcher::with_aof(
             Arc::new(ShardedDb::new(8).expect("create database")),
             writer,
         );
 
         assert_eq!(
-            dispatcher
+            aof_dispatcher
                 .execute(command(&[b"SET", b"persisted", b"value", b"PX", b"5000"]))
                 .await,
             Frame::SimpleString(Bytes::from_static(b"OK"))
         );
-        drop(dispatcher);
+        drop(aof_dispatcher);
         writer_task
             .await
             .expect("join AOF writer")

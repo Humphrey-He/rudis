@@ -73,7 +73,7 @@ fn list_storage_preserves_multi_push_order_and_handles_negative_ranges() {
         db.lrange(&key, -2, -1).unwrap(),
         vec![bytes(b"d"), bytes(b"e")]
     );
-    assert_eq!(db.lrange(&key, 8, 12).unwrap(), Vec::new());
+    assert_eq!(db.lrange(&key, 8, 12).unwrap(), Vec::<Bytes>::new());
     assert_eq!(db.lpop(&key).unwrap(), Some(bytes(b"c")));
     assert_eq!(db.rpop(&key).unwrap(), Some(bytes(b"e")));
 }

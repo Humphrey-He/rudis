@@ -144,7 +144,7 @@ fn hash_commands_support_updates_reads_deletes_and_unspecified_iteration_order()
         "HGETALL should return field/value pairs"
     );
     let mut pairs = items
-        .chunks_exact(2)
+        .chunks(2)
         .map(|pair| (bulk_bytes(&pair[0]), bulk_bytes(&pair[1])))
         .collect::<Vec<_>>();
     pairs.sort();
