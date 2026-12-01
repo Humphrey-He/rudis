@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: ci
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test --all-targets -- --nocapture
+
+  benchmark-smoke:
+    name: benchmark-smoke
+    if: github.event_name != 'pull_request'
+    needs: ci
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+      - name: Install redis-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes redis-tools
+      - name: Build release binary
+        run: cargo build --release
+      - name: Run benchmark smoke tests
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RUST_LOG=warn ./target/release/rudis --host 127.0.0.1 --port 6379 > rudis.log 2>&1 &
+          rudis_pid=$!
+          benchmark_output="$(mktemp)"
+
+          cleanup() {
+            status=$?
+            trap - EXIT
+
+            if kill -0 "$rudis_pid" 2>/dev/null; then
+              kill -INT "$rudis_pid" 2>/dev/null || true
+              wait "$rudis_pid" || true
+            fi
+
+            echo "=== Benchmark results ==="
+            if [[ -s "$benchmark_output" ]]; then
+              cat "$benchmark_output"
+            else
+              echo "No benchmark output was produced."
+            fi
+
+            echo "=== rudis server log ==="
+            cat rudis.log
+            rm -f "$benchmark_output"
+            exit "$status"
+          }
+          trap cleanup EXIT
+
+          ready=false
+          for attempt in $(seq 1 60); do
+            if timeout 1 bash -c '</dev/tcp/127.0.0.1/6379' 2>/dev/null; then
+              ready=true
+              break
+            fi
+            if ! kill -0 "$rudis_pid" 2>/dev/null; then
+              echo "rudis exited before port 6379 became ready."
+              exit 1
+            fi
+            sleep 1
+          done
+          if [[ "$ready" != true ]]; then
+            echo "Timed out waiting for rudis on port 6379."
+            exit 1
+          fi
+
+          redis-benchmark -p 6379 -t set,get -n 100000 -c 50 -P 1 -q | tee -a "$benchmark_output"
+          redis-benchmark -p 6379 -t set,get -n 500000 -c 50 -P 16 -q | tee -a "$benchmark_output"
