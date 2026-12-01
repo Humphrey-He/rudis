@@ -1,0 +1,57 @@
+use std::{future::Future, pin::Pin};
+
+pub mod cmd;
+pub mod persistence;
+pub mod protocol;
+pub mod server;
+pub mod storage;
+
+pub use protocol::Frame;
+
+/// The result of starting one command execution.
+///
+/// The ready variant keeps the common in-memory command path allocation-free.
+/// Executors that must wait for durable persistence can return a pending
+/// future, which the server awaits before sending the response.
+pub enum CommandExecution<'a> {
+    Ready(Option<Frame>),
+    Pending(Pin<Box<dyn Future<Output = Frame> + Send + 'a>>),
+}
+
+impl<'a> CommandExecution<'a> {
+    pub fn ready(response: Frame) -> Self {
+        Self::Ready(Some(response))
+    }
+
+    pub fn pending(future: impl Future<Output = Frame> + Send + 'a) -> Self {
+        Self::Pending(Box::pin(future))
+    }
+}
+
+impl Future for CommandExecution<'_> {
+    type Output = Frame;
+
+    fn poll(
+        self: Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        match self.get_mut() {
+            Self::Ready(response) => std::task::Poll::Ready(
+                response
+                    .take()
+                    .expect("command execution polled after completion"),
+            ),
+            Self::Pending(future) => future.as_mut().poll(context),
+        }
+    }
+}
+
+/// Executes one decoded RESP request.
+///
+/// Command-level failures must be returned as `Frame::Error` so the
+/// connection can continue processing subsequent pipelined requests. A ready
+/// response is used for in-memory execution. A pending response allows
+/// durability policies to complete before the server sends the response.
+pub trait CommandExecutor: Send + Sync + 'static {
+    fn execute(&self, request: Frame) -> CommandExecution<'_>;
+}
