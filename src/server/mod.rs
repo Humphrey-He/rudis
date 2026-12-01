@@ -1,0 +1,296 @@
+use crate::{protocol::Parser, CommandExecution, CommandExecutor};
+use bytes::BytesMut;
+use std::{io, net::SocketAddr, sync::Arc};
+use tokio::{
+    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::watch,
+    task::JoinSet,
+};
+
+const READ_BUFFER_CAPACITY: usize = 16 * 1024;
+const WRITE_BUFFER_CAPACITY: usize = 16 * 1024;
+
+pub async fn run(
+    addr: SocketAddr,
+    executor: Arc<dyn CommandExecutor>,
+    shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    let listener = TcpListener::bind(addr).await?;
+    serve(listener, executor, shutdown).await
+}
+
+async fn serve(
+    listener: TcpListener,
+    executor: Arc<dyn CommandExecutor>,
+    mut shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    let mut connections = JoinSet::new();
+    let mut is_shutting_down = *shutdown.borrow_and_update();
+
+    while !is_shutting_down || !connections.is_empty() {
+        tokio::select! {
+            changed = shutdown.changed(), if !is_shutting_down => {
+                if changed.is_err() || *shutdown.borrow_and_update() {
+                    is_shutting_down = true;
+                }
+            }
+            accepted = listener.accept(), if !is_shutting_down => {
+                let (stream, _) = accepted?;
+                connections.spawn(handle_connection(
+                    stream,
+                    Arc::clone(&executor),
+                    shutdown.clone(),
+                ));
+            }
+            completed = connections.join_next(), if !connections.is_empty() => {
+                match completed {
+                    Some(Ok(Ok(()))) | None => {}
+                    Some(Ok(Err(error))) => {
+                        tracing::debug!(%error, "connection handler closed with an error");
+                    }
+                    Some(Err(error)) if error.is_panic() => {
+                        return Err(io::Error::other(error.to_string()));
+                    }
+                    Some(Err(_)) => {}
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn handle_connection(
+    mut stream: TcpStream,
+    executor: Arc<dyn CommandExecutor>,
+    mut shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    let mut input = BytesMut::with_capacity(READ_BUFFER_CAPACITY);
+    let mut output = BytesMut::with_capacity(WRITE_BUFFER_CAPACITY);
+
+    loop {
+        if *shutdown.borrow_and_update() {
+            return Ok(());
+        }
+
+        let read = tokio::select! {
+            result = stream.read_buf(&mut input) => result?,
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow_and_update() {
+                    return Ok(());
+                }
+                continue;
+            }
+        };
+        if read == 0 {
+            return Ok(());
+        }
+
+        loop {
+            match Parser::parse(&mut input) {
+                Ok(Some(request)) => {
+                    executor.execute(request).await.encode(&mut output);
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, error));
+                }
+            }
+        }
+
+        if !output.is_empty() {
+            if !write_response(&mut stream, &output, &mut shutdown).await? {
+                return Ok(());
+            }
+            output.clear();
+        }
+    }
+}
+
+async fn write_response<W>(
+    writer: &mut W,
+    mut remaining: &[u8],
+    shutdown: &mut watch::Receiver<bool>,
+) -> io::Result<bool>
+where
+    W: AsyncWrite + Unpin,
+{
+    while !remaining.is_empty() {
+        let written = tokio::select! {
+            result = writer.write(remaining) => result?,
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow_and_update() {
+                    return Ok(false);
+                }
+                continue;
+            }
+        };
+
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write the response",
+            ));
+        }
+        remaining = &remaining[written..];
+    }
+
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{serve, write_response};
+    use crate::{protocol::Frame, CommandExecution, CommandExecutor};
+    use bytes::{Bytes, BytesMut};
+    use std::{
+        io,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use std::{net::SocketAddr, sync::Arc, time::Duration};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        sync::{oneshot, watch},
+        time::timeout,
+    };
+
+    struct PendingWriter {
+        first_poll: Option<oneshot::Sender<()>>,
+    }
+
+    impl AsyncWrite for PendingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+            _buffer: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if let Some(sender) = self.get_mut().first_poll.take() {
+                let _ = sender.send(());
+            }
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct ErrorThenOk;
+
+    impl CommandExecutor for ErrorThenOk {
+        fn execute(&self, request: Frame) -> CommandExecution<'_> {
+            match request {
+                Frame::BulkString(Some(value)) if value.as_ref() == b"bad" => {
+                    CommandExecution::ready(Frame::Error(Bytes::from_static(b"ERR command failed")))
+                }
+                Frame::BulkString(Some(value)) if value.as_ref() == b"slow" => {
+                    CommandExecution::pending(async {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        Frame::SimpleString(Bytes::from_static(b"SLOW"))
+                    })
+                }
+                _ => CommandExecution::ready(Frame::SimpleString(Bytes::from_static(b"OK"))),
+            }
+        }
+    }
+
+    async fn start_server() -> (
+        SocketAddr,
+        watch::Sender<bool>,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(serve(listener, Arc::new(ErrorThenOk), shutdown_rx));
+        (addr, shutdown_tx, task)
+    }
+
+    #[tokio::test]
+    async fn pipeline_responses_preserve_order_and_command_errors_keep_connection_open() {
+        let (addr, shutdown_tx, server_task) = start_server().await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+
+        let mut requests = BytesMut::new();
+        Frame::BulkString(Some(Bytes::from_static(b"bad"))).encode(&mut requests);
+        Frame::BulkString(Some(Bytes::from_static(b"slow"))).encode(&mut requests);
+        Frame::BulkString(Some(Bytes::from_static(b"good"))).encode(&mut requests);
+        client.write_all(&requests).await.unwrap();
+
+        let mut expected = BytesMut::new();
+        Frame::Error(Bytes::from_static(b"ERR command failed")).encode(&mut expected);
+        Frame::SimpleString(Bytes::from_static(b"SLOW")).encode(&mut expected);
+        Frame::SimpleString(Bytes::from_static(b"OK")).encode(&mut expected);
+        let mut received = vec![0; expected.len()];
+        timeout(Duration::from_secs(1), client.read_exact(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, expected.as_ref());
+
+        shutdown_tx.send(true).unwrap();
+        timeout(Duration::from_secs(1), server_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_closes_idle_connections_and_drains_handlers() {
+        let (addr, shutdown_tx, server_task) = start_server().await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        shutdown_tx.send(true).unwrap();
+
+        let mut byte = [0_u8; 1];
+        assert_eq!(
+            timeout(Duration::from_secs(1), client.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        timeout(Duration::from_secs(1), server_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_a_pending_response_write() {
+        let (first_poll_tx, first_poll_rx) = oneshot::channel();
+        let mut writer = PendingWriter {
+            first_poll: Some(first_poll_tx),
+        };
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let write_task = tokio::spawn(async move {
+            write_response(
+                &mut writer,
+                b"a response that cannot be written",
+                &mut shutdown_rx,
+            )
+            .await
+        });
+
+        timeout(Duration::from_secs(1), first_poll_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        shutdown_tx.send(true).unwrap();
+
+        assert!(!timeout(Duration::from_secs(1), write_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap());
+    }
+}
