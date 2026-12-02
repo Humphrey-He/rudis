@@ -1,4 +1,4 @@
-use crate::{metrics::MetricsRegistry, protocol::Parser, CommandExecutor};
+use crate::{metrics::MetricsRegistry, protocol::Decoder, CommandExecutor};
 use bytes::BytesMut;
 use std::{io, net::SocketAddr, sync::Arc};
 use tokio::{
@@ -91,7 +91,7 @@ async fn handle_connection(
     let _connection = metrics.map(ActiveConnectionGuard::new);
     stream.set_nodelay(true)?;
     let client_addr = stream.peer_addr()?;
-    let mut input = BytesMut::with_capacity(READ_BUFFER_CAPACITY);
+    let mut decoder = Decoder::with_capacity(READ_BUFFER_CAPACITY);
     let mut output = BytesMut::with_capacity(WRITE_BUFFER_CAPACITY);
 
     loop {
@@ -100,7 +100,7 @@ async fn handle_connection(
         }
 
         let read = tokio::select! {
-            result = stream.read_buf(&mut input) => result?,
+            result = stream.read_buf(decoder.buffer_mut()) => result?,
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow_and_update() {
                     return Ok(());
@@ -113,7 +113,7 @@ async fn handle_connection(
         }
 
         loop {
-            match Parser::parse(&mut input) {
+            match decoder.decode() {
                 Ok(Some(request)) => {
                     executor
                         .execute_with_client_addr(request, Some(client_addr))
@@ -127,7 +127,7 @@ async fn handle_connection(
             }
         }
 
-        reset_oversized_empty_buffer(&mut input, READ_BUFFER_CAPACITY);
+        decoder.reset_if_empty(MAX_RETAINED_BUFFER_CAPACITY);
 
         if !output.is_empty() {
             if !write_response(&mut stream, &output, &mut shutdown).await? {

@@ -105,6 +105,271 @@ impl Parser {
     }
 }
 
+/// Incrementally decodes RESP2 frames from a connection-owned input buffer.
+///
+/// Append incoming bytes through [`Decoder::buffer_mut`], then call [`Decoder::decode`]
+/// until it returns `None`. Bytes already appended must remain in the buffer until
+/// consumed by `decode`.
+#[derive(Debug)]
+pub struct Decoder {
+    input: BytesMut,
+    initial_capacity: usize,
+    cursor: usize,
+    phase: DecodePhase,
+    arrays: Vec<ArrayState>,
+}
+
+impl Decoder {
+    /// Creates a decoder with the requested initial input-buffer capacity.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            input: BytesMut::with_capacity(capacity),
+            initial_capacity: capacity,
+            cursor: 0,
+            phase: DecodePhase::Type,
+            arrays: Vec::new(),
+        }
+    }
+
+    /// Returns the input buffer to which the caller appends newly read bytes.
+    pub fn buffer_mut(&mut self) -> &mut BytesMut {
+        &mut self.input
+    }
+
+    /// Decodes one complete frame, retaining parsing progress when input is partial.
+    pub fn decode(&mut self) -> Result<Option<Frame>, ProtocolError> {
+        match self.decode_parsed() {
+            Ok(Some(parsed)) => {
+                let frame_bytes = self.input.split_to(self.cursor).freeze();
+                self.reset_parse_state();
+                Ok(Some(parsed.materialize(&frame_bytes)))
+            }
+            Ok(None) => Ok(None),
+            Err(error) => {
+                // Keep the input intact, matching Parser::parse's error behavior.
+                self.reset_parse_state();
+                Err(error)
+            }
+        }
+    }
+
+    /// Releases an oversized empty input allocation and restores the initial capacity.
+    /// Returns `true` when the buffer allocation was replaced.
+    pub fn reset_if_empty(&mut self, max_retained_capacity: usize) -> bool {
+        if !self.input.is_empty() {
+            return false;
+        }
+
+        self.reset_parse_state();
+        if self.input.capacity() <= max_retained_capacity {
+            return false;
+        }
+
+        self.input = BytesMut::with_capacity(self.initial_capacity);
+        true
+    }
+
+    fn decode_parsed(&mut self) -> Result<Option<ParsedFrame>, ProtocolError> {
+        loop {
+            match self.phase {
+                DecodePhase::Type => {
+                    if self.arrays.len() > MAX_NESTING_DEPTH {
+                        return Err(ProtocolError::NestingTooDeep);
+                    }
+                    if self.cursor == self.input.len() {
+                        return Ok(None);
+                    }
+
+                    let marker = self.input[self.cursor];
+                    self.cursor += 1;
+                    match marker {
+                        b'+' | b'-' | b':' | b'$' | b'*' => {
+                            self.phase = DecodePhase::Line {
+                                marker,
+                                start: self.cursor,
+                            };
+                        }
+                        other => return Err(ProtocolError::UnknownType(other)),
+                    }
+                }
+                DecodePhase::Line { marker, start } => {
+                    let mut line_end = self.cursor;
+                    let mut found_line_end = false;
+                    while line_end < self.input.len() {
+                        match self.input[line_end] {
+                            b'\n' => return Err(ProtocolError::InvalidLineEnding),
+                            b'\r' => {
+                                if line_end - start > MAX_LINE_LEN {
+                                    return Err(ProtocolError::LineTooLong);
+                                }
+                                if line_end + 1 == self.input.len() {
+                                    self.cursor = line_end;
+                                    return Ok(None);
+                                }
+                                if self.input[line_end + 1] != b'\n' {
+                                    return Err(ProtocolError::InvalidLineEnding);
+                                }
+                                self.cursor = line_end + 2;
+                                found_line_end = true;
+                                break;
+                            }
+                            _ => {
+                                if line_end - start >= MAX_LINE_LEN {
+                                    return Err(ProtocolError::LineTooLong);
+                                }
+                                line_end += 1;
+                                self.cursor = line_end;
+                            }
+                        }
+                    }
+
+                    if !found_line_end {
+                        return Ok(None);
+                    }
+
+                    self.phase = DecodePhase::Type;
+                    if let Some(parsed) = self.complete_line(marker, start..line_end)? {
+                        return Ok(Some(parsed));
+                    }
+                }
+                DecodePhase::Bulk {
+                    start,
+                    end,
+                    frame_end,
+                } => {
+                    if frame_end > self.input.len() {
+                        return Ok(None);
+                    }
+                    if self.input[end] != b'\r' || self.input[end + 1] != b'\n' {
+                        return Err(ProtocolError::MissingBulkTerminator);
+                    }
+
+                    self.cursor = frame_end;
+                    self.phase = DecodePhase::Type;
+                    if let Some(parsed) = self.complete_frame(ParsedFrame::BulkString(Some(
+                        start..end,
+                    ))) {
+                        return Ok(Some(parsed));
+                    }
+                }
+            }
+        }
+    }
+
+    fn complete_line(
+        &mut self,
+        marker: u8,
+        line: Range<usize>,
+    ) -> Result<Option<ParsedFrame>, ProtocolError> {
+        match marker {
+            b'+' => Ok(self.complete_frame(ParsedFrame::SimpleString(line))),
+            b'-' => Ok(self.complete_frame(ParsedFrame::Error(line))),
+            b':' => {
+                let value = parse_integer(&self.input[line])?;
+                Ok(self.complete_frame(ParsedFrame::Integer(value)))
+            }
+            b'$' => {
+                let length = parse_integer(&self.input[line])?;
+                if length == -1 {
+                    return Ok(self.complete_frame(ParsedFrame::BulkString(None)));
+                }
+                if length < -1 {
+                    return Err(ProtocolError::InvalidInteger);
+                }
+
+                let length = usize::try_from(length).map_err(|_| ProtocolError::BulkTooLarge)?;
+                if length > MAX_BULK_LEN {
+                    return Err(ProtocolError::BulkTooLarge);
+                }
+
+                let start = self.cursor;
+                let end = start
+                    .checked_add(length)
+                    .ok_or(ProtocolError::LengthOverflow)?;
+                let frame_end = end.checked_add(2).ok_or(ProtocolError::LengthOverflow)?;
+                self.phase = DecodePhase::Bulk {
+                    start,
+                    end,
+                    frame_end,
+                };
+                Ok(None)
+            }
+            b'*' => {
+                let length = parse_integer(&self.input[line])?;
+                if length == -1 {
+                    return Ok(self.complete_frame(ParsedFrame::Array(None)));
+                }
+                if length < -1 {
+                    return Err(ProtocolError::InvalidInteger);
+                }
+
+                let length = usize::try_from(length).map_err(|_| ProtocolError::ArrayTooLarge)?;
+                if length > MAX_ARRAY_LEN {
+                    return Err(ProtocolError::ArrayTooLarge);
+                }
+                if length == 0 {
+                    return Ok(self.complete_frame(ParsedFrame::Array(Some(Vec::new()))));
+                }
+                if self.arrays.len() >= MAX_NESTING_DEPTH {
+                    return Err(ProtocolError::NestingTooDeep);
+                }
+
+                // Do not allocate based on the peer-declared element count.
+                self.arrays.push(ArrayState {
+                    remaining: length,
+                    values: Vec::new(),
+                });
+                Ok(None)
+            }
+            _ => unreachable!("only RESP line markers enter the line parser"),
+        }
+    }
+
+    fn complete_frame(&mut self, mut frame: ParsedFrame) -> Option<ParsedFrame> {
+        loop {
+            let Some(parent) = self.arrays.last_mut() else {
+                return Some(frame);
+            };
+
+            parent.values.push(frame);
+            parent.remaining -= 1;
+            if parent.remaining != 0 {
+                return None;
+            }
+
+            let completed = self.arrays.pop().expect("the parent array exists");
+            frame = ParsedFrame::Array(Some(completed.values));
+        }
+    }
+
+    fn reset_parse_state(&mut self) {
+        self.cursor = 0;
+        self.phase = DecodePhase::Type;
+        self.arrays.clear();
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DecodePhase {
+    Type,
+    Line {
+        marker: u8,
+        start: usize,
+    },
+    Bulk {
+        start: usize,
+        end: usize,
+        frame_end: usize,
+    },
+}
+
+#[derive(Debug)]
+struct ArrayState {
+    remaining: usize,
+    values: Vec<ParsedFrame>,
+}
+
+#[derive(Debug)]
 enum ParsedFrame {
     SimpleString(Range<usize>),
     Error(Range<usize>),
@@ -319,7 +584,7 @@ fn encode_unsigned(mut value: u64, dst: &mut BytesMut) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Frame, Parser, ProtocolError};
+    use super::{Decoder, Frame, Parser, ProtocolError, MAX_NESTING_DEPTH};
     use bytes::{Bytes, BytesMut};
 
     fn parse_all(mut input: BytesMut) -> Vec<Frame> {
@@ -386,6 +651,99 @@ mod tests {
 
         assert_eq!(Parser::parse(&mut input).unwrap(), None);
         assert_eq!(input, original);
+    }
+
+    #[test]
+    fn decoder_handles_fragmented_nested_arrays_bulk_strings_and_pipeline() {
+        let encoded = &b"*2\r\n+one\r\n*2\r\n$5\r\nhello\r\n:7\r\n$3\r\nhey\r\n"[..];
+        let mut decoder = Decoder::with_capacity(8);
+        let mut frames = Vec::new();
+
+        for chunk in encoded.chunks(1) {
+            decoder.buffer_mut().extend_from_slice(chunk);
+            while let Some(frame) = decoder.decode().unwrap() {
+                frames.push(frame);
+            }
+        }
+
+        assert_eq!(
+            frames,
+            vec![
+                Frame::Array(Some(vec![
+                    Frame::SimpleString(Bytes::from_static(b"one")),
+                    Frame::Array(Some(vec![
+                        Frame::BulkString(Some(Bytes::from_static(b"hello"))),
+                        Frame::Integer(7),
+                    ])),
+                ])),
+                Frame::BulkString(Some(Bytes::from_static(b"hey"))),
+            ]
+        );
+    }
+
+    #[test]
+    fn decoder_retains_partial_bulk_state_until_the_payload_arrives() {
+        let mut decoder = Decoder::with_capacity(16);
+        decoder.buffer_mut().extend_from_slice(b"$5\r\nhel");
+        assert_eq!(decoder.decode().unwrap(), None);
+
+        decoder.buffer_mut().extend_from_slice(b"lo\r");
+        assert_eq!(decoder.decode().unwrap(), None);
+
+        decoder.buffer_mut().extend_from_slice(b"\n");
+        assert_eq!(
+            decoder.decode().unwrap(),
+            Some(Frame::BulkString(Some(Bytes::from_static(b"hello"))))
+        );
+    }
+
+    #[test]
+    fn decoder_resets_an_oversized_empty_input_buffer_after_consumption() {
+        let mut decoder = Decoder::with_capacity(16);
+        decoder.buffer_mut().reserve(128 * 1024);
+        decoder.buffer_mut().extend_from_slice(b"+ok\r\n");
+
+        assert_eq!(
+            decoder.decode().unwrap(),
+            Some(Frame::SimpleString(Bytes::from_static(b"ok")))
+        );
+        assert!(decoder.buffer_mut().is_empty());
+        assert!(decoder.reset_if_empty(64 * 1024));
+        assert!(decoder.buffer_mut().capacity() <= 64 * 1024);
+    }
+
+    #[test]
+    fn decoder_matches_parser_at_the_nesting_depth_boundary() {
+        let mut valid = BytesMut::new();
+        for _ in 0..MAX_NESTING_DEPTH {
+            valid.extend_from_slice(b"*1\r\n");
+        }
+        valid.extend_from_slice(b"*0\r\n");
+
+        let mut parser_input = valid.clone();
+        assert!(Parser::parse(&mut parser_input).unwrap().is_some());
+
+        let mut decoder = Decoder::with_capacity(valid.len());
+        decoder.buffer_mut().extend_from_slice(&valid);
+        assert!(decoder.decode().unwrap().is_some());
+
+        let mut too_deep = BytesMut::new();
+        for _ in 0..=MAX_NESTING_DEPTH {
+            too_deep.extend_from_slice(b"*1\r\n");
+        }
+
+        let mut parser_input = too_deep.clone();
+        assert_eq!(
+            Parser::parse(&mut parser_input).unwrap_err(),
+            ProtocolError::NestingTooDeep
+        );
+
+        let mut decoder = Decoder::with_capacity(too_deep.len());
+        decoder.buffer_mut().extend_from_slice(&too_deep);
+        assert_eq!(
+            decoder.decode().unwrap_err(),
+            ProtocolError::NestingTooDeep
+        );
     }
 
     #[test]
