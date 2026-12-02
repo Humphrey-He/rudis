@@ -24,7 +24,7 @@ use crate::{
     cmd::Dispatcher,
     metrics::{MetricsRegistry, ShardSnapshot},
     protocol::Frame,
-    storage::{DataValue, KeySnapshot, ShardedDb},
+    storage::{DataValue, KeyScanPage, KeySnapshot, ShardedDb},
     CommandExecutor,
 };
 
@@ -223,6 +223,44 @@ struct KeyListItem {
     size_bytes: usize,
 }
 
+/// Collects one admin key-listing page: up to `limit` keys matching `pattern`
+/// (and `type_filter`), starting at `cursor`.
+///
+/// `ShardedDb::scan_keys` bounds how many shard entries a single call examines
+/// (`limit * 4`, at least 64) to keep one request cheap, so a single call can
+/// return fewer matches than requested — or none at all — while matching keys
+/// still sit deeper in the keyspace. Handing that internal batch straight to
+/// the API made sparse patterns (e.g. `sim:hot:*` with 8 matching keys among
+/// tens of thousands of others) surface as empty pages whose cursors advanced
+/// by examined-entry offsets. The admin contract is page-oriented instead:
+/// keep scanning until the page holds `limit` matches or the keyspace is
+/// exhausted. The returned cursor still points past the last returned key, so
+/// following pages walks the keyspace in order and ends with cursor `0`.
+fn collect_key_page(
+    database: &ShardedDb,
+    cursor: u64,
+    pattern: Option<&[u8]>,
+    type_filter: Option<&str>,
+    limit: usize,
+) -> KeyScanPage {
+    let mut keys = Vec::with_capacity(limit);
+    loop {
+        let page = database.scan_keys(cursor, pattern, type_filter, limit);
+        keys.extend(page.keys);
+        // `scan_keys` advances the cursor past every entry it examined, so a
+        // cursor that fails to move means the scan is over. The comparison
+        // also keeps the loop finite should that invariant ever break.
+        let exhausted = page.next_cursor == 0 || page.next_cursor <= cursor;
+        if keys.len() >= limit || exhausted {
+            return KeyScanPage {
+                keys,
+                next_cursor: if exhausted { 0 } else { page.next_cursor },
+            };
+        }
+        cursor = page.next_cursor;
+    }
+}
+
 async fn list_keys(
     State(state): State<AdminState>,
     Query(query): Query<KeyListQuery>,
@@ -251,7 +289,8 @@ async fn list_keys(
         ));
     }
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
-    let page = state.database.scan_keys(
+    let page = collect_key_page(
+        &state.database,
         cursor,
         query.pattern.as_deref().map(str::as_bytes),
         type_filter,
@@ -768,10 +807,14 @@ impl IntoResponse for ApiError {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_frame, parse_data_value, tokenize_command, validate_admin_addr};
+    use super::{
+        collect_key_page, format_frame, parse_data_value, tokenize_command, validate_admin_addr,
+    };
     use crate::protocol::Frame;
+    use crate::storage::{DataValue, KeyScanPage, ShardedDb};
     use bytes::Bytes;
     use serde_json::json;
+    use std::collections::HashSet;
     use std::net::SocketAddr;
 
     #[test]
@@ -822,5 +865,201 @@ mod tests {
             validate_admin_addr(public).unwrap_err().kind(),
             std::io::ErrorKind::InvalidInput
         );
+    }
+
+    /// Mirrors the production reproduction: a dense `sim:str:*` family
+    /// (20,000 keys) plus the sparse `sim:hot:{0..7}` family. A single
+    /// `scan_keys` call only examines `limit * 4` entries, so the hot keys sit
+    /// far beyond its first batch and used to come back as an empty page.
+    fn seed_sim_families(db: &ShardedDb) {
+        for index in 0..20_000 {
+            db.set_value_with_ttl(
+                Bytes::from(format!("sim:str:{index}")),
+                DataValue::String(Bytes::from_static(b"v")),
+                None,
+            )
+            .unwrap();
+        }
+        for index in 0..8 {
+            db.set_value_with_ttl(
+                Bytes::from(format!("sim:hot:{index}")),
+                DataValue::String(Bytes::from_static(b"v")),
+                None,
+            )
+            .unwrap();
+        }
+    }
+
+    fn page_key_names(page: &KeyScanPage) -> HashSet<String> {
+        page.keys
+            .iter()
+            .map(|key| String::from_utf8_lossy(key.key.as_ref()).into_owned())
+            .collect()
+    }
+
+    /// Direct regression for the reported bug: `GET /api/keys?pattern=sim:hot:*`
+    /// returned `{"keys":[],"next_cursor":"64"}` even though the 8 hot keys
+    /// existed. A page must hold every match when the family is smaller than
+    /// the limit, and the scan must then be complete (cursor `0`).
+    #[test]
+    fn sparse_wildcard_page_returns_every_sparse_match() {
+        let db = ShardedDb::new(64).unwrap();
+        seed_sim_families(&db);
+
+        let page = collect_key_page(&db, 0, Some(b"sim:hot:*"), None, 50);
+        assert_eq!(page.keys.len(), 8);
+        assert_eq!(page.next_cursor, 0);
+        assert_eq!(
+            page_key_names(&page),
+            (0..8)
+                .map(|index| format!("sim:hot:{index}"))
+                .collect::<HashSet<_>>()
+        );
+    }
+
+    /// Exact pattern on the same sparse family: the single match used to be
+    /// skipped by the first scan batch and the page came back empty.
+    #[test]
+    fn sparse_exact_pattern_page_returns_its_match() {
+        let db = ShardedDb::new(64).unwrap();
+        seed_sim_families(&db);
+
+        let page = collect_key_page(&db, 0, Some(b"sim:hot:3"), None, 50);
+        assert_eq!(page.keys.len(), 1);
+        assert_eq!(page.next_cursor, 0);
+        assert_eq!(
+            page_key_names(&page),
+            ["sim:hot:3".to_owned()].into_iter().collect()
+        );
+    }
+
+    /// A pattern with no match at all ends the scan: empty page, terminal
+    /// cursor (previously an empty page carried a mid-keyspace cursor).
+    #[test]
+    fn unmatched_pattern_page_is_empty_and_terminal() {
+        let db = ShardedDb::new(64).unwrap();
+        seed_sim_families(&db);
+
+        let page = collect_key_page(&db, 0, Some(b"sim:gone:*"), None, 50);
+        assert!(page.keys.is_empty());
+        assert_eq!(page.next_cursor, 0);
+    }
+
+    /// Dense family paginated with `limit=1`: every page holds exactly one
+    /// match, cursors advance, and the walk terminates with cursor `0` having
+    /// collected the whole family.
+    #[test]
+    fn wildcard_pages_with_limit_one_walk_the_whole_family() {
+        let db = ShardedDb::new(8).unwrap();
+        for index in 0..10 {
+            db.set_value_with_ttl(
+                Bytes::from(format!("dense:{index}")),
+                DataValue::String(Bytes::from_static(b"v")),
+                None,
+            )
+            .unwrap();
+        }
+
+        let mut collected = HashSet::new();
+        let mut cursor = 0;
+        while cursor != 0 {
+            let page = collect_key_page(&db, cursor, Some(b"dense:*"), None, 1);
+            assert_eq!(page.keys.len(), 1);
+            collected.extend(page_key_names(&page));
+            cursor = page.next_cursor;
+        }
+        assert_eq!(
+            collected,
+            (0..10)
+                .map(|index| format!("dense:{index}"))
+                .collect::<HashSet<_>>()
+        );
+    }
+
+    /// Pages split across cursors must not drop or repeat matches: the first
+    /// page fills to the limit, the continuation collects the remainder, and
+    /// together they still cover the whole sparse family exactly once.
+    #[test]
+    fn split_pages_cover_the_sparse_family_exactly_once() {
+        let db = ShardedDb::new(64).unwrap();
+        seed_sim_families(&db);
+
+        let first = collect_key_page(&db, 0, Some(b"sim:hot:*"), None, 3);
+        assert_eq!(first.keys.len(), 3);
+        assert_ne!(first.next_cursor, 0);
+
+        let rest = collect_key_page(&db, first.next_cursor, Some(b"sim:hot:*"), None, 50);
+        assert_eq!(rest.keys.len(), 5);
+        assert_eq!(rest.next_cursor, 0);
+
+        let mut covered = page_key_names(&first);
+        covered.extend(page_key_names(&rest));
+        assert_eq!(
+            covered,
+            (0..8)
+                .map(|index| format!("sim:hot:{index}"))
+                .collect::<HashSet<_>>()
+        );
+    }
+
+    /// Glob metacharacters (`*`, `?`, `.`, `+`, `[`) match literally, and `?`
+    /// still stands for exactly one character.
+    #[test]
+    fn glob_special_characters_match_literally() {
+        let db = ShardedDb::new(4).unwrap();
+        for key in ["sim:str:.*", "sim:str:ab", "sim:str:a+b", "sim:str:ax"] {
+            db.set_value_with_ttl(
+                Bytes::from(key),
+                DataValue::String(Bytes::from_static(b"v")),
+                None,
+            )
+            .unwrap();
+        }
+
+        let dot_star = collect_key_page(&db, 0, Some(b"sim:str:.*"), None, 10);
+        assert_eq!(
+            page_key_names(&dot_star),
+            ["sim:str:.*".to_owned()].into_iter().collect()
+        );
+
+        let single = collect_key_page(&db, 0, Some(b"sim:str:?"), None, 10);
+        assert_eq!(
+            page_key_names(&single),
+            ["sim:str:ab".to_owned()].into_iter().collect()
+        );
+
+        let question_tail = collect_key_page(&db, 0, Some(b"sim:str:a?"), None, 10);
+        assert_eq!(
+            page_key_names(&question_tail),
+            ["sim:str:ax".to_owned()].into_iter().collect()
+        );
+
+        let bracket = collect_key_page(&db, 0, Some(b"sim:str:["), None, 10);
+        assert!(bracket.keys.is_empty());
+        assert_eq!(bracket.next_cursor, 0);
+    }
+
+    /// The type filter keeps applying across the whole page, including when the
+    /// page had to walk past the first scan batch to fill up.
+    #[test]
+    fn type_filter_applies_to_sparse_pages() {
+        let db = ShardedDb::new(64).unwrap();
+        seed_sim_families(&db);
+        db.set_value_with_ttl(
+            Bytes::from_static(b"sim:hot:7"),
+            DataValue::List(vec![Bytes::from_static(b"v")].into()),
+            None,
+        )
+        .unwrap();
+
+        let strings = collect_key_page(&db, 0, Some(b"sim:hot:*"), Some("string"), 50);
+        assert_eq!(strings.keys.len(), 7);
+        assert!(strings.keys.iter().all(|key| key.value_type == "string"));
+        assert_eq!(strings.next_cursor, 0);
+
+        let lists = collect_key_page(&db, 0, Some(b"sim:hot:*"), Some("list"), 50);
+        assert_eq!(lists.keys.len(), 1);
+        assert_eq!(lists.keys[0].value_type, "list");
+        assert_eq!(lists.next_cursor, 0);
     }
 }
