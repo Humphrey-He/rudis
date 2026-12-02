@@ -962,10 +962,13 @@ mod tests {
 
         let mut collected = HashSet::new();
         let mut cursor = 0;
-        while cursor != 0 {
+        loop {
             let page = collect_key_page(&db, cursor, Some(b"dense:*"), None, 1);
             assert_eq!(page.keys.len(), 1);
             collected.extend(page_key_names(&page));
+            if page.next_cursor == 0 {
+                break;
+            }
             cursor = page.next_cursor;
         }
         assert_eq!(
@@ -1023,10 +1026,9 @@ mod tests {
         );
 
         let single = collect_key_page(&db, 0, Some(b"sim:str:?"), None, 10);
-        assert_eq!(
-            page_key_names(&single),
-            ["sim:str:ab".to_owned()].into_iter().collect()
-        );
+        // `?` stands for exactly one character; none of the seeded keys
+        // (".*", "ab", "a+b", "ax") has exactly one character after "sim:str:".
+        assert!(single.keys.is_empty());
 
         let question_tail = collect_key_page(&db, 0, Some(b"sim:str:a?"), None, 10);
         assert_eq!(
