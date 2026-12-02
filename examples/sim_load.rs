@@ -16,14 +16,14 @@
 //! `len+48`, hash field `f+v+80`, entry overhead ~64. A single key whose accounted
 //! size exceeds the per-shard budget is evicted immediately after insert (silent
 //! empty reads, no slowlog). Therefore:
-//!   * `big:list` / `big:set` elements MUST stay <= 8 bytes. At `--big-size 120000`:
-//!     list `120k*(8+32) = 4.8 MB`, set `120k*(8+48) = 6.7 MB` — both < 8 MiB.
-//!     Raising `--big-size` past ~200k (list) / ~140k (set), or using larger
-//!     elements, risks self-eviction. The slow-read phase checks liveness first.
-//!   * `--slowlog-keys 200000` tiny strings (~8 B value) spread across shards:
-//!     ~16-20 MB total. This is the reliable >10 ms slowlog trigger via `MGET`.
-//!   * `--cold-keys 20000` (~32 B values) + hot/hash/list/set/ttl samples: a few MB.
-//!   * Default total server-side data is ~30 MB, far below 512 MB.
+//!     * `big:list` / `big:set` elements MUST stay <= 8 bytes. At `--big-size 120000`:
+//!       list `120k*(8+32) = 4.8 MB`, set `120k*(8+48) = 6.7 MB` — both < 8 MiB.
+//!       Raising `--big-size` past ~200k (list) / ~140k (set), or using larger
+//!       elements, risks self-eviction. The slow-read phase checks liveness first.
+//!     * `--slowlog-keys 200000` tiny strings (~8 B value) spread across shards:
+//!       ~16-20 MB total. This is the reliable >10 ms slowlog trigger via `MGET`.
+//!     * `--cold-keys 20000` (~32 B values) + hot/hash/list/set/ttl samples: a few MB.
+//!     * Default total server-side data is ~30 MB, far below 512 MB.
 //! Scaling `--cold-keys` / `--slowlog-keys` grows memory roughly linearly
 //! (~100 B/key across shards); scaling `--big-size` grows a SINGLE key and hits the
 //! per-shard ceiling first. Client-side pools cost ~40 B/key; the reused 200k-key
@@ -1105,7 +1105,7 @@ async fn main() -> Result<(), ConnError> {
 
     while Instant::now() < deadline {
         let wave_start = Instant::now();
-        let level = if wave_idx % 2 == 0 {
+        let level = if wave_idx.is_multiple_of(2) {
             Level::Low
         } else {
             Level::High
