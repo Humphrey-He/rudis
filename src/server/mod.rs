@@ -687,7 +687,7 @@ mod tests {
     async fn peer_fin_does_not_cancel_an_ordinary_pending_command() {
         let (started_tx, started_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
-        let (completed_tx, completed_rx) = oneshot::channel();
+        let (completed_tx, mut completed_rx) = oneshot::channel();
         let executor = Arc::new(PendingCompletionExecutor {
             started: Mutex::new(Some(started_tx)),
             release: Mutex::new(Some(release_rx)),
