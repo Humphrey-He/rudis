@@ -49,6 +49,11 @@ struct Args {
     #[cfg(feature = "admin-ui")]
     #[arg(long, default_value = "127.0.0.1:18084")]
     admin_addr: SocketAddr,
+
+    /// Disable the HTTP administration listener while keeping the UI compiled in.
+    #[cfg(feature = "admin-ui")]
+    #[arg(long, default_value_t = false)]
+    disable_admin: bool,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -123,9 +128,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
         tokio::spawn(async move {
             #[cfg(feature = "admin-ui")]
             {
-                tokio::select! {
-                    result = server::run_with_metrics(addr, dispatcher, server_shutdown, metrics) => result,
-                    result = rudis::admin::run(args.admin_addr, admin_state, admin_shutdown) => result,
+                if args.disable_admin {
+                    server::run_with_metrics(addr, dispatcher, server_shutdown, metrics).await
+                } else {
+                    tokio::select! {
+                        result = server::run_with_metrics(addr, dispatcher, server_shutdown, metrics) => result,
+                        result = rudis::admin::run(args.admin_addr, admin_state, admin_shutdown) => result,
+                    }
                 }
             }
 
