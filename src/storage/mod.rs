@@ -213,12 +213,7 @@ impl Shard {
         })
     }
 
-    fn insert_entry(
-        &mut self,
-        key: Bytes,
-        entry: Entry,
-        retired_entries: &mut Vec<RetiredEntry>,
-    ) {
+    fn insert_entry(&mut self, key: Bytes, entry: Entry, retired_entries: &mut Vec<RetiredEntry>) {
         if let Some(retired_entry) = self.remove_entry(&key) {
             retired_entries.push(retired_entry);
         }
