@@ -1,8 +1,8 @@
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{
     net::SocketAddr,
     sync::atomic::{AtomicU64, Ordering},
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SLOWLOG_CAPACITY: usize = 128;
 const SLOWLOG_COMMAND_BYTES: usize = 32;
@@ -10,9 +10,33 @@ const SLOWLOG_CLIENT_ADDR_BYTES: usize = 48;
 const DEFAULT_SLOWLOG_THRESHOLD_MICROS: u64 = 10_000;
 const COUNTER_STRIPES: usize = 64;
 const COMMAND_NAMES: [&str; 27] = [
-    "PING", "ECHO", "GET", "SET", "HSET", "HGET", "HDEL", "HGETALL", "LPUSH", "RPUSH",
-    "LPOP", "RPOP", "LRANGE", "SADD", "SREM", "SMEMBERS", "SISMEMBER", "DEL", "EXISTS",
-    "EXPIRE", "PEXPIREAT", "TTL", "INCR", "DECR", "MGET", "MSET", "OTHER",
+    "PING",
+    "ECHO",
+    "GET",
+    "SET",
+    "HSET",
+    "HGET",
+    "HDEL",
+    "HGETALL",
+    "LPUSH",
+    "RPUSH",
+    "LPOP",
+    "RPOP",
+    "LRANGE",
+    "SADD",
+    "SREM",
+    "SMEMBERS",
+    "SISMEMBER",
+    "DEL",
+    "EXISTS",
+    "EXPIRE",
+    "PEXPIREAT",
+    "TTL",
+    "INCR",
+    "DECR",
+    "MGET",
+    "MSET",
+    "OTHER",
 ];
 
 static NEXT_COUNTER_STRIPE: AtomicU64 = AtomicU64::new(0);
@@ -216,8 +240,8 @@ impl MetricsRegistry {
         }
         let client_addr = client_addr.map(|address| address.to_string());
         let full_address_bytes = client_addr.as_deref().unwrap_or_default().as_bytes();
-        let address_bytes = &full_address_bytes
-            [..full_address_bytes.len().min(SLOWLOG_CLIENT_ADDR_BYTES)];
+        let address_bytes =
+            &full_address_bytes[..full_address_bytes.len().min(SLOWLOG_CLIENT_ADDR_BYTES)];
         slot.client_addr_len
             .store(address_bytes.len() as u64, Ordering::Relaxed);
         for (index, word) in slot.client_addr.iter().enumerate() {
@@ -243,8 +267,10 @@ impl MetricsRegistry {
     }
 
     pub fn clear_slowlog(&self) {
-        self.slowlog_clear_sequence
-            .store(self.slowlog_sequence.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.slowlog_clear_sequence.store(
+            self.slowlog_sequence.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
     }
 
     pub fn command_stats(&self) -> Vec<CommandStat> {
@@ -252,18 +278,18 @@ impl MetricsRegistry {
             .iter()
             .enumerate()
             .filter_map(|(index, command)| {
-                let (calls, total_duration_micros) = self.counters.iter().fold(
-                    (0_u64, 0_u64),
-                    |(calls, duration), stripe| {
-                        let counter = &stripe.commands[index];
-                        (
-                            calls.saturating_add(counter.calls.load(Ordering::Relaxed)),
-                            duration.saturating_add(
-                                counter.total_duration_micros.load(Ordering::Relaxed),
-                            ),
-                        )
-                    },
-                );
+                let (calls, total_duration_micros) =
+                    self.counters
+                        .iter()
+                        .fold((0_u64, 0_u64), |(calls, duration), stripe| {
+                            let counter = &stripe.commands[index];
+                            (
+                                calls.saturating_add(counter.calls.load(Ordering::Relaxed)),
+                                duration.saturating_add(
+                                    counter.total_duration_micros.load(Ordering::Relaxed),
+                                ),
+                            )
+                        });
                 (calls > 0).then(|| CommandStat {
                     command,
                     calls,
