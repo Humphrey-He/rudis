@@ -107,8 +107,8 @@ fn decoder_drains_multiple_complete_pipeline_frames_from_one_buffer() {
 
     let mut decoder = Decoder::with_capacity(input.len());
     decoder.buffer_mut().extend_from_slice(&input);
-    let decoded = std::iter::from_fn(|| decoder.decode().expect("valid pipeline frame"))
-        .collect::<Vec<_>>();
+    let decoded =
+        std::iter::from_fn(|| decoder.decode().expect("valid pipeline frame")).collect::<Vec<_>>();
 
     assert_eq!(decoded, expected);
     assert!(decoder.buffer_mut().is_empty());

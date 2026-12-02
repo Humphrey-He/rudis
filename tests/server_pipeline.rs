@@ -75,9 +75,12 @@ async fn server_accepts_fragmented_requests_and_reuses_connection_after_command_
         .expect("write partial request");
     let mut premature_response = [0_u8; 1];
     assert!(
-        timeout(Duration::from_millis(50), stream.read(&mut premature_response))
-            .await
-            .is_err(),
+        timeout(
+            Duration::from_millis(50),
+            stream.read(&mut premature_response)
+        )
+        .await
+        .is_err(),
         "server must wait for the complete request before responding"
     );
 

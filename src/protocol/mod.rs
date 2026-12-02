@@ -246,9 +246,9 @@ impl Decoder {
 
                     self.cursor = frame_end;
                     self.phase = DecodePhase::Type;
-                    if let Some(parsed) = self.complete_frame(ParsedFrame::BulkString(Some(
-                        start..end,
-                    ))) {
+                    if let Some(parsed) =
+                        self.complete_frame(ParsedFrame::BulkString(Some(start..end)))
+                    {
                         return Ok(Some(parsed));
                     }
                 }
@@ -740,10 +740,7 @@ mod tests {
 
         let mut decoder = Decoder::with_capacity(too_deep.len());
         decoder.buffer_mut().extend_from_slice(&too_deep);
-        assert_eq!(
-            decoder.decode().unwrap_err(),
-            ProtocolError::NestingTooDeep
-        );
+        assert_eq!(decoder.decode().unwrap_err(), ProtocolError::NestingTooDeep);
     }
 
     #[test]
