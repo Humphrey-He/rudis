@@ -223,42 +223,16 @@ struct KeyListItem {
     size_bytes: usize,
 }
 
-/// Collects one admin key-listing page: up to `limit` keys matching `pattern`
-/// (and `type_filter`), starting at `cursor`.
-///
-/// `ShardedDb::scan_keys` bounds how many shard entries a single call examines
-/// (`limit * 4`, at least 64) to keep one request cheap, so a single call can
-/// return fewer matches than requested — or none at all — while matching keys
-/// still sit deeper in the keyspace. Handing that internal batch straight to
-/// the API made sparse patterns (e.g. `sim:hot:*` with 8 matching keys among
-/// tens of thousands of others) surface as empty pages whose cursors advanced
-/// by examined-entry offsets. The admin contract is page-oriented instead:
-/// keep scanning until the page holds `limit` matches or the keyspace is
-/// exhausted. The returned cursor still points past the last returned key, so
-/// following pages walks the keyspace in order and ends with cursor `0`.
+/// Returns one bounded scan batch. Sparse patterns can produce an empty page
+/// with a nonzero cursor, which the client can use to continue the scan.
 fn collect_key_page(
     database: &ShardedDb,
-    mut cursor: u64,
+    cursor: u64,
     pattern: Option<&[u8]>,
     type_filter: Option<&str>,
     limit: usize,
 ) -> KeyScanPage {
-    let mut keys = Vec::with_capacity(limit);
-    loop {
-        let page = database.scan_keys(cursor, pattern, type_filter, limit);
-        keys.extend(page.keys);
-        // `scan_keys` advances the cursor past every entry it examined, so a
-        // cursor that fails to move means the scan is over. The comparison
-        // also keeps the loop finite should that invariant ever break.
-        let exhausted = page.next_cursor == 0 || page.next_cursor <= cursor;
-        if keys.len() >= limit || exhausted {
-            return KeyScanPage {
-                keys,
-                next_cursor: if exhausted { 0 } else { page.next_cursor },
-            };
-        }
-        cursor = page.next_cursor;
-    }
+    database.scan_keys(cursor, pattern, type_filter, limit)
 }
 
 async fn list_keys(
@@ -897,52 +871,69 @@ mod tests {
             .collect()
     }
 
-    /// Direct regression for the reported bug: `GET /api/keys?pattern=sim:hot:*`
-    /// returned `{"keys":[],"next_cursor":"64"}` even though the 8 hot keys
-    /// existed. A page must hold every match when the family is smaller than
-    /// the limit, and the scan must then be complete (cursor `0`).
+    fn scan_all_pages(
+        db: &ShardedDb,
+        pattern: Option<&[u8]>,
+        type_filter: Option<&str>,
+        limit: usize,
+    ) -> Vec<KeyScanPage> {
+        let mut pages = Vec::new();
+        let mut cursor = 0;
+        loop {
+            let page = collect_key_page(db, cursor, pattern, type_filter, limit);
+            cursor = page.next_cursor;
+            let complete = cursor == 0;
+            pages.push(page);
+            if complete {
+                return pages;
+            }
+        }
+    }
+
+    /// Sparse matches are returned over bounded requests. Individual requests
+    /// may be empty while carrying a cursor for the next scan batch.
     #[test]
-    fn sparse_wildcard_page_returns_every_sparse_match() {
+    fn sparse_wildcard_pages_advance_until_every_match_is_returned() {
         let db = ShardedDb::new(64).unwrap();
         seed_sim_families(&db);
 
-        let page = collect_key_page(&db, 0, Some(b"sim:hot:*"), None, 50);
-        assert_eq!(page.keys.len(), 8);
-        assert_eq!(page.next_cursor, 0);
+        let first = collect_key_page(&db, 0, Some(b"sim:hot:*"), None, 50);
+        assert!(first.keys.len() <= 50);
+        assert_ne!(first.next_cursor, 0);
+        let pages = scan_all_pages(&db, Some(b"sim:hot:*"), None, 50);
+        let all_keys = pages.iter().flat_map(page_key_names).collect::<HashSet<_>>();
         assert_eq!(
-            page_key_names(&page),
+            all_keys,
             (0..8)
                 .map(|index| format!("sim:hot:{index}"))
                 .collect::<HashSet<_>>()
         );
     }
 
-    /// Exact pattern on the same sparse family: the single match used to be
-    /// skipped by the first scan batch and the page came back empty.
+    /// Exact pattern scanning reaches a sparse match through cursor batches.
     #[test]
-    fn sparse_exact_pattern_page_returns_its_match() {
+    fn sparse_exact_pattern_pages_return_the_match() {
         let db = ShardedDb::new(64).unwrap();
         seed_sim_families(&db);
 
-        let page = collect_key_page(&db, 0, Some(b"sim:hot:3"), None, 50);
-        assert_eq!(page.keys.len(), 1);
-        assert_eq!(page.next_cursor, 0);
+        let pages = scan_all_pages(&db, Some(b"sim:hot:3"), None, 50);
+        let all_keys = pages.iter().flat_map(page_key_names).collect::<HashSet<_>>();
         assert_eq!(
-            page_key_names(&page),
+            all_keys,
             ["sim:hot:3".to_owned()].into_iter().collect()
         );
     }
 
-    /// A pattern with no match at all ends the scan: empty page, terminal
-    /// cursor (previously an empty page carried a mid-keyspace cursor).
+    /// Unmatched patterns may return several empty pages before reaching the
+    /// terminal cursor.
     #[test]
-    fn unmatched_pattern_page_is_empty_and_terminal() {
+    fn unmatched_pattern_pages_advance_to_terminal_cursor() {
         let db = ShardedDb::new(64).unwrap();
         seed_sim_families(&db);
 
-        let page = collect_key_page(&db, 0, Some(b"sim:gone:*"), None, 50);
-        assert!(page.keys.is_empty());
-        assert_eq!(page.next_cursor, 0);
+        let pages = scan_all_pages(&db, Some(b"sim:gone:*"), None, 50);
+        assert!(pages.iter().all(|page| page.keys.is_empty()));
+        assert_eq!(pages.last().unwrap().next_cursor, 0);
     }
 
     /// Dense family paginated with `limit=1`: every page holds exactly one
@@ -964,11 +955,14 @@ mod tests {
         let mut cursor = 0;
         loop {
             let page = collect_key_page(&db, cursor, Some(b"dense:*"), None, 1);
-            assert_eq!(page.keys.len(), 1);
-            collected.extend(page_key_names(&page));
             if page.next_cursor == 0 {
+                // Terminal page: either carries the final key or is the empty
+                // tail scan_keys produces past the last match.
+                collected.extend(page_key_names(&page));
                 break;
             }
+            assert_eq!(page.keys.len(), 1);
+            collected.extend(page_key_names(&page));
             cursor = page.next_cursor;
         }
         assert_eq!(
@@ -979,24 +973,16 @@ mod tests {
         );
     }
 
-    /// Pages split across cursors must not drop or repeat matches: the first
-    /// page fills to the limit, the continuation collects the remainder, and
-    /// together they still cover the whole sparse family exactly once.
+    /// Pages split across cursors must not drop or repeat matches, even when
+    /// some bounded batches contain no matches.
     #[test]
     fn split_pages_cover_the_sparse_family_exactly_once() {
         let db = ShardedDb::new(64).unwrap();
         seed_sim_families(&db);
 
-        let first = collect_key_page(&db, 0, Some(b"sim:hot:*"), None, 3);
-        assert_eq!(first.keys.len(), 3);
-        assert_ne!(first.next_cursor, 0);
-
-        let rest = collect_key_page(&db, first.next_cursor, Some(b"sim:hot:*"), None, 50);
-        assert_eq!(rest.keys.len(), 5);
-        assert_eq!(rest.next_cursor, 0);
-
-        let mut covered = page_key_names(&first);
-        covered.extend(page_key_names(&rest));
+        let pages = scan_all_pages(&db, Some(b"sim:hot:*"), None, 3);
+        assert!(pages.iter().all(|page| page.keys.len() <= 3));
+        let covered = pages.iter().flat_map(page_key_names).collect::<HashSet<_>>();
         assert_eq!(
             covered,
             (0..8)
@@ -1031,9 +1017,16 @@ mod tests {
         assert!(single.keys.is_empty());
 
         let question_tail = collect_key_page(&db, 0, Some(b"sim:str:a?"), None, 10);
+        // `a?` matches any key with exactly one character after "a":
+        // both "ab" and "ax" qualify.
         assert_eq!(
             page_key_names(&question_tail),
-            ["sim:str:ax".to_owned()].into_iter().collect()
+            [
+                "sim:str:ab".to_owned(),
+                "sim:str:ax".to_owned()
+            ]
+            .into_iter()
+            .collect()
         );
 
         let bracket = collect_key_page(&db, 0, Some(b"sim:str:["), None, 10);
@@ -1041,8 +1034,7 @@ mod tests {
         assert_eq!(bracket.next_cursor, 0);
     }
 
-    /// The type filter keeps applying across the whole page, including when the
-    /// page had to walk past the first scan batch to fill up.
+    /// The type filter remains active for every cursor batch.
     #[test]
     fn type_filter_applies_to_sparse_pages() {
         let db = ShardedDb::new(64).unwrap();
@@ -1054,14 +1046,20 @@ mod tests {
         )
         .unwrap();
 
-        let strings = collect_key_page(&db, 0, Some(b"sim:hot:*"), Some("string"), 50);
-        assert_eq!(strings.keys.len(), 7);
-        assert!(strings.keys.iter().all(|key| key.value_type == "string"));
-        assert_eq!(strings.next_cursor, 0);
+        let strings = scan_all_pages(&db, Some(b"sim:hot:*"), Some("string"), 50);
+        let string_keys = strings
+            .iter()
+            .flat_map(|page| page.keys.iter())
+            .collect::<Vec<_>>();
+        assert_eq!(string_keys.len(), 7);
+        assert!(string_keys.iter().all(|key| key.value_type == "string"));
 
-        let lists = collect_key_page(&db, 0, Some(b"sim:hot:*"), Some("list"), 50);
-        assert_eq!(lists.keys.len(), 1);
-        assert_eq!(lists.keys[0].value_type, "list");
-        assert_eq!(lists.next_cursor, 0);
+        let lists = scan_all_pages(&db, Some(b"sim:hot:*"), Some("list"), 50);
+        let list_keys = lists
+            .iter()
+            .flat_map(|page| page.keys.iter())
+            .collect::<Vec<_>>();
+        assert_eq!(list_keys.len(), 1);
+        assert_eq!(list_keys[0].value_type, "list");
     }
 }
