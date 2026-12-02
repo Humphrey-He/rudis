@@ -4,7 +4,7 @@
 Examples:
   python3 tests/load_generator.py --host 127.0.0.1 --port 6379 \
       --duration-secs 90 --prefix sim: --pipeline 16 --concurrency 16
-  python3 tests/load_generator.py --host 127.0.0.1 --admin-port 8080 \
+  python3 tests/load_generator.py --host 127.0.0.1 --admin-port 18084 \
       --prefix sim: --cleanup
 
 Cleanup uses the loopback Admin API because rudis does not expose Redis SCAN.
@@ -421,7 +421,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--host", default="127.0.0.1", help="Redis protocol host")
     parser.add_argument("--port", type=int, default=6379, help="Redis protocol port")
     parser.add_argument("--admin-host", default=None, help="Admin API host, defaults to --host")
-    parser.add_argument("--admin-port", type=int, default=8080, help="Admin API port")
+    parser.add_argument("--admin-port", type=int, default=18084, help="Admin API port")
     parser.add_argument("--duration-secs", type=int, default=90, help="total workload duration")
     parser.add_argument("--prefix", default="sim:", help="literal prefix for all generated keys")
     parser.add_argument("--pipeline", type=int, default=16, help="commands per pipeline")

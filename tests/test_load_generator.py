@@ -32,6 +32,7 @@ class CliAndWorkloadTests(unittest.TestCase):
 
         self.assertEqual(options.host, "127.0.0.1")
         self.assertEqual(options.port, 6379)
+        self.assertEqual(options.admin_port, 18084)
         self.assertEqual(options.duration_secs, 90)
         self.assertEqual(options.prefix, "sim:")
         self.assertEqual(options.pipeline, 16)
@@ -87,9 +88,12 @@ class CleanupTests(unittest.TestCase):
             {"keys": [{"key": "sim:two"}], "next_cursor": "0"},
         ]
 
-        keys = load_generator.collect_prefixed_keys("127.0.0.1", 8080, "sim:")
+        keys = load_generator.collect_prefixed_keys("127.0.0.1", 18084, "sim:")
 
         self.assertEqual(keys, ["sim:one", "sim:two"])
+        self.assertTrue(
+            request.call_args_list[0].args[0].startswith("http://127.0.0.1:18084/api/keys?")
+        )
         self.assertIn("pattern=sim%3A%2A", request.call_args_list[0].args[0])
 
     @mock.patch.object(load_generator, "_admin_json_request")
@@ -99,11 +103,11 @@ class CleanupTests(unittest.TestCase):
             {"deleted": True},
         ]
 
-        deleted = load_generator.cleanup_prefix("127.0.0.1", 8080, "sim:")
+        deleted = load_generator.cleanup_prefix("127.0.0.1", 18084, "sim:")
 
         self.assertEqual(deleted, 1)
         self.assertEqual(request.call_count, 2)
-        self.assertEqual(request.call_args_list[1].args[0], "http://127.0.0.1:8080/api/keys/sim%3Aone")
+        self.assertEqual(request.call_args_list[1].args[0], "http://127.0.0.1:18084/api/keys/sim%3Aone")
         self.assertEqual(request.call_args_list[1].kwargs["method"], "DELETE")
 
 
@@ -119,6 +123,7 @@ class SlowlogProbeTests(unittest.TestCase):
         snapshot = load_generator._slowlog_snapshot(options)
 
         self.assertEqual(snapshot, (8, 10000))
+        request.assert_called_once_with("http://127.0.0.1:18084/api/slowlog")
 
     @mock.patch.object(load_generator, "_admin_json_request")
     def test_slowlog_probe_accepts_only_new_hset_over_threshold(self, request):
@@ -136,6 +141,7 @@ class SlowlogProbeTests(unittest.TestCase):
         duration = load_generator._find_new_slow_hset(options, 10, 10000)
 
         self.assertEqual(duration, 12000)
+        request.assert_called_once_with("http://127.0.0.1:18084/api/slowlog")
 
     @mock.patch.object(load_generator, "_find_new_slow_hset")
     @mock.patch.object(load_generator, "_create_slowlog_sample")

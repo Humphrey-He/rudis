@@ -14,7 +14,7 @@ Rudis 使用 Rust 构建面向单机的内存数据服务，当前重点是分�
 - `src/cmd/` 实现命令解析与分派。命令错误编码为 RESP Error，允许连接继续处理后续帧。
 - `src/persistence/` 管理异步 AOF writer 和启动重放。AOF `always` 在响应前等待同步完成。
 - `src/metrics/` 管理原子统计与定长 slowlog。
-- `src/admin/` 和 `web/` 提供独立管理端口的 API 和静态 UI。
+- `src/admin/` 和 `web/` 提供独立管理端口 `127.0.0.1:18084` 的 API 和静态 UI。
 - `tests/` 是集成与边界测试目录。
 - `benches/` 由用户维护，Agent 不得创建、编辑、删除或格式化其中内容。Agent 可以查看既有基准，在云端运行并报告结果。
 

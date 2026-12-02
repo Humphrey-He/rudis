@@ -47,7 +47,7 @@ struct Args {
 
     /// HTTP address for the built-in administration panel.
     #[cfg(feature = "admin-ui")]
-    #[arg(long, default_value = "127.0.0.1:8080")]
+    #[arg(long, default_value = "127.0.0.1:18084")]
     admin_addr: SocketAddr,
 }
 

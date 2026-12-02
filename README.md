@@ -31,7 +31,7 @@ cargo build --release
 ./target/release/rudis --host 127.0.0.1 --port 6379 --shards 64
 ~~~
 
-Open the administration UI on its default loopback address at `http://127.0.0.1:8080/`. To enable AOF persistence, provide a path and select a policy.
+Open the administration UI on its default loopback address at `http://127.0.0.1:18084/`. To enable AOF persistence, provide a path and select a policy.
 
 ~~~sh
 ./target/release/rudis --aof ./data/appendonly.aof --appendfsync everysec

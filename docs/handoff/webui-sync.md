@@ -7,7 +7,7 @@
 - `src/metrics/` 提供命令数、连接数、Key 命中率、分片内存快照和 Slowlog 指标。
 - `src/storage/` 提供分片快照、游标 Key 扫描和管理面板数据读写接口。
 - `src/cmd/`、`src/server/`、`src/main.rs` 接入指标采集和管理服务。
-- Cargo 默认启用 `admin-ui` feature，管理服务默认监听 `127.0.0.1:8080`。
+- Cargo 默认启用 `admin-ui` feature，管理服务默认监听 `127.0.0.1:18084`。
 
 ## API 契约
 
