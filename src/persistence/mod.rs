@@ -4,7 +4,7 @@ use std::{io, path::Path, time::Duration};
 use thiserror::Error;
 use tokio::{
     fs::{File, OpenOptions},
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
     sync::{mpsc, oneshot},
     task::JoinHandle,
     time::{self, MissedTickBehavior},
@@ -52,11 +52,13 @@ impl AofWriter {
             return Err(AofError::InvalidQueueCapacity);
         }
 
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .create(true)
-            .append(true)
+            .read(true)
+            .write(true)
             .open(path)
             .await?;
+        scan_and_repair_tail(&mut file, |_, _| Ok(())).await?;
         let (sender, receiver) = mpsc::channel(queue_capacity);
         let writer_task = tokio::spawn(run_writer(file, receiver, policy));
 
@@ -184,21 +186,41 @@ pub async fn replay(
     path: impl AsRef<Path>,
     mut apply: impl FnMut(Frame) -> Frame,
 ) -> Result<usize, AofError> {
-    let mut file = match File::open(path).await {
+    let mut file = match OpenOptions::new().read(true).write(true).open(path).await {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(AofError::Io(error)),
     };
+
+    scan_and_repair_tail(&mut file, |frame, frame_index| {
+        let response = apply(frame);
+        if matches!(response, Frame::Error(_)) {
+            return Err(AofError::ReplayCommandFailed(frame_index));
+        }
+        Ok(())
+    })
+    .await
+}
+
+async fn scan_and_repair_tail(
+    file: &mut File,
+    mut apply: impl FnMut(Frame, usize) -> Result<(), AofError>,
+) -> Result<usize, AofError> {
+    file.seek(io::SeekFrom::Start(0)).await?;
     let mut buffer = BytesMut::with_capacity(DEFAULT_BUFFER_CAPACITY);
-    let mut applied = 0;
+    let mut applied = 0_usize;
+    let mut valid_length = 0_u64;
 
     loop {
         let read = file.read_buf(&mut buffer).await?;
-        while let Some(frame) = Parser::parse(&mut buffer)? {
-            let response = apply(frame);
-            if matches!(response, Frame::Error(_)) {
-                return Err(AofError::ReplayCommandFailed(applied + 1));
-            }
+        while !buffer.is_empty() {
+            let buffered_length = buffer.len();
+            let Some(frame) = Parser::parse(&mut buffer)? else {
+                break;
+            };
+            let consumed = buffered_length - buffer.len();
+            valid_length += u64::try_from(consumed).expect("frame length fits in u64");
+            apply(frame, applied + 1)?;
             applied += 1;
         }
 
@@ -208,17 +230,18 @@ pub async fn replay(
     }
 
     if !buffer.is_empty() {
-        return Err(AofError::TruncatedLog);
+        file.set_len(valid_length).await?;
     }
 
+    file.seek(io::SeekFrom::End(0)).await?;
     Ok(applied)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{replay, AofError, AofWriter, AppendFsync};
-    use crate::protocol::Frame;
-    use bytes::Bytes;
+    use crate::protocol::{Frame, ProtocolError};
+    use bytes::{Bytes, BytesMut};
     use std::{
         path::PathBuf,
         sync::atomic::{AtomicU64, Ordering},
@@ -241,6 +264,12 @@ mod tests {
             Frame::BulkString(Some(Bytes::from_static(key))),
             Frame::BulkString(Some(Bytes::from_static(value))),
         ]))
+    }
+
+    fn encode(frame: &Frame) -> Vec<u8> {
+        let mut encoded = BytesMut::new();
+        frame.encode(&mut encoded);
+        encoded.to_vec()
     }
 
     #[tokio::test]
@@ -299,7 +328,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replay_accepts_a_missing_file_and_rejects_a_truncated_frame() {
+    async fn replay_accepts_a_missing_file_and_truncates_only_an_incomplete_tail() {
         let missing = temporary_path("missing");
         assert_eq!(
             replay(&missing, |_| Frame::SimpleString(Bytes::from_static(b"OK")))
@@ -309,15 +338,83 @@ mod tests {
         );
 
         let truncated = temporary_path("truncated");
-        fs::write(&truncated, b"$4\r\nabc").await.unwrap();
-        assert!(matches!(
-            replay(&truncated, |_| Frame::SimpleString(Bytes::from_static(
-                b"OK"
-            )))
-            .await,
-            Err(AofError::TruncatedLog)
-        ));
+        let first = command(b"SET", b"key", b"value");
+        let valid_prefix = encode(&first);
+        let mut contents = valid_prefix.clone();
+        contents.extend_from_slice(b"$4\r\nabc");
+        fs::write(&truncated, contents).await.unwrap();
+
+        let mut replayed = Vec::new();
+        assert_eq!(
+            replay(&truncated, |frame| {
+                replayed.push(frame);
+                Frame::SimpleString(Bytes::from_static(b"OK"))
+            })
+            .await
+            .unwrap(),
+            1
+        );
+        assert_eq!(replayed, vec![first]);
+        assert_eq!(fs::read(&truncated).await.unwrap(), valid_prefix);
         fs::remove_file(truncated).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn replay_preserves_aof_after_protocol_corruption() {
+        let path = temporary_path("damaged");
+        let first = command(b"SET", b"first", b"1");
+        let last = command(b"SET", b"last", b"2");
+        let mut contents = encode(&first);
+        contents.extend_from_slice(b"?invalid\r\n");
+        contents.extend_from_slice(&encode(&last));
+        fs::write(&path, &contents).await.unwrap();
+
+        assert!(matches!(
+            AofWriter::start(&path, AppendFsync::No, 4).await,
+            Err(AofError::Protocol(ProtocolError::UnknownType(b'?')))
+        ));
+        assert_eq!(fs::read(&path).await.unwrap(), contents);
+
+        let mut replayed = Vec::new();
+        let result = replay(&path, |frame| {
+            replayed.push(frame);
+            Frame::SimpleString(Bytes::from_static(b"OK"))
+        })
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(AofError::Protocol(ProtocolError::UnknownType(b'?')))
+        ));
+        assert_eq!(replayed, vec![first]);
+        assert_eq!(fs::read(&path).await.unwrap(), contents);
+        fs::remove_file(path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn writer_start_repairs_incomplete_tail_before_appending() {
+        let path = temporary_path("writer-repair");
+        let first = command(b"SET", b"first", b"1");
+        let second = command(b"SET", b"second", b"2");
+        let mut contents = encode(&first);
+        contents.extend_from_slice(b"*2\r\n$3\r\nSET\r\n$4\r\nke");
+        fs::write(&path, contents).await.unwrap();
+
+        let (writer, task) = AofWriter::start(&path, AppendFsync::No, 4).await.unwrap();
+        writer.append(&second).await.unwrap();
+        drop(writer);
+        task.await.unwrap().unwrap();
+
+        let mut expected = encode(&first);
+        expected.extend_from_slice(&encode(&second));
+        assert_eq!(fs::read(&path).await.unwrap(), expected);
+        assert_eq!(
+            replay(&path, |_| Frame::SimpleString(Bytes::from_static(b"OK")))
+                .await
+                .unwrap(),
+            2
+        );
+        fs::remove_file(path).await.unwrap();
     }
 
     #[tokio::test]
