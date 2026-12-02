@@ -1,9 +1,9 @@
 use ahash::RandomState;
 use bytes::Bytes;
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::mem::size_of;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -12,6 +12,7 @@ use tokio::sync::watch;
 const DEFAULT_SHARD_COUNT: usize = 64;
 const CLEANUP_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_SAMPLED_SHARDS: usize = 8;
+const MAX_EXPIRED_PER_SHARD_CLEANUP: usize = 64;
 const EVICTION_SAMPLE_SIZE: usize = 5;
 const ENTRY_OVERHEAD_BYTES: usize = 64;
 const MAX_SCAN_RESULTS: usize = 200;
@@ -161,19 +162,24 @@ impl Entry {
 }
 
 type EntryMap = HashMap<Bytes, Entry, RandomState>;
+type ExpirationIndex = BTreeSet<(Instant, Bytes)>;
 
 struct Shard {
     entries: EntryMap,
+    expiration_index: ExpirationIndex,
     memory_usage: usize,
     memory_limit: Option<usize>,
+    evicted_keys: u64,
 }
 
 impl Shard {
     fn new(hash_builder: RandomState, memory_limit: Option<usize>) -> Self {
         Self {
             entries: HashMap::with_hasher(hash_builder),
+            expiration_index: BTreeSet::new(),
             memory_usage: 0,
             memory_limit,
+            evicted_keys: 0,
         }
     }
 
@@ -190,12 +196,11 @@ impl Shard {
         }
     }
 
-    fn remove_if_expired(&mut self, key: &Bytes, now: Instant) -> bool {
-        self.take_if_expired(key, now).is_some()
-    }
-
     fn remove_entry(&mut self, key: &Bytes) -> Option<Entry> {
         let entry = self.entries.remove(key)?;
+        if let Some(expires_at) = entry.expires_at {
+            self.expiration_index.remove(&(expires_at, key.clone()));
+        }
         self.memory_usage = self.memory_usage.saturating_sub(entry.estimated_bytes);
         Some(entry)
     }
@@ -204,8 +209,35 @@ impl Shard {
         self.remove_entry(&key);
         self.make_room(entry.estimated_bytes);
         self.memory_usage = self.memory_usage.saturating_add(entry.estimated_bytes);
+        if let Some(expires_at) = entry.expires_at {
+            self.expiration_index.insert((expires_at, key.clone()));
+        }
         self.entries.insert(key, entry);
         self.enforce_limit();
+    }
+
+    fn update_expiration(
+        &mut self,
+        key: &Bytes,
+        expires_at: Instant,
+        expires_at_unix_ms: u64,
+    ) -> bool {
+        let previous_expiration = {
+            let Some(entry) = self.entries.get_mut(key) else {
+                return false;
+            };
+            let previous_expiration = entry.expires_at;
+            entry.expires_at = Some(expires_at);
+            entry.expires_at_unix_ms = Some(expires_at_unix_ms);
+            previous_expiration
+        };
+
+        if let Some(previous_expiration) = previous_expiration {
+            self.expiration_index
+                .remove(&(previous_expiration, key.clone()));
+        }
+        self.expiration_index.insert((expires_at, key.clone()));
+        true
     }
 
     fn make_room(&mut self, additional_bytes: usize) {
@@ -239,19 +271,86 @@ impl Shard {
             .min_by_key(|(_, entry)| entry.last_access.load(Ordering::Relaxed))
             .map(|(key, _)| key.clone());
 
-        oldest_key.and_then(|key| self.remove_entry(&key)).is_some()
+        let evicted = oldest_key.and_then(|key| self.remove_entry(&key));
+        if evicted.is_some() {
+            self.evicted_keys = self.evicted_keys.saturating_add(1);
+        }
+        evicted.is_some()
     }
 
-    fn clean_expired(&mut self, now: Instant) {
-        let mut removed_bytes = 0usize;
-        self.entries.retain(|_, entry| {
-            let keep = entry.expires_at.is_none_or(|expires_at| expires_at > now);
-            if !keep {
-                removed_bytes = removed_bytes.saturating_add(entry.estimated_bytes);
+    fn set_memory_limit(&mut self, memory_limit: Option<usize>) -> Vec<Entry> {
+        self.memory_limit = memory_limit;
+        let Some(memory_limit) = memory_limit else {
+            return Vec::new();
+        };
+
+        let mut evicted_entries = Vec::new();
+        while self.memory_usage > memory_limit {
+            let oldest_key = self
+                .entries
+                .iter()
+                .take(EVICTION_SAMPLE_SIZE)
+                .min_by_key(|(_, entry)| entry.last_access.load(Ordering::Relaxed))
+                .map(|(key, _)| key.clone());
+            let Some(entry) = oldest_key.and_then(|key| self.remove_entry(&key)) else {
+                break;
+            };
+            self.evicted_keys = self.evicted_keys.saturating_add(1);
+            evicted_entries.push(entry);
+        }
+        evicted_entries
+    }
+
+    fn clean_expired(&mut self, now: Instant) -> Vec<Entry> {
+        let mut removed = Vec::new();
+        let mut processed = 0usize;
+
+        while processed < MAX_EXPIRED_PER_SHARD_CLEANUP {
+            let Some((expires_at, _)) = self.expiration_index.first() else {
+                break;
+            };
+            if *expires_at > now {
+                break;
             }
-            keep
-        });
-        self.memory_usage = self.memory_usage.saturating_sub(removed_bytes);
+
+            let (expires_at, key) = self
+                .expiration_index
+                .pop_first()
+                .expect("the first expiration index entry remains present");
+            processed += 1;
+            let is_current_expiration = self
+                .entries
+                .get(&key)
+                .is_some_and(|entry| entry.expires_at == Some(expires_at));
+            if is_current_expiration {
+                if let Some(entry) = self.remove_entry(&key) {
+                    removed.push(entry);
+                }
+            }
+        }
+
+        removed
+    }
+}
+
+struct ExpiringWriteGuard<'a> {
+    // Field order releases the shard lock before dropping a retired value.
+    shard: RwLockWriteGuard<'a, Shard>,
+    _retired_entry: Option<Entry>,
+    now: Instant,
+}
+
+impl std::ops::Deref for ExpiringWriteGuard<'_> {
+    type Target = Shard;
+
+    fn deref(&self) -> &Self::Target {
+        &self.shard
+    }
+}
+
+impl std::ops::DerefMut for ExpiringWriteGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.shard
     }
 }
 
@@ -260,6 +359,8 @@ pub struct ShardedDb {
     hash_builder: RandomState,
     cleanup_sequence: AtomicU64,
     access_sequence: AtomicU64,
+    max_memory_bytes: AtomicUsize,
+    max_memory_enabled: AtomicBool,
 }
 
 impl ShardedDb {
@@ -289,7 +390,43 @@ impl ShardedDb {
             hash_builder,
             cleanup_sequence: AtomicU64::new(0),
             access_sequence: AtomicU64::new(0),
+            max_memory_bytes: AtomicUsize::new(max_memory_bytes.unwrap_or_default()),
+            max_memory_enabled: AtomicBool::new(max_memory_bytes.is_some_and(|limit| limit > 0)),
         })
+    }
+
+    pub fn maxmemory(&self) -> Option<usize> {
+        self.max_memory_enabled
+            .load(Ordering::Acquire)
+            .then(|| self.max_memory_bytes.load(Ordering::Relaxed))
+    }
+
+    pub fn set_maxmemory(&self, max_memory_bytes: Option<usize>) {
+        let max_memory_bytes = max_memory_bytes.filter(|limit| *limit > 0);
+        let shard_count = self.shards.len();
+        let mut retired_entries = Vec::new();
+
+        for (index, shard) in self.shards.iter().enumerate() {
+            let memory_limit = max_memory_bytes
+                .map(|limit| limit / shard_count + usize::from(index < limit % shard_count));
+            retired_entries.extend(shard.write().set_memory_limit(memory_limit));
+        }
+
+        if let Some(limit) = max_memory_bytes {
+            self.max_memory_bytes.store(limit, Ordering::Relaxed);
+            self.max_memory_enabled.store(true, Ordering::Release);
+        } else {
+            self.max_memory_enabled.store(false, Ordering::Release);
+        }
+
+        drop(retired_entries);
+    }
+
+    pub fn evicted_keys(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|shard| shard.read().evicted_keys)
+            .fold(0_u64, u64::saturating_add)
     }
 
     pub fn memory_usage(&self) -> usize {
@@ -406,7 +543,7 @@ impl ShardedDb {
             }
         }
 
-        shard.write().remove_if_expired(key, Instant::now());
+        drop(self.write_shard_expiring(key));
         None
     }
 
@@ -451,10 +588,8 @@ impl ShardedDb {
         expiration: Option<Duration>,
         condition: SetCondition,
     ) -> Result<bool, ExpirationError> {
-        let shard_index = self.shard_index(key.as_ref());
-        let mut shard = self.shards[shard_index].write();
-        let now = Instant::now();
-        shard.remove_if_expired(&key, now);
+        let mut shard = self.write_shard_expiring(&key);
+        let now = shard.now;
 
         let expires_at = match expiration {
             Some(duration) => Some(
@@ -497,10 +632,8 @@ impl ShardedDb {
         timestamp_ms: u64,
         condition: SetCondition,
     ) -> Result<bool, ExpirationError> {
-        let shard_index = self.shard_index(key.as_ref());
-        let mut shard = self.shards[shard_index].write();
-        let now = Instant::now();
-        shard.remove_if_expired(&key, now);
+        let mut shard = self.write_shard_expiring(&key);
+        let now = shard.now;
 
         let exists = shard.entries.contains_key(&key);
         if (condition == SetCondition::IfAbsent && exists)
@@ -511,7 +644,9 @@ impl ShardedDb {
 
         let now_unix_ms = unix_time_ms();
         if timestamp_ms <= now_unix_ms {
-            shard.remove_entry(&key);
+            let removed_entry = shard.remove_entry(&key);
+            drop(shard);
+            drop(removed_entry);
             return Ok(true);
         }
         let duration = Duration::from_millis(timestamp_ms - now_unix_ms);
@@ -549,9 +684,7 @@ impl ShardedDb {
             }
         }
 
-        let mut guard = shard.write();
-        let now = Instant::now();
-        guard.remove_if_expired(key, now);
+        drop(self.write_shard_expiring(key));
         Ok(None)
     }
 
@@ -605,6 +738,7 @@ impl ShardedDb {
         let mut lock_order = shard_indexes.clone();
         lock_order.sort_unstable();
         lock_order.dedup();
+        let mut retired_entries = Vec::new();
         let mut guards = self.write_shards(&lock_order);
         let now = Instant::now();
         let mut found = 0;
@@ -614,7 +748,9 @@ impl ShardedDb {
                 .binary_search(&shard_index)
                 .expect("every selected shard is locked");
             let shard = &mut guards[guard_index];
-            shard.remove_if_expired(key, now);
+            if let Some(entry) = shard.take_if_expired(key, now) {
+                retired_entries.push(entry);
+            }
             if let Some(entry) = shard.entries.get(key) {
                 entry
                     .last_access
@@ -622,6 +758,8 @@ impl ShardedDb {
                 found += 1;
             }
         }
+        drop(guards);
+        drop(retired_entries);
         found
     }
 
@@ -669,6 +807,7 @@ impl ShardedDb {
         }
         drop(read_guards);
 
+        let mut retired_entries = Vec::new();
         let mut write_guards = self.write_shards(&lock_order);
         let now = Instant::now();
         let mut values = Vec::with_capacity(keys.len());
@@ -677,7 +816,9 @@ impl ShardedDb {
                 .binary_search(&shard_index)
                 .expect("every selected shard is locked");
             let shard = &mut write_guards[guard_index];
-            shard.remove_if_expired(key, now);
+            if let Some(entry) = shard.take_if_expired(key, now) {
+                retired_entries.push(entry);
+            }
             let Some(entry) = shard.entries.get(key) else {
                 values.push(None);
                 continue;
@@ -690,6 +831,8 @@ impl ShardedDb {
                 _ => values.push(None),
             }
         }
+        drop(write_guards);
+        drop(retired_entries);
         values
     }
 
@@ -723,10 +866,7 @@ impl ShardedDb {
     }
 
     pub fn hset(&self, key: Bytes, fields: Vec<(Bytes, Bytes)>) -> Result<usize, StorageError> {
-        let shard_index = self.shard_index(key.as_ref());
-        let mut shard = self.shards[shard_index].write();
-        let now = Instant::now();
-        shard.remove_if_expired(&key, now);
+        let mut shard = self.write_shard_expiring(&key);
 
         if let Some(entry) = shard.entries.get(&key) {
             entry
@@ -775,10 +915,7 @@ impl ShardedDb {
     }
 
     pub fn hdel(&self, key: &Bytes, fields: &[Bytes]) -> Result<usize, StorageError> {
-        let shard_index = self.shard_index(key.as_ref());
-        let mut shard = self.shards[shard_index].write();
-        let now = Instant::now();
-        shard.remove_if_expired(key, now);
+        let mut shard = self.write_shard_expiring(key);
 
         let Some(existing) = shard.entries.get(key) else {
             return Ok(0);
@@ -840,10 +977,7 @@ impl ShardedDb {
         values: Vec<Bytes>,
         push_front: bool,
     ) -> Result<usize, StorageError> {
-        let shard_index = self.shard_index(key.as_ref());
-        let mut shard = self.shards[shard_index].write();
-        let now = Instant::now();
-        shard.remove_if_expired(&key, now);
+        let mut shard = self.write_shard_expiring(&key);
 
         if let Some(entry) = shard.entries.get(&key) {
             entry
@@ -901,10 +1035,7 @@ impl ShardedDb {
     }
 
     fn pop_list(&self, key: &Bytes, pop_front: bool) -> Result<Option<Bytes>, StorageError> {
-        let shard_index = self.shard_index(key.as_ref());
-        let mut shard = self.shards[shard_index].write();
-        let now = Instant::now();
-        shard.remove_if_expired(key, now);
+        let mut shard = self.write_shard_expiring(key);
 
         let Some(existing) = shard.entries.get(key) else {
             return Ok(None);
@@ -956,10 +1087,7 @@ impl ShardedDb {
     }
 
     pub fn sadd(&self, key: Bytes, members: Vec<Bytes>) -> Result<usize, StorageError> {
-        let shard_index = self.shard_index(key.as_ref());
-        let mut shard = self.shards[shard_index].write();
-        let now = Instant::now();
-        shard.remove_if_expired(&key, now);
+        let mut shard = self.write_shard_expiring(&key);
 
         if let Some(entry) = shard.entries.get(&key) {
             entry
@@ -1000,10 +1128,7 @@ impl ShardedDb {
     }
 
     pub fn srem(&self, key: &Bytes, members: &[Bytes]) -> Result<usize, StorageError> {
-        let shard_index = self.shard_index(key.as_ref());
-        let mut shard = self.shards[shard_index].write();
-        let now = Instant::now();
-        shard.remove_if_expired(key, now);
+        let mut shard = self.write_shard_expiring(key);
 
         let Some(existing) = shard.entries.get(key) else {
             return Ok(0);
@@ -1077,9 +1202,7 @@ impl ShardedDb {
             }
         }
 
-        let mut guard = shard.write();
-        let now = Instant::now();
-        guard.remove_if_expired(key, now);
+        drop(self.write_shard_expiring(key));
         Ok(None)
     }
 
@@ -1087,28 +1210,22 @@ impl ShardedDb {
         if duration.is_zero() {
             return Ok(self.delete_many(std::slice::from_ref(key)) > 0);
         }
-        let shard_index = self.shard_index(key.as_ref());
-        let mut shard = self.shards[shard_index].write();
-        let now = Instant::now();
-        shard.remove_if_expired(key, now);
-        let Some(entry) = shard.entries.get_mut(key) else {
+        let mut shard = self.write_shard_expiring(key);
+        let now = shard.now;
+        if !shard.entries.contains_key(key) {
             return Ok(false);
-        };
+        }
         let expires_at = now
             .checked_add(duration)
             .ok_or(ExpirationError::OutOfRange)?;
         let expires_at_unix_ms = unix_time_ms()
             .checked_add(duration_millis(duration)?)
             .ok_or(ExpirationError::OutOfRange)?;
-        entry.expires_at = Some(expires_at);
-        entry.expires_at_unix_ms = Some(expires_at_unix_ms);
-        Ok(true)
+        Ok(shard.update_expiration(key, expires_at, expires_at_unix_ms))
     }
 
     pub fn expire_at_unix_ms(&self, key: &Bytes) -> Option<u64> {
-        let shard_index = self.shard_index(key.as_ref());
-        let mut shard = self.shards[shard_index].write();
-        shard.remove_if_expired(key, Instant::now());
+        let shard = self.write_shard_expiring(key);
         shard
             .entries
             .get(key)
@@ -1120,33 +1237,31 @@ impl ShardedDb {
         key: &Bytes,
         timestamp_ms: u64,
     ) -> Result<bool, ExpirationError> {
-        let shard_index = self.shard_index(key.as_ref());
-        let mut shard = self.shards[shard_index].write();
-        let now = Instant::now();
-        shard.remove_if_expired(key, now);
+        let mut shard = self.write_shard_expiring(key);
+        let now = shard.now;
         let now_unix_ms = unix_time_ms();
 
         if timestamp_ms <= now_unix_ms {
-            return Ok(shard.remove_entry(key).is_some());
+            let removed_entry = shard.remove_entry(key);
+            let removed = removed_entry.is_some();
+            drop(shard);
+            drop(removed_entry);
+            return Ok(removed);
         }
-        let Some(entry) = shard.entries.get_mut(key) else {
+        if !shard.entries.contains_key(key) {
             return Ok(false);
-        };
+        }
         let duration = Duration::from_millis(timestamp_ms - now_unix_ms);
         let expires_at = now
             .checked_add(duration)
             .ok_or(ExpirationError::OutOfRange)?;
-        entry.expires_at = Some(expires_at);
-        entry.expires_at_unix_ms = Some(timestamp_ms);
-        Ok(true)
+        Ok(shard.update_expiration(key, expires_at, timestamp_ms))
     }
 
     pub fn ttl(&self, key: &Bytes) -> i64 {
-        let shard = &self.shards[self.shard_index(key.as_ref())];
-        let mut guard = shard.write();
-        let now = Instant::now();
-        guard.remove_if_expired(key, now);
-        let Some(entry) = guard.entries.get(key) else {
+        let shard = self.write_shard_expiring(key);
+        let now = shard.now;
+        let Some(entry) = shard.entries.get(key) else {
             return -2;
         };
         let Some(expires_at) = entry.expires_at else {
@@ -1157,10 +1272,7 @@ impl ShardedDb {
     }
 
     pub fn increment(&self, key: &Bytes, delta: i64) -> Result<i64, IncrementError> {
-        let shard_index = self.shard_index(key.as_ref());
-        let mut shard = self.shards[shard_index].write();
-        let now = Instant::now();
-        shard.remove_if_expired(key, now);
+        let mut shard = self.write_shard_expiring(key);
 
         let (current, expires_at, expires_at_unix_ms) = match shard.entries.get(key) {
             Some(entry) => {
@@ -1203,12 +1315,27 @@ impl ShardedDb {
         let shard_count = self.shards.len();
         let sample_count = (shard_count / 8).clamp(1, MAX_SAMPLED_SHARDS);
         let sequence = self.cleanup_sequence.fetch_add(1, Ordering::Relaxed);
-        let start = self.shard_index(&sequence.to_le_bytes());
+        let start = sequence as usize & (shard_count - 1);
         let now = Instant::now();
 
         for offset in 0..sample_count {
             let shard_index = (start + offset) & (shard_count - 1);
-            self.shards[shard_index].write().clean_expired(now);
+            let removed = {
+                let mut shard = self.shards[shard_index].write();
+                shard.clean_expired(now)
+            };
+            drop(removed);
+        }
+    }
+
+    fn write_shard_expiring(&self, key: &Bytes) -> ExpiringWriteGuard<'_> {
+        let mut shard = self.shards[self.shard_index(key.as_ref())].write();
+        let now = Instant::now();
+        let retired_entry = shard.take_if_expired(key, now);
+        ExpiringWriteGuard {
+            shard,
+            _retired_entry: retired_entry,
+            now,
         }
     }
 
@@ -1342,7 +1469,10 @@ fn normalize_range(length: usize, start: i64, stop: i64) -> Option<(usize, usize
 
 #[cfg(test)]
 mod tests {
-    use super::{unix_time_ms, DbError, IncrementError, SetCondition, ShardedDb, StorageError};
+    use super::{
+        unix_time_ms, DataValue, DbError, Entry, IncrementError, SetCondition, Shard, ShardedDb,
+        StorageError, MAX_EXPIRED_PER_SHARD_CLEANUP,
+    };
     use bytes::Bytes;
     use std::collections::HashSet;
     use std::sync::Arc;
@@ -1896,6 +2026,102 @@ mod tests {
             }
         }
         assert_eq!(db.memory_usage(), 0);
+    }
+
+    #[test]
+    fn expiration_cleanup_removes_at_most_one_bounded_batch() {
+        let now = Instant::now();
+        let mut shard = Shard::new(ahash::RandomState::new(), None);
+        let entry_count = MAX_EXPIRED_PER_SHARD_CLEANUP + 17;
+        for index in 0..entry_count {
+            let key = Bytes::from(format!("expired-{index}"));
+            let entry = Entry::new(
+                &key,
+                DataValue::String(Bytes::from_static(b"value")),
+                Some(now - Duration::from_millis(1)),
+                Some(1),
+                index as u64,
+            );
+            shard.insert_entry(key, entry);
+        }
+        let memory_before = shard.memory_usage;
+
+        let retired = shard.clean_expired(now);
+
+        assert_eq!(retired.len(), MAX_EXPIRED_PER_SHARD_CLEANUP);
+        assert_eq!(shard.entries.len(), 17);
+        assert_eq!(shard.expiration_index.len(), 17);
+        assert!(shard.memory_usage < memory_before);
+        drop(retired);
+        drop(shard.clean_expired(now));
+        assert!(shard.entries.is_empty());
+        assert!(shard.expiration_index.is_empty());
+        assert_eq!(shard.memory_usage, 0);
+    }
+
+    #[test]
+    fn updating_ttl_replaces_the_expiration_index_entry() {
+        let db = ShardedDb::new(1).unwrap();
+        let key = Bytes::from_static(b"updated-expiration-index");
+        db.set_with_condition(
+            key.clone(),
+            Bytes::from_static(b"value"),
+            Some(Duration::from_millis(10)),
+            SetCondition::Always,
+        )
+        .unwrap();
+        assert!(db.expire_after(&key, Duration::from_secs(5)).unwrap());
+
+        let shard = &db.shards[0];
+        let guard = shard.read();
+        assert_eq!(guard.expiration_index.len(), 1);
+        assert_eq!(guard.entries.len(), 1);
+        drop(guard);
+
+        thread::sleep(Duration::from_millis(20));
+        db.clean_expired_sample();
+        assert_eq!(db.get(&key).unwrap(), Some(Bytes::from_static(b"value")));
+    }
+
+    #[test]
+    fn expiration_index_tracks_replacement_deletion_and_eviction() {
+        let now = Instant::now();
+        let key = Bytes::from_static(b"expiration-index-key");
+        let mut shard = Shard::new(ahash::RandomState::new(), None);
+        let expiring_entry = Entry::new(
+            &key,
+            DataValue::String(Bytes::from_static(b"old")),
+            Some(now + Duration::from_secs(30)),
+            Some(unix_time_ms() + 30_000),
+            1,
+        );
+        shard.insert_entry(key.clone(), expiring_entry);
+        assert_eq!(shard.expiration_index.len(), 1);
+
+        let persistent_entry = Entry::new(
+            &key,
+            DataValue::String(Bytes::from_static(b"new")),
+            None,
+            None,
+            2,
+        );
+        shard.insert_entry(key.clone(), persistent_entry);
+        assert!(shard.expiration_index.is_empty());
+        assert!(shard.remove_entry(&key).is_some());
+        assert!(shard.expiration_index.is_empty());
+
+        let mut eviction_shard = Shard::new(ahash::RandomState::new(), Some(0));
+        let evicted_entry = Entry::new(
+            &key,
+            DataValue::String(Bytes::from_static(b"evicted")),
+            Some(now + Duration::from_secs(30)),
+            Some(unix_time_ms() + 30_000),
+            3,
+        );
+        eviction_shard.insert_entry(key, evicted_entry);
+        assert!(eviction_shard.entries.is_empty());
+        assert!(eviction_shard.expiration_index.is_empty());
+        assert_eq!(eviction_shard.memory_usage, 0);
     }
 
     #[test]
