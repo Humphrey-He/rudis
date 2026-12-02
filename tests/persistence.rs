@@ -295,13 +295,7 @@ async fn aof_replay_preserves_stream_ids_maxlen_and_delete_order() {
         .enumerate()
     {
         let value = sequence.to_string();
-        assert_xadd_aof_record(
-            record,
-            b"events:aof",
-            id,
-            b"sequence",
-            value.as_bytes(),
-        );
+        assert_xadd_aof_record(record, b"events:aof", id, b"sequence", value.as_bytes());
     }
     assert_eq!(
         replayed_trim_length,
