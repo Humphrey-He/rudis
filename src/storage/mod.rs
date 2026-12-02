@@ -177,16 +177,21 @@ impl Shard {
         }
     }
 
-    fn remove_if_expired(&mut self, key: &Bytes, now: Instant) -> bool {
+    fn take_if_expired(&mut self, key: &Bytes, now: Instant) -> Option<Entry> {
         let expired = self
             .entries
             .get(key)
             .and_then(|entry| entry.expires_at)
             .is_some_and(|expires_at| expires_at <= now);
         if expired {
-            self.remove_entry(key);
+            self.remove_entry(key)
+        } else {
+            None
         }
-        expired
+    }
+
+    fn remove_if_expired(&mut self, key: &Bytes, now: Instant) -> bool {
+        self.take_if_expired(key, now).is_some()
     }
 
     fn remove_entry(&mut self, key: &Bytes) -> Option<Entry> {
@@ -562,17 +567,32 @@ impl ShardedDb {
         let mut guards = self.write_shards(&lock_order);
         let now = Instant::now();
         let mut deleted = 0;
+        let mut first_retired_entry = None;
+        let mut retired_entries = Vec::new();
 
         for (key, shard_index) in keys.iter().zip(shard_indexes) {
             let guard_index = lock_order
                 .binary_search(&shard_index)
                 .expect("every selected shard is locked");
             let shard = &mut guards[guard_index];
-            shard.remove_if_expired(key, now);
-            if shard.remove_entry(key).is_some() {
+            if let Some(entry) = shard.take_if_expired(key, now) {
+                if let Some(previous) = first_retired_entry.replace(entry) {
+                    retired_entries.push(previous);
+                }
+                continue;
+            }
+            if let Some(entry) = shard.remove_entry(key) {
                 deleted += 1;
+                if let Some(previous) = first_retired_entry.replace(entry) {
+                    retired_entries.push(previous);
+                }
             }
         }
+
+        // Destruct potentially large collections after releasing every shard lock.
+        drop(guards);
+        drop(retired_entries);
+        drop(first_retired_entry);
         deleted
     }
 

@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rudis 项目进度｜1.0 工程基线</title>
+  <style>
+    :root{--ink:#191b1d;--muted:#6d747b;--red:#b33b32;--yellow:#eee5c7;--line:#cbd0d4;--canvas:#e8e4da;--paper:#fffefa;--code-bg:#2b353a;--code-ink:#f4f6f7;--green:#356b55;--amber:#9b6a22}
+    *{box-sizing:border-box}
+    html{scroll-behavior:smooth}
+    body{margin:0;background:var(--canvas);color:var(--ink);font:15px/1.75 Georgia,"Songti SC",serif}
+    #progress{position:fixed;top:0;left:0;height:3px;width:0;background:var(--red);z-index:99}
+    .mast{background:var(--paper);border-top:10px solid var(--red);max-width:1440px;margin:auto;padding:1.2rem 1.5rem}
+    .brand{display:flex;justify-content:space-between;border-bottom:1px solid var(--ink);padding-bottom:.7rem;font:12px system-ui,sans-serif;letter-spacing:.1em}
+    .mast h1{font-size:3rem;line-height:1.1;max-width:850px;margin:2rem 0 1rem}
+    .dek{font-size:1.2rem;max-width:800px;color:#3d454b}
+    .layout{max-width:1440px;margin:auto;padding:0 1.5rem 3rem;display:grid;grid-template-columns:232px minmax(0,720px) 270px;gap:2rem;align-items:start}
+    .kicker{color:var(--red);font:700 12px system-ui,sans-serif;letter-spacing:.1em}
+    h2{font-size:1.4rem;margin-top:2.5rem;scroll-margin-top:1rem}
+    h3{font-size:1.05rem;margin-top:1.5rem;color:#2c3439;scroll-margin-top:1rem}
+    p,li{max-width:78ch}
+    .toc{position:sticky;top:1.2rem;max-height:calc(100vh - 2.4rem);overflow:auto;background:var(--paper);border-top:3px solid var(--red);border-radius:6px;font:13px/1.5 system-ui,sans-serif;padding:1rem .9rem}
+    .toc-head{font-weight:700;letter-spacing:.12em;padding-bottom:.7rem;border-bottom:1px solid var(--ink);margin-bottom:.5rem}
+    .toc ol{list-style:none;margin:0;padding:0}
+    .toc a{display:flex;gap:.55rem;text-decoration:none;color:var(--ink);padding:.5rem .55rem;border-left:3px solid transparent;border-radius:0 4px 4px 0}
+    .toc a:hover{background:rgba(179,59,50,.06)}
+    .toc .no{font:700 11px Consolas,monospace;color:rgba(179,59,50,.6);min-width:1.6em}
+    .toc a[aria-current="location"]{background:var(--yellow);border-left-color:var(--red);font-weight:700}
+    .toc a[aria-current="location"] .no{color:var(--red)}
+    .side{border-top:3px solid var(--ink);font:14px/1.6 system-ui,sans-serif;position:sticky;top:1rem}
+    .side section{border-bottom:1px solid var(--line);padding:.8rem 0}
+    .side h2{font-size:1rem;margin:.2rem 0}
+    .status{display:inline-block;padding:.05rem .5rem;border-radius:99px;background:#e4eee8;color:var(--green);font:700 12px system-ui,sans-serif}
+    .planned{background:#f3ead8;color:var(--amber)}
+    .pull{font-size:1.45rem;line-height:1.4;border-block:3px solid var(--red);padding:1rem 0;margin:1.5rem 0}
+    .note{background:var(--yellow);padding:1rem;font:14px/1.65 system-ui,sans-serif}
+    table{width:100%;border-collapse:collapse;font:13px/1.5 system-ui,sans-serif;margin:1rem 0}
+    th,td{text-align:left;vertical-align:top;padding:.55rem;border-bottom:1px solid var(--line)}
+    th{background:#f4f0e6}
+    code{font: .92em Consolas,monospace;background:#f1eee6;padding:.08em .25em;border-radius:3px}
+    a{color:#7e2b25}
+    .caption{font:12px system-ui,sans-serif;color:var(--muted);border-top:1px solid var(--line);padding-top:.5rem}
+    #tocBtn{display:none;position:fixed;right:1.4rem;bottom:1.4rem;z-index:60;background:var(--red);color:white;border:0;border-radius:99px;padding:.6rem 1.05rem;font:700 13px system-ui,sans-serif;box-shadow:0 3px 10px rgba(0,0,0,.25);cursor:pointer}
+    #mask{display:none;position:fixed;inset:0;background:rgba(25,27,29,.4);z-index:70}
+    @media(max-width:1160px){.layout{grid-template-columns:minmax(0,1fr) 250px;gap:1.4rem}.toc-col{display:block;position:fixed;inset:0 auto 0 0;width:min(320px,84vw);z-index:80;transform:translateX(-102%);transition:transform .28s ease;pointer-events:none}.toc{position:static;width:100%;height:100%;max-height:none;border-radius:0;overflow:auto}body.toc-drawer #tocBtn{display:block}body.toc-open .toc-col{transform:translateX(0);pointer-events:auto}body.toc-open #mask{display:block}.side{position:static}}
+    @media(max-width:760px){body{background:var(--paper)}.mast h1{font-size:2.2rem}.layout{grid-template-columns:minmax(0,1fr);gap:0}.brand{gap:1rem}.side{margin-top:2rem}}
+    @media print{body{background:white}.mast,.layout{max-width:none}.layout{display:block}.toc-col,.side{display:none}.mast{border-top-width:5px}}
+    :focus-visible{outline:3px solid #1e6ea8;outline-offset:2px}
+  </style>
+</head>
+<body>
+<div id="progress"></div>
+<button id="tocBtn" aria-label="打开目录" aria-expanded="false">目录</button><div id="mask"></div>
+<header class="mast">
+  <div class="brand"><span>RUDIS / ENGINEERING NOTES</span><span>内存引擎 · 可观测 · Rust</span></div>
+  <p class="kicker">PROJECT STATUS · 2026-12-02</p>
+  <h1>从单机工程基线，走向低尾延迟内存引擎</h1>
+  <p class="dek">当前阶段完成 RESP2、分片存储、AOF 与内嵌管理面的工程闭环。1.0 记录此基线，Redis 全量兼容与分布式能力仍按路线推进。</p>
+</header>
+<main class="layout">
+  <nav class="toc-col"><nav class="toc" aria-label="章节导航"><div class="toc-head">本期目录 · CONTENTS</div><ol>
+    <li><a href="#sec-1" data-spy><span class="no">01</span><span>阶段结论</span></a></li>
+    <li><a href="#sec-2" data-spy><span class="no">02</span><span>功能与架构状态</span></a></li>
+    <li><a href="#sec-3" data-spy><span class="no">03</span><span>CI 与性能基线</span></a></li>
+    <li><a href="#sec-4" data-spy><span class="no">04</span><span>风险与待验证项</span></a></li>
+    <li><a href="#sec-5" data-spy><span class="no">05</span><span>阶段路线</span></a></li>
+    <li><a href="#sec-6" data-spy><span class="no">06</span><span>部署快照</span></a></li>
+  </ol></nav></nav>
+  <article>
+    <p class="kicker">编辑导读</p>
+    <p>目前仓库位于 main，Phase 1–5 与管理面板已集成。此前已验证的基线 GitHub Actions run 46724640955 中，ci 和 benchmark-smoke 均成功。本次优化提交仍需经过新的 Linux CI。Redis benchmark smoke 在单 pipeline 与 16 深度 pipeline 下都返回了 SET/GET 吞吐和 p50。</p>
+    <p class="pull">当前强项是 Pipeline 吞吐、分片和内嵌管理面。下一阶段要把“更快”变成可复现的延迟与资源数据，再针对大 key、持久化恢复和分布式语义做优化。</p>
+
+    <h2 id="sec-1">01 · 阶段结论</h2>
+    <p><span class="status">已完成</span> 当前主线具备可构建、可测试、可运行和可通过 CI benchmark smoke 的交付基线。当前候选提交新增了 TCP 空缓冲区峰值容量回收，并让多键 DEL 在释放分片锁后析构；这两项改动尚无新 QPS 对照。服务已部署到云主机，监听仅限 loopback。</p>
+    <p>项目实现仍处于 Redis-compatible 子集。1.0 是工程里程碑标记，不代表完整 Redis 替代品，也没有宣称 RESP3 或节点间高可用已经交付。</p>
+
+    <h2 id="sec-2">02 · 功能与架构状态</h2>
+    <table><thead><tr><th>领域</th><th>当前状态</th><th>已知边界</th></tr></thead><tbody>
+      <tr><td>协议与网络</td><td>RESP2、Bytes 切片、TCP Pipeline、优雅停机、空 buffer 峰值容量回收（>64 KiB）</td><td>RESP3 与完整命令兼容尚未实现</td></tr>
+      <tr><td>存储引擎</td><td>64 默认分片、String/Hash/List/Set、TTL、近似内存淘汰、多键 DEL 锁外析构</td><td>过期清理仍可能在锁内析构；大 key 与尾延迟尚无专项对照</td></tr>
+      <tr><td>持久化</td><td>AOF async writer、always/everysec/no、启动重放</td><td>快照、rewrite、损坏尾帧恢复策略需继续验证</td></tr>
+      <tr><td>管理面</td><td>独立 HTTP listener、原子指标、游标 key 浏览、Console、Slowlog、嵌入静态资源</td><td>开启管理面后的 QPS 影响尚无 A/B 数据</td></tr>
+      <tr><td>分布式</td><td>尚未交付</td><td>复制、一致性、故障切换与节点协议仍待设计</td></tr>
+    </tbody></table>
+
+    <h2 id="sec-3">03 · CI 与性能基线</h2>
+    <p>GitHub Actions run <code>46724640955</code> 对应提交 <code>96893c68ed04e402b759e2305f6ce51f59ff62f8</code>，时间为 2026-12-01。前端构建、fmt、Clippy、测试和 benchmark-smoke 均成功。</p>
+    <table><thead><tr><th>Pipeline</th><th>Command</th><th>SET</th><th>GET</th></tr></thead><tbody>
+      <tr><td><code>-P 1</code></td><td>100k requests，50 clients</td><td>55,370.98 ops/s · p50 0.495 ms</td><td>53,191.49 ops/s · p50 0.503 ms</td></tr>
+      <tr><td><code>-P 16</code></td><td>500k requests，50 clients</td><td>884,955.75 ops/s · p50 0.487 ms</td><td>891,265.62 ops/s · p50 0.479 ms</td></tr>
+    </tbody></table>
+    <p class="caption">来源：GitHub Actions benchmark-smoke 的 redis-benchmark 输出。runner 型号和 CPU 拓扑未记录，结果是 smoke 基线，不能直接外推到固定生产硬件。P99/P99.9 与管理面开关前后对比仍待补齐。</p>
+    <div class="note"><strong>分配与锁竞争判断仍待剖析。</strong>现有数据证明 pipeline 吞吐随批量请求明显提高，但不能单独定位瓶颈。下一轮应分开采集协议、存储、AOF 策略和管理指标开销，避免把吞吐变化误归因于单一组件。</div>
+
+    <h2 id="sec-4">04 · 风险与待验证项</h2>
+    <ul>
+      <li>大集合释放和过期清理可能形成尾延迟尖峰，尚未记录 P99/P99.9 变化曲线。</li>
+      <li>AOF 启动重放需要补齐损坏尾帧、校验和长日志冷启动时间的恢复测试。</li>
+      <li>Admin HTTP 与 RESP server 分离端口已实现，管理请求对热路径 QPS 的额外开销需要量化。</li>
+      <li>全量 Redis 兼容与跨节点高可用是后续阶段目标。复制语义、数据一致性和故障恢复方案需先明确。</li>
+      <li><code>benches/</code> 由用户维护。Agent 不在此目录新增、编辑或删除压测代码。</li>
+    </ul>
+
+    <h2 id="sec-5">05 · 阶段路线</h2>
+    <h3>阶段 A · 工程基线与 1.0</h3><p><span class="status">当前收敛中</span> 文档、版本、CI 和现有 smoke 数据对齐后，创建并推送 1.0 tag。</p>
+    <h3>阶段 B · Rust 热路径与尾延迟</h3><p><span class="status planned">进行中</span> 首批优化已缩短多键 DEL 的 shard 锁占用，并限制异常大请求之后的连接 buffer 滞留。过期清理仍有锁内析构路径，P99/P99.9 和 QPS 对照待下一轮测量。
+    <h3>阶段 C · AOF 恢复与冷启动</h3><p><span class="status planned">计划中</span> 增加故障注入与恢复语义验证，比较 AOF 重放时间，并评估快照或 AOF rewrite 的实现边界。</p>
+    <h3>阶段 D · Redis 兼容与分布式</h3><p><span class="status planned">计划中</span> 建立命令兼容矩阵，再设计复制、故障切换和节点拓扑。重大架构或依赖变更进入用户拍板流程。</p>
+
+    <h2 id="sec-6">06 · 部署快照</h2>
+    <p>2026-12-02 已核实云主机 <code>rudis.service</code> 为 active，6379 与 8080 仅监听 127.0.0.1。RESP PING 返回 PONG，管理首页和 <code>/api/metrics</code> 均返回 HTTP 200。服务以 AOF everysec、64 shards、maxmemory 512 MiB 运行，systemd MemoryMax 为 768 MiB。</p>
+    <p class="caption">部署二进制大小约 2.49 MiB，路径为 /opt/rudis/bin/rudis。服务器运行版本仍为提交 96893c6 构建，待 1.0 里程碑推送和 CI 完成后再安排后续发布。</p>
+  </article>
+  <aside class="side">
+    <section><h2>本期状态</h2><p><span class="status">基线已验证</span></p><p>release candidate · package 1.0.0</p></section>
+    <section><h2>质量门禁</h2><p>ci：成功<br>benchmark-smoke：成功<br>基线 run：46724640955</p></section>
+    <section><h2>数据缺口</h2><p>P99/P99.9<br>Admin 开销 A/B<br>AOF 冷启动<br>大 key 延迟</p></section>
+    <section><h2>约束</h2><p>benches/ 由用户维护<br>CI runner 数值只作 smoke 参考</p></section>
+    <section><h2>项目文件</h2><p><a href="../README.md">README</a><br><a href="development-guide.md">开发手册</a><br><a href="architecture.md">架构契约</a></p></section>
+  </aside>
+</main>
+<script>
+const progress=document.getElementById('progress');
+function updateProgress(){const max=document.documentElement.scrollHeight-innerHeight;progress.style.width=(max>0?scrollY/max*100:100)+'%'}
+addEventListener('scroll',updateProgress,{passive:true});addEventListener('resize',updateProgress);updateProgress();
+const links=[...document.querySelectorAll('[data-spy]')];
+const sections=links.map(link=>document.querySelector(link.getAttribute('href'))).filter(Boolean);
+const observer=new IntersectionObserver(entries=>{for(const entry of entries){if(entry.isIntersecting){for(const link of links)link.removeAttribute('aria-current');const active=links.find(link=>link.getAttribute('href')==='#'+entry.target.id);if(active)active.setAttribute('aria-current','location')}}},{rootMargin:'-15% 0px -70% 0px'});
+for(const section of sections)observer.observe(section);
+const tocButton=document.getElementById('tocBtn');
+const mask=document.getElementById('mask');
+function syncToc(){const drawer=innerWidth<=1160;document.body.classList.toggle('toc-drawer',drawer);if(!drawer)document.body.classList.remove('toc-open')}
+tocButton.addEventListener('click',()=>{const open=document.body.classList.toggle('toc-open');tocButton.setAttribute('aria-expanded',String(open))});
+mask.addEventListener('click',()=>{document.body.classList.remove('toc-open');tocButton.setAttribute('aria-expanded','false')});
+for(const link of document.querySelectorAll('.toc a'))link.addEventListener('click',()=>{document.body.classList.remove('toc-open');tocButton.setAttribute('aria-expanded','false')});
+addEventListener('resize',syncToc);syncToc();</script>
+</body>
+</html>

@@ -18,7 +18,7 @@
 | **NetProto-Agent（网络与协议）** | `src/protocol/`, `src/server/` | RESP2/3 零拷贝流式解析、TCP 连接管理、Pipeline 批量读写、优雅停机 |
 | **Engine-Agent（存储与命令）** | `src/storage/`, `src/cmd/`, `src/persistence/` | 分片存储引擎、数据结构、过期与淘汰策略、命令分发、异步 AOF 持久化 |
 | **WebUI-Agent（管理面板）** | `web/`, `src/admin/`, `src/metrics/` | 管理面板、管理 API、低开销指标采集与展示 |
-| **QA-Bench-Agent（测试与压测）** | `tests/`, `benches/`, `.github/workflows/` | 边界单测、并发竞态测试、CI 门禁、前端构建、`clippy` 静态检查、`redis-benchmark` 压测与性能剖析 |
+| **QA-Bench-Agent（测试与压测）** | `tests/`, `.github/workflows/` | 边界单测、并发竞态测试、CI 门禁、前端构建、clippy 静态检查与性能结果分析 |
 
 管理面板需要修改命令、存储或网络模块时，由主控定义接口并交由对应模块 Agent 修改，避免跨目录直接改动。
 
@@ -55,7 +55,7 @@
   - 在 `web/` 目录运行 `npm ci` 和 `npm run build`
   - `cargo test --all-targets`
   - `cargo clippy --all-targets -- -D warnings`
-  - 若涉及热路径改动，补充 `criterion` 微基准或 `redis-benchmark` 对比数据。
+  - 若涉及热路径改动，运行既有基准或 `redis-benchmark` 并记录对比；`benches/` 由用户维护，Agent 不得在其中新增、编辑、删除或格式化文件。
 
 ### Step 4：审查与收敛
 - 主控检查子 Agent 代码是否触碰性能红线（如多余克隆、锁粒度过大、热路径打 `info!` 日志）。
@@ -95,3 +95,7 @@
 1. 引入新的重量级第三方依赖，或变更核心架构（如从 Tokio 切换为 monoio/io_uring）。
 2. 性能压测结果显著低于预期，需要权衡功能与复杂度。
 3. 同一 Bug 经子 Agent 修复 2 轮仍未通过测试。
+
+### 用户维护的压测目录
+
+用户明确保留 benches/ 目录用于压测相关开发与测试。所有 Agent 可以读取并运行现有基准，但未经用户后续明确授权，不得修改该目录内容。

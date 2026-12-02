@@ -10,6 +10,7 @@ use tokio::{
 
 const READ_BUFFER_CAPACITY: usize = 16 * 1024;
 const WRITE_BUFFER_CAPACITY: usize = 16 * 1024;
+const MAX_RETAINED_BUFFER_CAPACITY: usize = 64 * 1024;
 
 pub async fn run(
     addr: SocketAddr,
@@ -122,12 +123,21 @@ async fn handle_connection(
             }
         }
 
+        reset_oversized_empty_buffer(&mut input, READ_BUFFER_CAPACITY);
+
         if !output.is_empty() {
             if !write_response(&mut stream, &output, &mut shutdown).await? {
                 return Ok(());
             }
             output.clear();
+            reset_oversized_empty_buffer(&mut output, WRITE_BUFFER_CAPACITY);
         }
+    }
+}
+
+fn reset_oversized_empty_buffer(buffer: &mut BytesMut, target_capacity: usize) {
+    if buffer.is_empty() && buffer.capacity() > MAX_RETAINED_BUFFER_CAPACITY {
+        *buffer = BytesMut::with_capacity(target_capacity);
     }
 }
 
@@ -330,5 +340,24 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap());
+    }
+
+    #[test]
+    fn oversized_empty_buffers_release_their_peak_capacity() {
+        let mut input = BytesMut::with_capacity(128 * 1024);
+        super::reset_oversized_empty_buffer(&mut input, 16 * 1024);
+
+        assert!(input.capacity() <= super::MAX_RETAINED_BUFFER_CAPACITY);
+        assert!(input.is_empty());
+    }
+
+    #[test]
+    fn nonempty_buffers_keep_their_contents_when_capacity_is_large() {
+        let mut input = BytesMut::with_capacity(128 * 1024);
+        input.extend_from_slice(b"partial frame");
+        super::reset_oversized_empty_buffer(&mut input, 16 * 1024);
+
+        assert_eq!(input.as_ref(), b"partial frame");
+        assert!(input.capacity() > super::MAX_RETAINED_BUFFER_CAPACITY);
     }
 }

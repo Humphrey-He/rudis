@@ -1,0 +1,65 @@
+# Rudis 开发手册
+
+## 项目目标与当前边界
+
+Rudis 使用 Rust 构建面向单机的内存数据服务，当前重点是分片并行、RESP2 零拷贝解析、Pipeline 批量 I/O、低开销指标和单二进制管理面板。版本 1.0 标记当前工程基线，不代表完整复刻 Redis。
+
+当前主线包含 RESP2、TCP Pipeline、按 key 哈希分片的内存存储、String/Hash/List/Set、TTL 与近似 maxmemory 淘汰、AOF append/fsync、嵌入式管理 API/UI、命令指标和 slowlog。尚未实现 RESP3、Redis Cluster、跨节点复制、快照与 AOF rewrite/compaction 等能力。能力状态与验证结果以 `docs/progress.html` 为准。
+
+## 架构入口
+
+- `src/protocol/` 定义 Frame、RESP2 Parser 与编码器。Parser 对 payload 使用 `Bytes` 切片，输入不完整时保留原 buffer。
+- `src/server/` 管理 TCP、Pipeline、连接生命周期和优雅停机。每次读取后解析全部完整帧，并批量写回响应。
+- `src/storage/` 管理分片、数据结构、TTL、过期清理、扫描游标和 maxmemory。
+- `src/cmd/` 实现命令解析与分派。命令错误编码为 RESP Error，允许连接继续处理后续帧。
+- `src/persistence/` 管理异步 AOF writer 和启动重放。AOF `always` 在响应前等待同步完成。
+- `src/metrics/` 管理原子统计与定长 slowlog。
+- `src/admin/` 和 `web/` 提供独立管理端口的 API 和静态 UI。
+- `tests/` 是集成与边界测试目录。
+- `benches/` 由用户维护，Agent 不得创建、编辑、删除或格式化其中内容。Agent 可以查看或运行既有基准，并在文档中报告结果。
+
+跨模块改动先确认 `src/lib.rs`、`protocol::Frame`、`CommandExecutor`、存储 API 或 metrics 类型的公共契约。子 Agent 只修改 `AGENTS.md` 分配的目录。
+
+## 性能与正确性约束
+
+1. RESP 热路径优先使用 `Bytes` / `BytesMut`，避免将任意 payload 转成 `String` 或重复构造 `Vec<u8>`。
+2. 内存存储按 key 分片，锁只覆盖同步的短区段，绝不跨 `.await` 持锁。
+3. Pipeline 保持批量解析和批量响应写入。
+4. 业务错误返回 RESP Error 并保持连接，协议破坏或 I/O 错误关闭连接。
+5. 过期清理、扫描和集合操作不得引入无界的全局停顿。提出大 key 分批处理改动时，先保留 Redis 可见语义并用可复现测试验证。
+6. 性能结论必须带运行环境、提交、命令参数和延迟/吞吐读数。CI smoke 值用于回归参考，不替代固定硬件上的稳定基准。当前 TCP 层会在空 buffer 容量超过 64 KiB 时归还峰值分配；多键 DEL 会先完成分片内移除，释放写锁后再析构条目。
+7. 默认管理 listener 仅绑定 loopback。任何扩大管理端口暴露范围的设计需要先完成认证与威胁模型评审。
+
+## 修改与验证流程
+
+1. 查阅根目录 `AGENTS.md`、当前接口和相关测试，再把工作拆成目录边界明确的任务。
+2. 子 Agent 每次只处理职责范围内的文件。`benches/` 始终由用户维护。
+3. 修改管理 UI 或其 Rust embedding 前，在 `web/` 运行 `npm ci` 和 `npm run build`。
+4. 提交前运行以下命令。
+
+~~~sh
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+~~~
+
+5. 确认 CI 中 `ci` 和 `benchmark-smoke` 成功。热点变更使用既有的 Criterion 或 `redis-benchmark` 命令验证，不在 `benches/` 添加或改写 benchmark。
+6. 审查锁作用域、分配、克隆、慢路径清理对尾延迟的影响，以及 AOF 顺序和故障恢复语义。
+7. 每个里程碑更新 README、开发手册和进度页。里程碑代码及文档通过 CI 后再创建对应 tag 并推送。
+
+## Release 记录规则
+
+- 版本 tag 使用用户指定的名字。项目 Cargo package 版本、README 和 tag 应保持一致。
+- Tag 指向经过 CI 的提交。向 `main` 推送提交后等待 `ci` 和 `benchmark-smoke` 通过，再创建带注释 tag 并推送该 tag。
+- 后续阶段按版本递增，为每个 tag 在 README、开发手册和进度页留下范围、提交、CI 和性能数据。
+- 测量需要注明硬件/runner、操作系统、build profile、命令行参数、pipeline 深度、样本规模和至少一个延迟分位数。
+
+## 路线图
+
+- 基线与可观测性：稳定 CI、记录 P1/P16 数据、补齐管理面板开销对比。
+- 低尾延迟存储：以实测识别热点，推进过期任务限额、大 key 分批删除和内存回收。
+- AOF 与启动恢复：评估损坏尾帧处理、校验、快照或压缩重写，并记录启动时间与恢复语义。
+- Redis 兼容性：按公开命令语义逐步增加命令与 RESP3，维护兼容性测试矩阵。
+- 分布式可用性：先定义复制、故障检测、一致性和运维契约，再实现节点间协议与恢复流程。
+
+每项路线图均需先建立正确性测试和可重复测量，再决定实现或依赖变化。不要把计划事项描述成已交付能力。
