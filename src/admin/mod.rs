@@ -901,7 +901,10 @@ mod tests {
         assert!(first.keys.len() <= 50);
         assert_ne!(first.next_cursor, 0);
         let pages = scan_all_pages(&db, Some(b"sim:hot:*"), None, 50);
-        let all_keys = pages.iter().flat_map(page_key_names).collect::<HashSet<_>>();
+        let all_keys = pages
+            .iter()
+            .flat_map(page_key_names)
+            .collect::<HashSet<_>>();
         assert_eq!(
             all_keys,
             (0..8)
@@ -917,11 +920,11 @@ mod tests {
         seed_sim_families(&db);
 
         let pages = scan_all_pages(&db, Some(b"sim:hot:3"), None, 50);
-        let all_keys = pages.iter().flat_map(page_key_names).collect::<HashSet<_>>();
-        assert_eq!(
-            all_keys,
-            ["sim:hot:3".to_owned()].into_iter().collect()
-        );
+        let all_keys = pages
+            .iter()
+            .flat_map(page_key_names)
+            .collect::<HashSet<_>>();
+        assert_eq!(all_keys, ["sim:hot:3".to_owned()].into_iter().collect());
     }
 
     /// Unmatched patterns may return several empty pages before reaching the
@@ -982,7 +985,10 @@ mod tests {
 
         let pages = scan_all_pages(&db, Some(b"sim:hot:*"), None, 3);
         assert!(pages.iter().all(|page| page.keys.len() <= 3));
-        let covered = pages.iter().flat_map(page_key_names).collect::<HashSet<_>>();
+        let covered = pages
+            .iter()
+            .flat_map(page_key_names)
+            .collect::<HashSet<_>>();
         assert_eq!(
             covered,
             (0..8)
@@ -1021,12 +1027,9 @@ mod tests {
         // both "ab" and "ax" qualify.
         assert_eq!(
             page_key_names(&question_tail),
-            [
-                "sim:str:ab".to_owned(),
-                "sim:str:ax".to_owned()
-            ]
-            .into_iter()
-            .collect()
+            ["sim:str:ab".to_owned(), "sim:str:ax".to_owned()]
+                .into_iter()
+                .collect()
         );
 
         let bracket = collect_key_page(&db, 0, Some(b"sim:str:["), None, 10);
