@@ -4,7 +4,7 @@
 
 Rudis 使用 Rust 构建面向单机的内存数据服务，当前重点是分片并行、RESP2 零拷贝解析、Pipeline 批量 I/O、低开销指标和单二进制管理面板。版本 1.0 标记当前工程基线，不代表完整复刻 Redis。
 
-当前主线包含 RESP2、TCP Pipeline、按 key 哈希分片的内存存储、String/Hash/List/Set、TTL 与近似 maxmemory 淘汰、AOF append/fsync、嵌入式管理 API/UI、命令指标和 slowlog。尚未实现 RESP3、Redis Cluster、跨节点复制、快照与 AOF rewrite/compaction 等能力。能力状态与验证结果以 `docs/progress.html` 为准。
+当前 `main` 对应 1.0.1 维护版本，包含 RESP2、TCP Pipeline、按 key 哈希分片的内存存储、String/Hash/List/Set、TTL 与近似 maxmemory 淘汰、AOF append/fsync、嵌入式管理 API/UI、命令指标和 slowlog。`feat/stream-event-bus-and-goredis-compat` 是规划中的 2.0 接入开发分支，目标为 go-redis/v9 RESP2 兼容、KV/限流命令补齐和轻量 Stream 事件总线。该分支通过云端门禁并发布前，不作为已验证能力。尚未实现 RESP3、Redis Cluster、跨节点复制、快照与 AOF rewrite/compaction 等能力。能力状态与验证结果以 `docs/progress.html` 为准。
 
 ## 架构入口
 
@@ -16,6 +16,7 @@ Rudis 使用 Rust 构建面向单机的内存数据服务，当前重点是分�
 - `src/metrics/` 管理原子统计与定长 slowlog。
 - `src/admin/` 和 `web/` 提供独立管理端口 `127.0.0.1:18084` 的 API 和静态 UI。
 - `tests/` 是集成与边界测试目录。
+- `tests/compat_goredis/` 是独立的 Go `go-redis/v9` 跨语言兼容测试模块，验证真实 RESP2 客户端握手和 Stream 读写。
 - `benches/` 由用户维护，Agent 不得创建、编辑、删除或格式化其中内容。Agent 可以查看既有基准，在云端运行并报告结果。
 
 跨模块改动先确认 `src/lib.rs`、`protocol::Frame`、`CommandExecutor`、存储 API 或 metrics 类型的公共契约。子 Agent 只修改 `AGENTS.md` 分配的目录。
@@ -66,6 +67,14 @@ cargo test --all-targets
 - Runner 型号和 CPU 拓扑未固定，数字只用于冒烟检查。云主机临时副本的 Rust 测试通过，直接 SSH 压测因连接被远端重置未完成。当时的线上 6379/8080 服务持续运行且未被测试占用。
 - 主线代码基线 `16ac54c` 与云端验证规则提交 `183a563` 的 GitHub Actions run `46901104357` 全绿，包含前端构建、fmt、Clippy、全目标测试、Release 构建和 benchmark-smoke。该轮 `-P 1` SET/GET 为 53,879.31 / 52,603.89 ops/s（p50 0.503 / 0.503 ms），`-P 16` 为 863,557.88 / 884,955.75 ops/s（p50 0.511 / 0.479 ms）。
 - 2026-12-02 线上只读核验显示 `rudis.service` 正常运行，RESP PING 返回 PONG。线上二进制版本为 `1.0.0`，SHA-256 为 `a865def620aa219ae7c141ce1bea934b91755133109196797d1d8a2429d91d76`，未嵌入 Git 提交号；本地 `main` 与 `origin/main` 同步，但部署提交一致性无法确认。
+
+## 2.0 Go 接入与轻量事件总线开发
+
+- 开发分支从 2026-12-03 已同步的 `origin/main`（提交 `5343ac3`，tag `1.0.1`）创建，分支名为 `feat/stream-event-bus-and-goredis-compat`。
+- 目标包括 go-redis/v9 RESP2 握手、缓存/锁/TTL 常用命令、带有界裁剪的轻量 Stream、异步 `XREAD BLOCK`、确定性 AOF Entry ID 回放和接入契约文档。
+- Go 兼容测试使用官方 `github.com/redis/go-redis/v9`，通过 GitHub Actions 编译 Release 二进制并启动本地回环实例。Stream 并发与 KV 性能验证只在云端 CI 或云测试机运行。
+- 当前分支尚未完成 CI、Go 真实客户端冒烟和云端 KV/Stream benchmark。未通过门禁前不得将其写成已交付版本，不合并、不创建发布 tag、不操作线上服务。
+- 契约和限制见 `docs/contracts/distillflow-event-bus.md`。消费者组、Lua、事务、RESP3、复制和 Cluster 不属于本阶段范围。
 
 ## 管理端口迁移记录
 

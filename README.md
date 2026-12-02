@@ -2,7 +2,7 @@
 
 Rudis is a Rust in-memory data server with a Redis-compatible RESP2 protocol. It currently focuses on a measured single-node baseline with sharded storage, pipelined TCP I/O, AOF persistence, and an embedded administration UI.
 
-The `1.0` tag records the original engineering baseline. The current maintenance package version is `1.0.1`. Rudis supports a documented RESP2 subset and does not claim complete Redis command, RESP3, replication, or cluster compatibility. See the current scope and roadmap below before using Rudis as a Redis replacement.
+The `1.0` tag records the original engineering baseline, and `1.0.1` is the current maintenance release. The `feat/stream-event-bus-and-goredis-compat` branch begins the planned 2.0 Go-client and lightweight Stream milestone. Its package version remains `1.0.1` until that milestone is reviewed, validated, and released. Rudis supports a documented RESP2 subset and does not claim complete Redis command, RESP3, replication, or cluster compatibility.
 
 ## Current capabilities
 
@@ -10,13 +10,14 @@ The `1.0` tag records the original engineering baseline. The current maintenance
 - Tokio multi-threaded TCP server with one response flush per batch of complete requests. Empty per-connection buffers release retained capacity above 64 KiB.
 - Hash-sharded in-memory keyspace with configurable power-of-two shard count, TTL cleanup, approximate max-memory eviction, and String, Hash, List, and Set values. Multi-key deletion releases shard locks before destroying removed entries.
 - Core commands: `PING`, `ECHO`, `GET`, `SET` (`EX`, `PX`, `NX`, `XX`, and internal absolute-deadline options), `DEL`, `EXISTS`, `EXPIRE`, `TTL`, `INCR`, `DECR`, `MGET`, `MSET`, `HSET`, `HGET`, `HDEL`, `HGETALL`, `LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LRANGE`, `SADD`, `SREM`, `SMEMBERS`, and `SISMEMBER`.
+- The 2.0 development branch adds RESP2 Go-client handshake commands, `PTTL`, `INCRBY`, `TYPE`, and a bounded Streams subset (`XADD`, `XREAD`, `XLEN`, and `XRANGE`). Its go-redis compatibility and cloud performance checks are in progress and are not yet a validated release.
 - Asynchronous AOF writer with `always`, `everysec`, and `no` fsync policies, plus startup replay of complete RESP frames.
 - Optional embedded web administration UI with metrics, cursor-based key browsing, command console, and slowlog. The admin listener defaults to loopback and only accepts loopback addresses.
 - GitHub Actions CI for frontend build, formatting, Clippy, tests, and `redis-benchmark` smoke runs.
 
 ## Compatibility boundary
 
-Rudis is not yet a drop-in implementation of Redis. RESP3, replication, Redis Cluster, transactions, Pub/Sub, Streams, Lua scripting, snapshotting, AOF rewrite/compaction, and many Redis commands are not implemented. Persistence recovery currently replays complete valid RESP frames. Check command behavior and failure semantics against your workload before migration.
+Rudis is not a drop-in implementation of Redis. RESP3, replication, Redis Cluster, transactions, Pub/Sub, Stream consumer groups, Lua scripting, snapshotting, AOF rewrite/compaction, and many Redis commands are not implemented. Persistence recovery currently replays complete valid RESP frames. Check command behavior and failure semantics against your workload before migration.
 
 ## Build and run
 
@@ -56,5 +57,6 @@ All project tests and validation runs belong on cloud CI or a dedicated cloud te
 ## Project documents
 
 - `docs/architecture.md` describes module boundaries and shared contracts.
+- `docs/contracts/distillflow-event-bus.md` describes the Go RESP2, KV and lightweight Stream integration contract being developed for 2.0.
 - `docs/development-guide.md` records contribution rules, quality gates, and release workflow.
 - `docs/progress.html` tracks completed milestones, verified measurements, open engineering work, and the next phase.
