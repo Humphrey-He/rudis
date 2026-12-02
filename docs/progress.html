@@ -119,7 +119,7 @@
     </ul>
 
     <h2 id="sec-5">05 · 阶段路线</h2>
-    <h3>阶段 A · 工程基线与 1.0</h3><p><span class="status">tag <code>1.0</code> 已推送，package 版本为 1.0.0</span></p>
+    <h3>阶段 A · 工程基线与维护版本</h3><p><span class="status">原始基线 tag <code>1.0</code>，当前 package 版本 <code>1.0.1</code></span></p>
     <h3>阶段 B · Rust 热路径与尾延迟</h3><p><span class="status planned">进行中</span> 已实现多键 DEL 锁外析构、异常大请求后 buffer 容量回收、分片 TTL 索引及每分片每轮最多 64 项的过期清理。管理面已有初测。大 key、P99/P99.9 曲线及固定硬件对照仍待验证。</p>
     <h3>阶段 C · AOF 恢复与冷启动</h3><p><span class="status planned">进行中</span> AOF 启动时截断 EOF 不完整帧，协议损坏时保留原文件并报错；覆盖截断边界与恢复后追加测试。长日志重放时间、校验、快照和 rewrite 仍待评估。</p>
     <h3>阶段 D · Redis 兼容与分布式</h3><p><span class="status planned">计划中</span> 建立命令兼容矩阵，再设计复制、故障切换和节点拓扑。重大架构或依赖变更进入用户拍板流程。</p>
@@ -129,7 +129,7 @@
     <p class="caption">线上二进制位于 <code>/opt/rudis/bin/rudis</code>，版本显示 <code>1.0.0</code>，大小 2,608,712 字节，SHA-256 为 <code>a865def620aa219ae7c141ce1bea934b91755133109196797d1d8a2429d91d76</code>。它没有嵌入 Git 提交号，本轮仅切换 systemd 参数，没有更新二进制，因此线上二进制与当前 <code>main</code> 的提交一致性仍未确认。Rudis 进程于 2026-12-02 23:33:37 CST 启动。本轮工作提交已推送至 <code>main</code>。</p>
   </article>
   <aside class="side">
-    <section><h2>本期状态</h2><p><span class="status">基线已验证</span></p><p>tag 1.0 · package 1.0.0</p></section>
+    <section><h2>本期状态</h2><p><span class="status">基线已验证</span></p><p>基线 tag 1.0 · package 1.0.1</p></section>
     <section><h2>质量门禁</h2><p>ci：成功<br>benchmark-smoke：成功<br>run：46926980181</p></section>
     <section><h2>数据缺口</h2><p>固定硬件 P99/P99.9<br>AOF 冷启动<br>大 key 延迟<br>部署提交可追溯性</p></section>
     <section><h2>约束</h2><p>benches/ 由用户维护<br>CI runner 数值只作 smoke 参考</p></section>

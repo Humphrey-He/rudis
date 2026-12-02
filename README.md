@@ -2,7 +2,7 @@
 
 Rudis is a Rust in-memory data server with a Redis-compatible RESP2 protocol. It currently focuses on a measured single-node baseline with sharded storage, pipelined TCP I/O, AOF persistence, and an embedded administration UI.
 
-The 1.0 tag records the current project milestone. It does not claim complete Redis command, RESP3, replication, or cluster compatibility. See the current scope and roadmap below before using Rudis as a Redis replacement.
+The `1.0` tag records the original engineering baseline. The current maintenance package version is `1.0.1`. Rudis supports a documented RESP2 subset and does not claim complete Redis command, RESP3, replication, or cluster compatibility. See the current scope and roadmap below before using Rudis as a Redis replacement.
 
 ## Current capabilities
 
