@@ -295,7 +295,13 @@ async fn aof_replay_preserves_stream_ids_maxlen_and_delete_order() {
         .enumerate()
     {
         let value = sequence.to_string();
-        assert_xadd_aof_record(record, b"events:aof", id, value.as_bytes());
+        assert_xadd_aof_record(
+            record,
+            b"events:aof",
+            id,
+            b"sequence",
+            value.as_bytes(),
+        );
     }
     assert_eq!(
         replayed_trim_length,
@@ -315,6 +321,7 @@ async fn aof_replay_preserves_stream_ids_maxlen_and_delete_order() {
         &records[trimmed_ids.len() + 1],
         b"events:aof",
         &final_id,
+        b"kind",
         b"after-delete",
     );
 
@@ -357,7 +364,13 @@ fn stream_id(response: Frame) -> Bytes {
     id
 }
 
-fn assert_xadd_aof_record(record: &Frame, key: &[u8], expected_id: &[u8], value: &[u8]) {
+fn assert_xadd_aof_record(
+    record: &Frame,
+    key: &[u8],
+    expected_id: &[u8],
+    expected_field: &[u8],
+    value: &[u8],
+) {
     let Frame::Array(Some(arguments)) = record else {
         panic!("expected an XADD array record, got {record:?}");
     };
@@ -372,7 +385,7 @@ fn assert_xadd_aof_record(record: &Frame, key: &[u8], expected_id: &[u8], value:
         arguments[5],
         Frame::BulkString(Some(Bytes::from_static(b"*")))
     );
-    assert_bulk(&arguments[6], b"kind");
+    assert_bulk(&arguments[6], expected_field);
     assert_bulk(&arguments[7], value);
 }
 
