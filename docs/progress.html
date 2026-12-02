@@ -97,6 +97,7 @@
     </tbody></table>
     <p class="caption">来源：GitHub Actions benchmark-smoke 的 redis-benchmark 输出。hosted runner 型号与 CPU 拓扑未固定，跨 run 差异不能归因于本轮代码优化。结果用于 smoke 观察，不代表固定硬件 SLA。P99/P99.9 与管理面开关前后对比仍待补齐。</p>
     <p>主线代码基线 <code>16ac54c</code> 与云端测试规则提交 <code>183a563</code> 的 GitHub Actions run <code>46901104357</code> 全绿，包含前端构建、fmt、Clippy、all-target 测试、Release 构建与 benchmark-smoke。该轮 <code>-P 1</code> SET/GET 为 53,879.31 / 52,603.89 ops/s（p50 0.503 / 0.503 ms），<code>-P 16</code> 为 863,557.88 / 884,955.75 ops/s（p50 0.511 / 0.479 ms）。</p>
+    <p>2026-12-02 管理端口迁移提交 <code>a86c4d4</code> 的 Actions run <code>46915107928</code> 全绿，包含 Python 单测、前端构建、fmt、Clippy、全目标测试、Release 构建和 benchmark-smoke。Azure hosted Ubuntu 26.04 的 <code>-P 1</code>（100k 请求、50 clients）SET/GET 为 108,342.37 / 109,769.48 ops/s（p50 0.239 / 0.239 ms）；<code>-P 16</code>（500k 请求、50 clients）为 1,182,033.12 / 1,479,290.00 ops/s（p50 0.663 / 0.319 ms）。Runner 未固定，读数仅作 smoke 参考。</p>
     <div class="note"><strong>分配与锁竞争仍待进一步剖析。</strong>现有数据证明 pipeline 吞吐随批量请求明显提高，但不能单独定位瓶颈。下一轮应分开采集协议、存储、AOF 策略和管理指标开销，避免把吞吐变化误归因于单一组件。</div>
 
     <h2 id="sec-4">04 · 风险与待验证项</h2>
@@ -116,8 +117,8 @@
     <h3>阶段 D · Redis 兼容与分布式</h3><p><span class="status planned">计划中</span> 建立命令兼容矩阵，再设计复制、故障切换和节点拓扑。重大架构或依赖变更进入用户拍板流程。</p>
 
     <h2 id="sec-6">06 · 部署快照</h2>
-    <p>2026-12-02 只读核验云主机 <code>rudis.service</code> 为 active，6379 与 8080 仅监听 127.0.0.1，RESP PING 返回 PONG。服务以 AOF everysec、64 shards、maxmemory 512 MiB 运行。</p>
-    <p class="caption">当前线上二进制位于 <code>/opt/rudis/bin/rudis</code>，版本显示 <code>1.0.0</code>，大小 2,608,712 字节，SHA-256 为 <code>a865def620aa219ae7c141ce1bea934b91755133109196797d1d8a2429d91d76</code>。进程于 2026-12-02 17:33 CST 启动。二进制没有嵌入 Git 提交号，且启动时间早于后续主线提交，故线上二进制与当前 <code>main</code> 的提交一致性尚未确认。已确认本地 <code>main</code> 与 <code>origin/main</code> 同步，当前仓库工作区干净。</p>
+    <p>2026-12-02 23:33 CST 远端只修改 Rudis systemd 管理地址并重启该服务。当前 <code>rudis.service</code> active，RESP listener 为 <code>127.0.0.1:6379</code>，管理 listener 为 <code>127.0.0.1:18084</code>。管理首页和 <code>/api/metrics</code> 返回 HTTP 200，RESP PING 返回 PONG，旧地址 <code>127.0.0.1:8080</code> 连接被拒绝。VanX Worker 仍在 <code>127.0.0.1:18083</code> 监听；VanX Server 随后只读核验为 <code>activating/auto-restart</code>、MainPID 0、NRestarts 1673、Result <code>exit-code</code>，<code>127.0.0.1:18082/readyz</code> 连接被拒绝。Rudis 操作未修改 VanX 或数据库。</p>
+    <p class="caption">线上二进制位于 <code>/opt/rudis/bin/rudis</code>，版本显示 <code>1.0.0</code>，大小 2,608,712 字节，SHA-256 为 <code>a865def620aa219ae7c141ce1bea934b91755133109196797d1d8a2429d91d76</code>。它没有嵌入 Git 提交号，本轮仅切换 systemd 参数，没有更新二进制，因此线上二进制与当前 <code>main</code> 的提交一致性仍未确认。Rudis 进程于 2026-12-02 23:33:37 CST 启动。本轮工作提交已推送至 <code>main</code>。</p>
   </article>
   <aside class="side">
     <section><h2>本期状态</h2><p><span class="status">基线已验证</span></p><p>tag 1.0 · package 1.0.0</p></section>

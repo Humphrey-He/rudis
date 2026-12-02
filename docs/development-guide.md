@@ -63,9 +63,15 @@ cargo test --all-targets
 - 云端 Linux 容器验证 `cargo test --all-targets` 通过，61 个 library tests、25 个集成/示例 tests 通过，六个 Criterion smoke case 成功；Python workload helper 为 14/14 通过。
 - GitHub Actions run `46860575406` 对应提交 `18ce9a1`，前端构建、fmt、Clippy、全目标测试、Release 构建和 benchmark-smoke 均通过。
 - Azure hosted Ubuntu 26.04 benchmark-smoke：`-P 1`、100k 请求、50 clients，SET 53,219.80 / GET 52,603.89 ops/s，p50 为 0.503 / 0.503 ms；`-P 16`、500k 请求、50 clients，SET 856,164.38 / GET 877,193.00 ops/s，p50 为 0.511 / 0.479 ms。
-- Runner 型号和 CPU 拓扑未固定，数字只用于冒烟检查。云主机临时副本的 Rust 测试通过，直接 SSH 压测因连接被远端重置未完成，线上 6379/8080 服务持续运行且未被测试占用。
+- Runner 型号和 CPU 拓扑未固定，数字只用于冒烟检查。云主机临时副本的 Rust 测试通过，直接 SSH 压测因连接被远端重置未完成。当时的线上 6379/8080 服务持续运行且未被测试占用。
 - 主线代码基线 `16ac54c` 与云端验证规则提交 `183a563` 的 GitHub Actions run `46901104357` 全绿，包含前端构建、fmt、Clippy、全目标测试、Release 构建和 benchmark-smoke。该轮 `-P 1` SET/GET 为 53,879.31 / 52,603.89 ops/s（p50 0.503 / 0.503 ms），`-P 16` 为 863,557.88 / 884,955.75 ops/s（p50 0.511 / 0.479 ms）。
 - 2026-12-02 线上只读核验显示 `rudis.service` 正常运行，RESP PING 返回 PONG。线上二进制版本为 `1.0.0`，SHA-256 为 `a865def620aa219ae7c141ce1bea934b91755133109196797d1d8a2429d91d76`，未嵌入 Git 提交号；本地 `main` 与 `origin/main` 同步，但部署提交一致性无法确认。
+
+## 管理端口迁移记录
+
+- 提交 `a86c4d4` 将默认管理 listener、README、WebUI 代理、负载工具和探测测试统一到 `127.0.0.1:18084`，RESP 继续使用 `127.0.0.1:6379`。远端先确认 `18084` 空闲，随后只修改 Rudis systemd unit 并重启 Rudis，未更换线上二进制。
+- GitHub Actions run `46915107928` 通过 Python 单测、前端构建、Rust fmt、Clippy、全目标测试、Release 构建和 benchmark-smoke。Azure hosted Ubuntu 26.04 的 `-P 1`（100k 请求、50 clients）SET/GET 为 `108,342.37 / 109,769.48 ops/s`，p50 为 `0.239 / 0.239 ms`。`-P 16`（500k 请求、50 clients）SET/GET 为 `1,182,033.12 / 1,479,290.00 ops/s`，p50 为 `0.663 / 0.319 ms`。Hosted runner 未固定，读数只作 smoke 参考。
+- 2026-12-02 23:33 CST 远端复核显示管理首页与 `/api/metrics` 均返回 HTTP 200，RESP PING 返回 PONG，`127.0.0.1:8080` 连接被拒绝。进程仅使用新端口 `18084`，仍绑定 loopback。
 
 ## Release 记录规则
 
