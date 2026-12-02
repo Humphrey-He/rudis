@@ -49,6 +49,8 @@ The first storage and persistence hardening milestone is recorded at commit `18c
 
 The code baseline `16ac54c` and cloud-only verification policy commit `183a563` passed GitHub Actions run `46901104357`, including the frontend build, formatting, Clippy, all-target tests, Release build, and benchmark smoke. That run observed `-P 1` SET 53,879.31 / GET 52,603.89 ops/s with p50 0.503 / 0.503 ms, and `-P 16` SET 863,557.88 / GET 884,955.75 ops/s with p50 0.511 / 0.479 ms. These hosted-runner values are smoke observations, not a controlled performance comparison.
 
+Commit `4628ce5` passed GitHub Actions run `46926980181`, including frontend build, formatting, Clippy, all-target tests, Release build, and the cloud benchmark smoke. The same runner compared three alternating runs with the admin listener enabled and disabled. Median `-P 1` SET/GET throughput was 55,679/57,670 ops/s with the listener disabled and 56,180/53,937 ops/s with it enabled. Median `-P 16` throughput was 843,170/892,857 and 844,595/886,525 ops/s, respectively. The differing GET results do not support a stable overhead conclusion. Runner hardware is not fixed, so these values are smoke observations rather than a controlled performance comparison.
+
 All project tests and validation runs belong on cloud CI or a dedicated cloud test host. The local workstation is reserved for editing, read-only inspection, and Git operations. The online Rudis service is reported separately in `docs/progress.html` because its binary does not expose a source commit identifier, so repository synchronization alone cannot establish deployment parity.
 
 ## Project documents

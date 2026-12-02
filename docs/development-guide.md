@@ -73,6 +73,12 @@ cargo test --all-targets
 - GitHub Actions run `46915107928` 通过 Python 单测、前端构建、Rust fmt、Clippy、全目标测试、Release 构建和 benchmark-smoke。Azure hosted Ubuntu 26.04 的 `-P 1`（100k 请求、50 clients）SET/GET 为 `108,342.37 / 109,769.48 ops/s`，p50 为 `0.239 / 0.239 ms`。`-P 16`（500k 请求、50 clients）SET/GET 为 `1,182,033.12 / 1,479,290.00 ops/s`，p50 为 `0.663 / 0.319 ms`。Hosted runner 未固定，读数只作 smoke 参考。
 - 2026-12-02 23:33 CST 远端复核显示管理首页与 `/api/metrics` 均返回 HTTP 200，RESP PING 返回 PONG，`127.0.0.1:8080` 连接被拒绝。进程仅使用新端口 `18084`，仍绑定 loopback。
 
+## 管理 listener 开销初测
+
+- 提交 `4628ce5` 的 GitHub Actions run `46926980181` 于 2026-12-02 16:36 UTC 通过 `ci` 与 `benchmark-smoke`，涵盖 Python 单测、前端构建、fmt、Clippy、全目标测试、Release 构建和云端 benchmark。
+- 同一 hosted runner 交替执行三轮管理 listener 开启/关闭对照。`-P 1` SET/GET 中位 QPS 为关闭 55,679/57,670、开启 56,180/53,937；`-P 16` 为关闭 843,170/892,857、开启 844,595/886,525。各组读数同时记录 p50/p99，且 runner 型号和负载状态不可固定。
+- `-P 1` GET 与 `-P 16` GET 的变化方向不同，当前数据不足以判断稳定的管理面开销。后续若需要性能结论，应在固定云主机重复测试并记录离散度；本轮仅作 CI smoke 观察。
+
 ## Release 记录规则
 
 - 版本 tag 使用用户指定的名字。项目 Cargo package 版本、README 和 tag 应保持一致。
