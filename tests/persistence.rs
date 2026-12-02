@@ -237,9 +237,7 @@ async fn aof_replay_preserves_stream_ids_maxlen_and_delete_order() {
     );
 
     assert_eq!(
-        dispatcher
-            .execute(command(&[b"DEL", b"events:aof"]))
-            .await,
+        dispatcher.execute(command(&[b"DEL", b"events:aof"])).await,
         Frame::Integer(1),
     );
     let final_id = stream_id(
@@ -274,13 +272,14 @@ async fn aof_replay_preserves_stream_ids_maxlen_and_delete_order() {
             records.push(frame.clone());
             let response = replayed_dispatcher.execute_sync(frame);
             if records.len() == trimmed_ids.len() {
-                replayed_trim_length = Some(
-                    replayed_dispatcher.execute_sync(command(&[b"XLEN", b"events:aof"])),
-                );
-                replayed_trim_entries = Some(
-                    replayed_dispatcher
-                        .execute_sync(command(&[b"XRANGE", b"events:aof", b"-", b"+"])),
-                );
+                replayed_trim_length =
+                    Some(replayed_dispatcher.execute_sync(command(&[b"XLEN", b"events:aof"])));
+                replayed_trim_entries = Some(replayed_dispatcher.execute_sync(command(&[
+                    b"XRANGE",
+                    b"events:aof",
+                    b"-",
+                    b"+",
+                ])));
             }
             response
         })
@@ -308,7 +307,10 @@ async fn aof_replay_preserves_stream_ids_maxlen_and_delete_order() {
         Some(trimmed_entries_frame(&trimmed_ids[100..], 100)),
         "AOF replay should retain the same stream IDs and field values",
     );
-    assert_eq!(records[trimmed_ids.len()], command(&[b"DEL", b"events:aof"]));
+    assert_eq!(
+        records[trimmed_ids.len()],
+        command(&[b"DEL", b"events:aof"])
+    );
     assert_xadd_aof_record(
         &records[trimmed_ids.len() + 1],
         b"events:aof",
@@ -321,12 +323,7 @@ async fn aof_replay_preserves_stream_ids_maxlen_and_delete_order() {
         Frame::Integer(1),
     );
     assert_eq!(
-        replayed_dispatcher.execute_sync(command(&[
-            b"XRANGE",
-            b"events:aof",
-            b"-",
-            b"+",
-        ])),
+        replayed_dispatcher.execute_sync(command(&[b"XRANGE", b"events:aof", b"-", b"+",])),
         Frame::Array(Some(vec![Frame::Array(Some(vec![
             Frame::BulkString(Some(final_id.clone())),
             Frame::Array(Some(vec![
@@ -336,15 +333,13 @@ async fn aof_replay_preserves_stream_ids_maxlen_and_delete_order() {
         ]))])),
     );
 
-    let next_id = stream_id(
-        replayed_dispatcher.execute_sync(command(&[
-            b"XADD",
-            b"events:aof",
-            b"*",
-            b"kind",
-            b"after-restart",
-        ])),
-    );
+    let next_id = stream_id(replayed_dispatcher.execute_sync(command(&[
+        b"XADD",
+        b"events:aof",
+        b"*",
+        b"kind",
+        b"after-restart",
+    ])));
     assert!(
         StreamId::parse(&next_id).expect("valid next stream ID")
             > StreamId::parse(&final_id).expect("valid persisted stream ID"),
@@ -373,13 +368,19 @@ fn assert_xadd_aof_record(record: &Frame, key: &[u8], expected_id: &[u8], value:
     assert_bulk(&arguments[3], b"~");
     assert_bulk(&arguments[4], b"2");
     assert_bulk(&arguments[5], expected_id);
-    assert_ne!(arguments[5], Frame::BulkString(Some(Bytes::from_static(b"*"))));
+    assert_ne!(
+        arguments[5],
+        Frame::BulkString(Some(Bytes::from_static(b"*")))
+    );
     assert_bulk(&arguments[6], b"kind");
     assert_bulk(&arguments[7], value);
 }
 
 fn assert_bulk(frame: &Frame, expected: &[u8]) {
-    assert_eq!(frame, &Frame::BulkString(Some(Bytes::copy_from_slice(expected))));
+    assert_eq!(
+        frame,
+        &Frame::BulkString(Some(Bytes::copy_from_slice(expected)))
+    );
 }
 
 fn trimmed_entries_frame(ids: &[Bytes], first_sequence: usize) -> Frame {

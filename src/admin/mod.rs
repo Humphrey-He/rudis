@@ -336,12 +336,8 @@ fn key_record(key: String, snapshot: KeySnapshot) -> KeyRecord {
                         .into_iter()
                         .map(|(field, value)| {
                             Value::Array(vec![
-                                Value::String(
-                                    String::from_utf8_lossy(field.as_ref()).into_owned(),
-                                ),
-                                Value::String(
-                                    String::from_utf8_lossy(value.as_ref()).into_owned(),
-                                ),
+                                Value::String(String::from_utf8_lossy(field.as_ref()).into_owned()),
+                                Value::String(String::from_utf8_lossy(value.as_ref()).into_owned()),
                             ])
                         })
                         .collect();
@@ -405,8 +401,7 @@ async fn put_key(
         }
     };
     if state.aof_enabled {
-        let commands =
-            admin_edit_commands(key.clone(), value, edit.ttl_ms.filter(|ttl| *ttl > 0))?;
+        let commands = admin_edit_commands(key.clone(), value, edit.ttl_ms.filter(|ttl| *ttl > 0))?;
         execute_admin_commands(&state.dispatcher, commands)
             .await
             .map_err(|message| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;

@@ -131,10 +131,7 @@ async fn handle_connection(
                                     return Ok(());
                                 }
                                 output.clear();
-                                reset_oversized_empty_buffer(
-                                    &mut output,
-                                    WRITE_BUFFER_CAPACITY,
-                                );
+                                reset_oversized_empty_buffer(&mut output, WRITE_BUFFER_CAPACITY);
                             }
                             await_command_or_disconnect(
                                 &mut stream,
@@ -549,15 +546,8 @@ mod tests {
 
         let mut requests = BytesMut::new();
         command_frame(&[b"PING"]).encode(&mut requests);
-        command_frame(&[
-            b"XREAD",
-            b"BLOCK",
-            b"0",
-            b"STREAMS",
-            b"events",
-            b"$",
-        ])
-        .encode(&mut requests);
+        command_frame(&[b"XREAD", b"BLOCK", b"0", b"STREAMS", b"events", b"$"])
+            .encode(&mut requests);
         blocking_client.write_all(&requests).await.unwrap();
 
         let ping = timeout(
@@ -572,8 +562,7 @@ mod tests {
         let mut writer = TcpStream::connect(addr).await.unwrap();
         let mut writer_decoder = Decoder::with_capacity(1024);
         let mut xadd = BytesMut::new();
-        command_frame(&[b"XADD", b"events", b"1-0", b"kind", b"ready"])
-            .encode(&mut xadd);
+        command_frame(&[b"XADD", b"events", b"1-0", b"kind", b"ready"]).encode(&mut xadd);
         writer.write_all(&xadd).await.unwrap();
         let xadd_response = timeout(
             Duration::from_secs(1),
