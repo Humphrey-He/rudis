@@ -49,7 +49,7 @@ cargo test --all-targets
 
 ## 1.0 基线记录
 
-- GitHub Actions run `46844260601`（commit `1c60f22`，2026-12-02）中，`-P 1` SET/GET 为 67,659 / 68,823 ops/s，p50 为 0.391 / 0.391 ms；`-P 16` SET/GET 为 1,113,586 / 1,133,787 ops/s，p50 为 0.383 / 0.367 ms。
+- 1.0 tag 提交 `1884f92` 的 GitHub Actions run `46846484430`（2026-12-02）中，`-P 1` SET/GET 为 53,163 / 52,882 ops/s，p50 为 0.503 / 0.511 ms；`-P 16` SET/GET 为 857,633 / 857,633 ops/s，p50 为 0.503 / 0.495 ms。
 - GitHub hosted runner 硬件未固定。该结果仅作 smoke 观察值，不作为性能提升归因或固定机器 SLA。
 - 同一提交通过前端构建、fmt、Clippy、`cargo test --all-targets`、Release 构建与 benchmark-smoke。
 
