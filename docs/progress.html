@@ -68,11 +68,11 @@
   </ol></nav></nav>
   <article>
     <p class="kicker">编辑导读</p>
-    <p>目前仓库位于 main，Phase 1–5 与管理面板已集成。1.0 基线之后的首轮存储与持久化加固已推送至提交 18ce9a1。GitHub Actions run 46860575406 的 CI 与 benchmark-smoke 均成功。Redis benchmark smoke 在单 pipeline 与 16 深度 pipeline 下均记录 SET/GET 吞吐和 p50。</p>
+    <p>目前仓库位于 main，Phase 1–5、管理面板与首轮存储/持久化加固已集成，当前提交为 16ac54c。GitHub Actions run 46861521465 的 CI 与 benchmark-smoke 均成功。所有项目测试和构建验证统一在云端执行，本机不运行测试或 I/O 压测。</p>
     <p class="pull">当前强项是 Pipeline 吞吐、分片和内嵌管理面。下一阶段要把“更快”变成可复现的延迟与资源数据，再针对大 key、持久化恢复和分布式语义做优化。</p>
 
     <h2 id="sec-1">01 · 阶段结论</h2>
-    <p><span class="status">已完成</span> 当前主线具备可构建、可测试、可运行和可通过 CI benchmark smoke 的交付基线。1.0 包含 TCP 空缓冲区峰值容量回收和多键 DEL 锁外析构。后续首轮加固补入 AOF 不完整尾帧恢复、分片渐进过期回收和命令级观测数据。性能数据只作为 hosted runner smoke 观测值。线上服务仍运行既有部署版本，监听仅限 loopback。</p>
+    <p><span class="status">已完成</span> 当前主线具备可由云端构建、测试、运行并通过 CI benchmark smoke 的交付基线。1.0 包含 TCP 空缓冲区峰值容量回收和多键 DEL 锁外析构。后续首轮加固补入 AOF 不完整尾帧恢复、分片渐进过期回收和命令级观测数据。性能数据只作为 hosted runner smoke 观测值。线上服务监听仅限 loopback，但其二进制尚不能确认与当前 main 对应。</p>
     <p>项目实现仍处于 Redis-compatible 子集。1.0 是工程里程碑标记，不代表完整 Redis 替代品，也没有宣称 RESP3 或节点间高可用已经交付。</p>
 
     <h2 id="sec-2">02 · 功能与架构状态</h2>
@@ -96,6 +96,7 @@
       <tr><td><code>-P 16</code></td><td>500k requests，50 clients</td><td>856,164.38 ops/s · p50 0.511 ms</td><td>877,193.00 ops/s · p50 0.479 ms</td></tr>
     </tbody></table>
     <p class="caption">来源：GitHub Actions benchmark-smoke 的 redis-benchmark 输出。hosted runner 型号与 CPU 拓扑未固定，跨 run 差异不能归因于本轮代码优化。结果用于 smoke 观察，不代表固定硬件 SLA。P99/P99.9 与管理面开关前后对比仍待补齐。</p>
+    <p>当前主线 <code>16ac54c</code> 的 GitHub Actions run <code>46861521465</code> 全绿，包含前端构建、fmt、Clippy、all-target 测试、Release 构建与 benchmark-smoke。该轮 <code>-P 1</code> SET/GET 为 56,401.58 / 57,703.40 ops/s（p50 0.471 / 0.455 ms），<code>-P 16</code> 为 853,242.31 / 865,051.88 ops/s（p50 0.495 / 0.479 ms）。</p>
     <div class="note"><strong>分配与锁竞争仍待进一步剖析。</strong>现有数据证明 pipeline 吞吐随批量请求明显提高，但不能单独定位瓶颈。下一轮应分开采集协议、存储、AOF 策略和管理指标开销，避免把吞吐变化误归因于单一组件。</div>
 
     <h2 id="sec-4">04 · 风险与待验证项</h2>
@@ -105,6 +106,7 @@
       <li>Admin HTTP 与 RESP server 分离端口已实现，管理请求对热路径 QPS 的额外开销需要量化。</li>
       <li>全量 Redis 兼容与跨节点高可用是后续阶段目标。复制语义、数据一致性和故障恢复方案需先明确。</li>
       <li><code>benches/</code> 由用户维护。Agent 不在此目录新增、编辑或删除压测代码。</li>
+      <li>测试、构建验证与 I/O/负载压测统一在云端 CI 或专用云测试主机执行，本机不运行项目测试。</li>
     </ul>
 
     <h2 id="sec-5">05 · 阶段路线</h2>
@@ -114,8 +116,8 @@
     <h3>阶段 D · Redis 兼容与分布式</h3><p><span class="status planned">计划中</span> 建立命令兼容矩阵，再设计复制、故障切换和节点拓扑。重大架构或依赖变更进入用户拍板流程。</p>
 
     <h2 id="sec-6">06 · 部署快照</h2>
-    <p>2026-12-02 已核实云主机 <code>rudis.service</code> 为 active，6379 与 8080 仅监听 127.0.0.1。RESP PING 返回 PONG，管理首页和 <code>/api/metrics</code> 均返回 HTTP 200。服务以 AOF everysec、64 shards、maxmemory 512 MiB 运行，systemd MemoryMax 为 768 MiB。</p>
-    <p class="caption">部署二进制大小约 2.49 MiB，路径为 /opt/rudis/bin/rudis。服务器当前仍运行由提交 96893c6 构建的二进制，尚未升级到 1.0 发布点。</p>
+    <p>2026-12-02 只读核验云主机 <code>rudis.service</code> 为 active，6379 与 8080 仅监听 127.0.0.1，RESP PING 返回 PONG。服务以 AOF everysec、64 shards、maxmemory 512 MiB 运行。</p>
+    <p class="caption">当前线上二进制位于 <code>/opt/rudis/bin/rudis</code>，版本显示 <code>1.0.0</code>，大小 2,608,712 字节，SHA-256 为 <code>a865def620aa219ae7c141ce1bea934b91755133109196797d1d8a2429d91d76</code>。进程于 2026-12-02 17:33 CST 启动。二进制没有嵌入 Git 提交号，且启动时间早于后续主线提交，故线上二进制与当前 <code>main</code> 的提交一致性尚未确认。已确认本地 <code>main</code> 与 <code>origin/main</code> 同步，当前仓库工作区干净。</p>
   </article>
   <aside class="side">
     <section><h2>本期状态</h2><p><span class="status">基线已验证</span></p><p>tag 1.0 · package 1.0.0</p></section>

@@ -29,8 +29,8 @@
 2. **严禁全局大锁**：存储层必须按 Key 哈希分片（`ahash` + `parking_lot::RwLock`），**绝对禁止跨 `.await` 持有锁**。
 3. **Pipeline 原生支持**：网络层必须批量读取并解析缓冲区内所有完整帧，执行完毕后一次性 `flush` 响应。
 4. **错误处理规范**：使用 `thiserror`。业务/命令错误返回 RESP Error 帧且不断开连接；仅协议破坏或 IO 异常时断开连接。
-5. **代码门禁**：任何子任务提交前必须通过 `cargo test` 和 `cargo clippy -- -D warnings`。
-6. **管理面板构建**：Rust 编译会嵌入 `web/dist/`，执行 Rust 构建与测试前必须在 `web/` 目录运行 `npm ci` 和 `npm run build`。
+5. **代码门禁**：任何子任务提交前必须通过云端 CI 的 `cargo test` 和 `cargo clippy -- -D warnings`。
+6. **管理面板构建**：Rust 编译会嵌入 `web/dist/`，云端 CI 执行 Rust 构建与测试前必须先在 `web/` 目录运行 `npm ci` 和 `npm run build`。
 
 ---
 
@@ -51,11 +51,11 @@
 4. **必须通过的验证命令**
 
 ### Step 3：质量门禁（QA-Bench-Agent 介入）
-- 开发类子 Agent 完成后，主控调度 `QA-Bench-Agent` 补充集成测试/边界测试，并运行：
-  - 在 `web/` 目录运行 `npm ci` 和 `npm run build`
+- 开发类子 Agent 完成后，主控调度 `QA-Bench-Agent` 补充集成测试/边界测试，并在云端运行：
+  - 在云端 CI 的 `web/` 目录运行 `npm ci` 和 `npm run build`
   - `cargo test --all-targets`
   - `cargo clippy --all-targets -- -D warnings`
-  - 若涉及热路径改动，运行既有基准或 `redis-benchmark` 并记录对比；`benches/` 由用户维护，Agent 不得在其中新增、编辑、删除或格式化文件。
+  - 若涉及热路径改动，在云端 CI 或专用云测试主机运行既有基准或 `redis-benchmark` 并记录对比；`benches/` 由用户维护，Agent 不得在其中新增、编辑、删除或格式化文件。
 
 ### Step 4：审查与收敛
 - 主控检查子 Agent 代码是否触碰性能红线（如多余克隆、锁粒度过大、热路径打 `info!` 日志）。
@@ -98,4 +98,10 @@
 
 ### 用户维护的压测目录
 
-用户明确保留 benches/ 目录用于压测相关开发与测试。所有 Agent 可以读取并运行现有基准，但未经用户后续明确授权，不得修改该目录内容。
+用户明确保留 benches/ 目录用于压测相关开发与测试。所有 Agent 可以读取现有基准，并可在云端运行，但未经用户后续明确授权，不得修改该目录内容。
+
+### 云端测试与验证硬性规则
+
+- 所有项目测试与验证必须在 GitHub Actions 等云端 CI 或专用云测试主机执行。本机不得运行 `cargo test`、`cargo clippy`、Criterion、`redis-benchmark`、负载/压力测试、批量数据读写或 I/O 测试。
+- 前端依赖安装与构建、Rust 构建及质量门禁也统一交由云端 CI 执行。本机仅进行代码编辑、只读检查和 Git 操作。
+- 若云端验证失败，依据 CI 日志修复后推送并等待云端门禁完成，不得为图方便改成本机测试。

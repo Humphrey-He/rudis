@@ -16,7 +16,7 @@ Rudis 使用 Rust 构建面向单机的内存数据服务，当前重点是分�
 - `src/metrics/` 管理原子统计与定长 slowlog。
 - `src/admin/` 和 `web/` 提供独立管理端口的 API 和静态 UI。
 - `tests/` 是集成与边界测试目录。
-- `benches/` 由用户维护，Agent 不得创建、编辑、删除或格式化其中内容。Agent 可以查看或运行既有基准，并在文档中报告结果。
+- `benches/` 由用户维护，Agent 不得创建、编辑、删除或格式化其中内容。Agent 可以查看既有基准，在云端运行并报告结果。
 
 跨模块改动先确认 `src/lib.rs`、`protocol::Frame`、`CommandExecutor`、存储 API 或 metrics 类型的公共契约。子 Agent 只修改 `AGENTS.md` 分配的目录。
 
@@ -34,8 +34,8 @@ Rudis 使用 Rust 构建面向单机的内存数据服务，当前重点是分�
 
 1. 查阅根目录 `AGENTS.md`、当前接口和相关测试，再把工作拆成目录边界明确的任务。
 2. 子 Agent 每次只处理职责范围内的文件。`benches/` 始终由用户维护。
-3. 修改管理 UI 或其 Rust embedding 前，在 `web/` 运行 `npm ci` 和 `npm run build`。
-4. 提交前运行以下命令。
+3. 修改管理 UI 或其 Rust embedding 后，由云端 CI 在 `web/` 运行 `npm ci` 和 `npm run build`。
+4. 提交后由云端 CI 执行以下质量门禁，不在本机运行。
 
 ~~~sh
 cargo fmt --all -- --check
@@ -43,9 +43,13 @@ cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 ~~~
 
-5. 确认 CI 中 `ci` 和 `benchmark-smoke` 成功。热点变更使用既有的 Criterion 或 `redis-benchmark` 命令验证，不在 `benches/` 添加或改写 benchmark。
+5. 确认 CI 中 `ci` 和 `benchmark-smoke` 成功。热点变更只在云端 CI 或专用云测试主机使用既有 Criterion 或 `redis-benchmark` 命令验证，不在 `benches/` 添加或改写 benchmark。
 6. 审查锁作用域、分配、克隆、慢路径清理对尾延迟的影响，以及 AOF 顺序和故障恢复语义。
 7. 每个里程碑更新 README、开发手册和进度页。里程碑代码及文档通过 CI 后再创建对应 tag 并推送。
+
+### 云端测试要求
+
+所有测试与项目验证都必须在 GitHub Actions 等云端 CI 或专用云测试主机执行。本机不得运行 `cargo test`、`cargo clippy`、Criterion、`redis-benchmark`、负载/压力测试、批量数据读写或 I/O 测试。前端安装/构建、Rust 构建与质量门禁也由云端 CI 执行。本机仅用于编辑、只读检查和 Git 操作。若云端验证失败，按云端日志修复并重新推送验证。
 
 ## 1.0 基线记录
 
@@ -60,6 +64,8 @@ cargo test --all-targets
 - GitHub Actions run `46860575406` 对应提交 `18ce9a1`，前端构建、fmt、Clippy、全目标测试、Release 构建和 benchmark-smoke 均通过。
 - Azure hosted Ubuntu 26.04 benchmark-smoke：`-P 1`、100k 请求、50 clients，SET 53,219.80 / GET 52,603.89 ops/s，p50 为 0.503 / 0.503 ms；`-P 16`、500k 请求、50 clients，SET 856,164.38 / GET 877,193.00 ops/s，p50 为 0.511 / 0.479 ms。
 - Runner 型号和 CPU 拓扑未固定，数字只用于冒烟检查。云主机临时副本的 Rust 测试通过，直接 SSH 压测因连接被远端重置未完成，线上 6379/8080 服务持续运行且未被测试占用。
+- 当前主线提交 `16ac54c` 的 GitHub Actions run `46861521465` 全绿，包含前端构建、fmt、Clippy、全目标测试、Release 构建和 benchmark-smoke。该轮 `-P 1` SET/GET 为 56,401.58 / 57,703.40 ops/s（p50 0.471 / 0.455 ms），`-P 16` 为 853,242.31 / 865,051.88 ops/s（p50 0.495 / 0.479 ms）。
+- 2026-12-02 线上只读核验显示 `rudis.service` 正常运行，RESP PING 返回 PONG。线上二进制版本为 `1.0.0`，SHA-256 为 `a865def620aa219ae7c141ce1bea934b91755133109196797d1d8a2429d91d76`，未嵌入 Git 提交号；本地 `main` 与 `origin/main` 同步，但部署提交一致性无法确认。
 
 ## Release 记录规则
 
@@ -67,6 +73,7 @@ cargo test --all-targets
 - Tag 指向经过 CI 的提交。向 `main` 推送提交后等待 `ci` 和 `benchmark-smoke` 通过，再创建带注释 tag 并推送该 tag。
 - 后续阶段按版本递增，为每个 tag 在 README、开发手册和进度页留下范围、提交、CI 和性能数据。
 - 测量需要注明硬件/runner、操作系统、build profile、命令行参数、pipeline 深度、样本规模和至少一个延迟分位数。
+- 本机不得运行项目测试或压测；所有质量门禁和性能验证都通过云端 CI 或专用云测试主机完成。
 
 ## 路线图
 

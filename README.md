@@ -41,17 +41,15 @@ Use `--help` to see all server options. `--maxmemory` sets the approximate total
 
 ## Quality gates
 
-From the repository root, run the Rust gates after building the UI.
+Run frontend builds, Rust quality gates, tests, and benchmark smoke checks through GitHub Actions or another cloud test host. Do not run project tests, load/stress tests, bulk data operations, or I/O tests on the local workstation.
 
-~~~sh
-cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test --all-targets
-~~~
-
-The current CI benchmark smoke job runs SET and GET with `redis-benchmark`, using `-P 1` and `-P 16`. On the `1.0` tag commit, GitHub Actions run `46846484430` (commit `1884f92`, December 2, 2026) observed `-P 1` SET 53,163 / GET 52,882 ops/s with p50 0.503 / 0.511 ms, and `-P 16` SET 857,633 / GET 857,633 ops/s with p50 0.503 / 0.495 ms. Hosted runner hardware is not fixed, so these are smoke observations and do not establish a performance gain over an earlier run. The user maintains `benches/`. Agents may review or run existing benchmarks, but should not edit that directory.
+The current CI benchmark smoke job runs SET and GET with `redis-benchmark`, using `-P 1` and `-P 16`. On the `1.0` tag commit, GitHub Actions run `46846484430` (commit `1884f92`, December 2, 2026) observed `-P 1` SET 53,163 / GET 52,882 ops/s with p50 0.503 / 0.511 ms, and `-P 16` SET 857,633 / GET 857,633 ops/s with p50 0.503 / 0.495 ms. Hosted runner hardware is not fixed, so these are smoke observations and do not establish a performance gain over an earlier run. The user maintains `benches/`. Agents may review existing benchmarks and run them only in a cloud environment, but should not edit that directory.
 
 The first storage and persistence hardening milestone is recorded at commit `18ce9a1`. AOF startup now repairs an incomplete final RESP frame while preserving complete frames and refusing protocol corruption. Expiry cleanup uses a deadline index, processes at most 64 expired entries per shard per pass, and drops reclaimed entries after releasing the shard lock. The administration metrics now include per-command counts and average duration, plus client address and shard context in slowlog entries. Cloud verification passed with 61 library unit tests, 25 integration/example tests, six Criterion smoke cases, and 14 Python workload-helper tests. GitHub Actions run `46860575406` passed frontend build, formatting, Clippy, all-target tests, Release build, and benchmark smoke. Its Azure-hosted Ubuntu 26.04 smoke run observed `-P 1` SET 53,219.80 / GET 52,603.89 ops/s with p50 0.503 / 0.503 ms, and `-P 16` SET 856,164.38 / GET 877,193.00 ops/s with p50 0.511 / 0.479 ms. Runner hardware is not fixed, so these measurements are smoke observations rather than a controlled before/after comparison.
+
+The current `main` head `16ac54c` passed GitHub Actions run `46861521465`, including the frontend build, formatting, Clippy, all-target tests, Release build, and benchmark smoke. That run observed `-P 1` SET 56,401.58 / GET 57,703.40 ops/s with p50 0.471 / 0.455 ms, and `-P 16` SET 853,242.31 / GET 865,051.88 ops/s with p50 0.495 / 0.479 ms. These hosted-runner values are smoke observations, not a controlled performance comparison.
+
+All project tests and validation runs belong on cloud CI or a dedicated cloud test host. The local workstation is reserved for editing, read-only inspection, and Git operations. The online Rudis service is reported separately in `docs/progress.html` because its binary does not expose a source commit identifier, so repository synchronization alone cannot establish deployment parity.
 
 ## Project documents
 
