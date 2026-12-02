@@ -68,7 +68,7 @@
   </ol></nav></nav>
   <article>
     <p class="kicker">编辑导读</p>
-    <p>目前仓库位于 main，Phase 1–5、管理面板与首轮存储/持久化加固已集成，当前提交为 16ac54c。GitHub Actions run 46861521465 的 CI 与 benchmark-smoke 均成功。所有项目测试和构建验证统一在云端执行，本机不运行测试或 I/O 压测。</p>
+    <p>目前仓库位于 main，Phase 1–5、管理面板与首轮存储/持久化加固对应代码基线 16ac54c，云端测试规则提交为 183a563。GitHub Actions run 46901104357 的 CI 与 benchmark-smoke 均成功。所有项目测试和构建验证统一在云端执行，本机不运行测试或 I/O 压测。</p>
     <p class="pull">当前强项是 Pipeline 吞吐、分片和内嵌管理面。下一阶段要把“更快”变成可复现的延迟与资源数据，再针对大 key、持久化恢复和分布式语义做优化。</p>
 
     <h2 id="sec-1">01 · 阶段结论</h2>
@@ -96,7 +96,7 @@
       <tr><td><code>-P 16</code></td><td>500k requests，50 clients</td><td>856,164.38 ops/s · p50 0.511 ms</td><td>877,193.00 ops/s · p50 0.479 ms</td></tr>
     </tbody></table>
     <p class="caption">来源：GitHub Actions benchmark-smoke 的 redis-benchmark 输出。hosted runner 型号与 CPU 拓扑未固定，跨 run 差异不能归因于本轮代码优化。结果用于 smoke 观察，不代表固定硬件 SLA。P99/P99.9 与管理面开关前后对比仍待补齐。</p>
-    <p>当前主线 <code>16ac54c</code> 的 GitHub Actions run <code>46861521465</code> 全绿，包含前端构建、fmt、Clippy、all-target 测试、Release 构建与 benchmark-smoke。该轮 <code>-P 1</code> SET/GET 为 56,401.58 / 57,703.40 ops/s（p50 0.471 / 0.455 ms），<code>-P 16</code> 为 853,242.31 / 865,051.88 ops/s（p50 0.495 / 0.479 ms）。</p>
+    <p>主线代码基线 <code>16ac54c</code> 与云端测试规则提交 <code>183a563</code> 的 GitHub Actions run <code>46901104357</code> 全绿，包含前端构建、fmt、Clippy、all-target 测试、Release 构建与 benchmark-smoke。该轮 <code>-P 1</code> SET/GET 为 53,879.31 / 52,603.89 ops/s（p50 0.503 / 0.503 ms），<code>-P 16</code> 为 863,557.88 / 884,955.75 ops/s（p50 0.511 / 0.479 ms）。</p>
     <div class="note"><strong>分配与锁竞争仍待进一步剖析。</strong>现有数据证明 pipeline 吞吐随批量请求明显提高，但不能单独定位瓶颈。下一轮应分开采集协议、存储、AOF 策略和管理指标开销，避免把吞吐变化误归因于单一组件。</div>
 
     <h2 id="sec-4">04 · 风险与待验证项</h2>

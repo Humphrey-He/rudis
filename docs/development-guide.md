@@ -64,7 +64,7 @@ cargo test --all-targets
 - GitHub Actions run `46860575406` 对应提交 `18ce9a1`，前端构建、fmt、Clippy、全目标测试、Release 构建和 benchmark-smoke 均通过。
 - Azure hosted Ubuntu 26.04 benchmark-smoke：`-P 1`、100k 请求、50 clients，SET 53,219.80 / GET 52,603.89 ops/s，p50 为 0.503 / 0.503 ms；`-P 16`、500k 请求、50 clients，SET 856,164.38 / GET 877,193.00 ops/s，p50 为 0.511 / 0.479 ms。
 - Runner 型号和 CPU 拓扑未固定，数字只用于冒烟检查。云主机临时副本的 Rust 测试通过，直接 SSH 压测因连接被远端重置未完成，线上 6379/8080 服务持续运行且未被测试占用。
-- 当前主线提交 `16ac54c` 的 GitHub Actions run `46861521465` 全绿，包含前端构建、fmt、Clippy、全目标测试、Release 构建和 benchmark-smoke。该轮 `-P 1` SET/GET 为 56,401.58 / 57,703.40 ops/s（p50 0.471 / 0.455 ms），`-P 16` 为 853,242.31 / 865,051.88 ops/s（p50 0.495 / 0.479 ms）。
+- 主线代码基线 `16ac54c` 与云端验证规则提交 `183a563` 的 GitHub Actions run `46901104357` 全绿，包含前端构建、fmt、Clippy、全目标测试、Release 构建和 benchmark-smoke。该轮 `-P 1` SET/GET 为 53,879.31 / 52,603.89 ops/s（p50 0.503 / 0.503 ms），`-P 16` 为 863,557.88 / 884,955.75 ops/s（p50 0.511 / 0.479 ms）。
 - 2026-12-02 线上只读核验显示 `rudis.service` 正常运行，RESP PING 返回 PONG。线上二进制版本为 `1.0.0`，SHA-256 为 `a865def620aa219ae7c141ce1bea934b91755133109196797d1d8a2429d91d76`，未嵌入 Git 提交号；本地 `main` 与 `origin/main` 同步，但部署提交一致性无法确认。
 
 ## Release 记录规则
