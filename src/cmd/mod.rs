@@ -854,8 +854,9 @@ impl Dispatcher {
             return wrong_arity("xadd");
         }
         let mut fields = Vec::with_capacity((arguments.len() - index) / 2);
-        for pair in arguments[index..].chunks_exact(2) {
-            let (Some(field), Some(value)) = (frame_bytes(&pair[0]), frame_bytes(&pair[1])) else {
+        let (pairs, _) = arguments[index..].as_chunks::<2>();
+        for [field, value] in pairs {
+            let (Some(field), Some(value)) = (frame_bytes(field), frame_bytes(value)) else {
                 return error("ERR invalid argument type");
             };
             fields.push((field.clone(), value.clone()));
@@ -1790,12 +1791,11 @@ mod tests {
             CommandExecution::DisconnectCancellable(_)
         ));
 
-        let waiting = async { execution.await };
         let write = async {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             dispatcher.execute_sync(command(&[b"XADD", b"events", b"2-0", b"kind", b"new"]))
         };
-        let (response, write_response) = tokio::join!(waiting, write);
+        let (response, write_response) = tokio::join!(execution, write);
         assert_eq!(write_response, bulk_frame(b"2-0"));
         assert_eq!(
             response,
