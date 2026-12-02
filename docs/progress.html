@@ -68,19 +68,19 @@
   </ol></nav></nav>
   <article>
     <p class="kicker">编辑导读</p>
-    <p>目前仓库位于 main，Phase 1–5 与管理面板已集成。GitHub Actions run 46846484430（tag 1.0 指向提交 1884f92，2026-12-02）的 ci 与 benchmark-smoke 均成功。Redis benchmark smoke 在单 pipeline 与 16 深度 pipeline 下均记录 SET/GET 吞吐和 p50。</p>
+    <p>目前仓库位于 main，Phase 1–5 与管理面板已集成。1.0 基线之后的首轮存储与持久化加固已推送至提交 18ce9a1。GitHub Actions run 46860575406 的 CI 与 benchmark-smoke 均成功。Redis benchmark smoke 在单 pipeline 与 16 深度 pipeline 下均记录 SET/GET 吞吐和 p50。</p>
     <p class="pull">当前强项是 Pipeline 吞吐、分片和内嵌管理面。下一阶段要把“更快”变成可复现的延迟与资源数据，再针对大 key、持久化恢复和分布式语义做优化。</p>
 
     <h2 id="sec-1">01 · 阶段结论</h2>
-    <p><span class="status">已完成</span> 当前主线具备可构建、可测试、可运行和可通过 CI benchmark smoke 的交付基线。1.0 包含 TCP 空缓冲区峰值容量回收和多键 DEL 锁外析构。两项优化已通过 Linux CI，性能数据只作为 hosted runner smoke 观测值。服务已部署到云主机，监听仅限 loopback。</p>
+    <p><span class="status">已完成</span> 当前主线具备可构建、可测试、可运行和可通过 CI benchmark smoke 的交付基线。1.0 包含 TCP 空缓冲区峰值容量回收和多键 DEL 锁外析构。后续首轮加固补入 AOF 不完整尾帧恢复、分片渐进过期回收和命令级观测数据。性能数据只作为 hosted runner smoke 观测值。线上服务仍运行既有部署版本，监听仅限 loopback。</p>
     <p>项目实现仍处于 Redis-compatible 子集。1.0 是工程里程碑标记，不代表完整 Redis 替代品，也没有宣称 RESP3 或节点间高可用已经交付。</p>
 
     <h2 id="sec-2">02 · 功能与架构状态</h2>
     <table><thead><tr><th>领域</th><th>当前状态</th><th>已知边界</th></tr></thead><tbody>
       <tr><td>协议与网络</td><td>RESP2、Bytes 切片、TCP Pipeline、优雅停机、空 buffer 峰值容量回收（>64 KiB）</td><td>RESP3 与完整命令兼容尚未实现</td></tr>
-      <tr><td>存储引擎</td><td>64 默认分片、String/Hash/List/Set、TTL、近似内存淘汰、多键 DEL 锁外析构</td><td>过期清理仍可能在锁内析构；大 key 与尾延迟尚无专项对照</td></tr>
-      <tr><td>持久化</td><td>AOF async writer、always/everysec/no、启动重放</td><td>快照、rewrite、损坏尾帧恢复策略需继续验证</td></tr>
-      <tr><td>管理面</td><td>独立 HTTP listener、原子指标、游标 key 浏览、Console、Slowlog、嵌入静态资源</td><td>开启管理面后的 QPS 影响尚无 A/B 数据</td></tr>
+      <tr><td>存储引擎</td><td>64 默认分片、String/Hash/List/Set、TTL、近似内存淘汰、多键 DEL 锁外析构、每分片每轮限额 64 项的过期索引清理</td><td>大 key 与尾延迟尚无专项对照</td></tr>
+      <tr><td>持久化</td><td>AOF async writer、always/everysec/no、启动重放、不完整尾帧自动截断修复</td><td>快照、rewrite、长日志启动时间仍需评估</td></tr>
+      <tr><td>管理面</td><td>独立 HTTP listener、原子指标、游标 key 浏览、Console、带客户端上下文的 Slowlog、命令计数与平均耗时</td><td>开启管理面后的 QPS 影响尚无 A/B 数据</td></tr>
       <tr><td>分布式</td><td>尚未交付</td><td>复制、一致性、故障切换与节点协议仍待设计</td></tr>
     </tbody></table>
 
@@ -90,13 +90,18 @@
       <tr><td><code>-P 1</code></td><td>100k requests，50 clients</td><td>53,163.21 ops/s · p50 0.503 ms</td><td>52,882.07 ops/s · p50 0.511 ms</td></tr>
       <tr><td><code>-P 16</code></td><td>500k requests，50 clients</td><td>857,632.94 ops/s · p50 0.503 ms</td><td>857,632.94 ops/s · p50 0.495 ms</td></tr>
     </tbody></table>
+    <p>首轮存储/持久化加固提交 <code>18ce9a1</code> 的 GitHub Actions run <code>46860575406</code> 于 2026-12-02 全绿。Azure hosted Ubuntu 26.04 的 smoke 读数如下。</p>
+    <table><thead><tr><th>Pipeline</th><th>Command</th><th>SET</th><th>GET</th></tr></thead><tbody>
+      <tr><td><code>-P 1</code></td><td>100k requests，50 clients</td><td>53,219.80 ops/s · p50 0.503 ms</td><td>52,603.89 ops/s · p50 0.503 ms</td></tr>
+      <tr><td><code>-P 16</code></td><td>500k requests，50 clients</td><td>856,164.38 ops/s · p50 0.511 ms</td><td>877,193.00 ops/s · p50 0.479 ms</td></tr>
+    </tbody></table>
     <p class="caption">来源：GitHub Actions benchmark-smoke 的 redis-benchmark 输出。hosted runner 型号与 CPU 拓扑未固定，跨 run 差异不能归因于本轮代码优化。结果用于 smoke 观察，不代表固定硬件 SLA。P99/P99.9 与管理面开关前后对比仍待补齐。</p>
     <div class="note"><strong>分配与锁竞争仍待进一步剖析。</strong>现有数据证明 pipeline 吞吐随批量请求明显提高，但不能单独定位瓶颈。下一轮应分开采集协议、存储、AOF 策略和管理指标开销，避免把吞吐变化误归因于单一组件。</div>
 
     <h2 id="sec-4">04 · 风险与待验证项</h2>
     <ul>
-      <li>大集合释放和过期清理可能形成尾延迟尖峰，尚未记录 P99/P99.9 变化曲线。</li>
-      <li>AOF 启动重放需要补齐损坏尾帧、校验和长日志冷启动时间的恢复测试。</li>
+      <li>大集合释放可能形成尾延迟尖峰，尚未记录 P99/P99.9 变化曲线。</li>
+      <li>AOF 不完整 EOF 尾帧已有自动修复；长日志冷启动时间、快照与 rewrite 边界仍待测量和设计。</li>
       <li>Admin HTTP 与 RESP server 分离端口已实现，管理请求对热路径 QPS 的额外开销需要量化。</li>
       <li>全量 Redis 兼容与跨节点高可用是后续阶段目标。复制语义、数据一致性和故障恢复方案需先明确。</li>
       <li><code>benches/</code> 由用户维护。Agent 不在此目录新增、编辑或删除压测代码。</li>
@@ -104,8 +109,8 @@
 
     <h2 id="sec-5">05 · 阶段路线</h2>
     <h3>阶段 A · 工程基线与 1.0</h3><p><span class="status">tag <code>1.0</code> 已推送，package 版本为 1.0.0</span></p>
-    <h3>阶段 B · Rust 热路径与尾延迟</h3><p><span class="status planned">进行中</span> 首批优化已缩短多键 DEL 的 shard 锁占用，并限制异常大请求之后的连接 buffer 滞留。过期清理仍有锁内析构路径，P99/P99.9 和管理面 QPS 对照待下一轮测量。</p>
-    <h3>阶段 C · AOF 恢复与冷启动</h3><p><span class="status planned">计划中</span> 增加故障注入与恢复语义验证，比较 AOF 重放时间，并评估快照或 AOF rewrite 的实现边界。</p>
+    <h3>阶段 B · Rust 热路径与尾延迟</h3><p><span class="status planned">进行中</span> 已实现多键 DEL 锁外析构、异常大请求后 buffer 容量回收、分片 TTL 索引及每分片每轮最多 64 项的过期清理。P99/P99.9、大 key 和管理面 QPS 对照待测。</p>
+    <h3>阶段 C · AOF 恢复与冷启动</h3><p><span class="status planned">进行中</span> AOF 启动时截断 EOF 不完整帧，协议损坏时保留原文件并报错；覆盖截断边界与恢复后追加测试。长日志重放时间、校验、快照和 rewrite 仍待评估。</p>
     <h3>阶段 D · Redis 兼容与分布式</h3><p><span class="status planned">计划中</span> 建立命令兼容矩阵，再设计复制、故障切换和节点拓扑。重大架构或依赖变更进入用户拍板流程。</p>
 
     <h2 id="sec-6">06 · 部署快照</h2>
@@ -114,7 +119,7 @@
   </article>
   <aside class="side">
     <section><h2>本期状态</h2><p><span class="status">基线已验证</span></p><p>tag 1.0 · package 1.0.0</p></section>
-    <section><h2>质量门禁</h2><p>ci：成功<br>benchmark-smoke：成功<br>run：46846484430</p></section>
+    <section><h2>质量门禁</h2><p>ci：成功<br>benchmark-smoke：成功<br>run：46860575406</p></section>
     <section><h2>数据缺口</h2><p>P99/P99.9<br>Admin 开销 A/B<br>AOF 冷启动<br>大 key 延迟</p></section>
     <section><h2>约束</h2><p>benches/ 由用户维护<br>CI runner 数值只作 smoke 参考</p></section>
     <section><h2>项目文件</h2><p><a href="../README.md">README</a><br><a href="development-guide.md">开发手册</a><br><a href="architecture.md">架构契约</a></p></section>

@@ -53,6 +53,14 @@ cargo test --all-targets
 - GitHub hosted runner 硬件未固定。该结果仅作 smoke 观察值，不作为性能提升归因或固定机器 SLA。
 - 同一提交通过前端构建、fmt、Clippy、`cargo test --all-targets`、Release 构建与 benchmark-smoke。
 
+## 存储与持久化首轮收敛
+
+- 提交 `18ce9a1` 完成 AOF 不完整尾帧修复、分片过期索引与限额清理、Slowlog 上下文和命令统计，以及 Python 负载辅助工具。
+- 云端 Linux 容器验证 `cargo test --all-targets` 通过，61 个 library tests、25 个集成/示例 tests 通过，六个 Criterion smoke case 成功；Python workload helper 为 14/14 通过。
+- GitHub Actions run `46860575406` 对应提交 `18ce9a1`，前端构建、fmt、Clippy、全目标测试、Release 构建和 benchmark-smoke 均通过。
+- Azure hosted Ubuntu 26.04 benchmark-smoke：`-P 1`、100k 请求、50 clients，SET 53,219.80 / GET 52,603.89 ops/s，p50 为 0.503 / 0.503 ms；`-P 16`、500k 请求、50 clients，SET 856,164.38 / GET 877,193.00 ops/s，p50 为 0.511 / 0.479 ms。
+- Runner 型号和 CPU 拓扑未固定，数字只用于冒烟检查。云主机临时副本的 Rust 测试通过，直接 SSH 压测因连接被远端重置未完成，线上 6379/8080 服务持续运行且未被测试占用。
+
 ## Release 记录规则
 
 - 版本 tag 使用用户指定的名字。项目 Cargo package 版本、README 和 tag 应保持一致。
@@ -63,8 +71,8 @@ cargo test --all-targets
 ## 路线图
 
 - 基线与可观测性：稳定 CI、记录 P1/P16 数据、补齐管理面板开销对比。
-- 低尾延迟存储：以实测识别热点，推进过期任务限额、大 key 分批删除和内存回收。
-- AOF 与启动恢复：评估损坏尾帧处理、校验、快照或压缩重写，并记录启动时间与恢复语义。
+- 低尾延迟存储：已实现过期索引、每分片每轮最多 64 项的渐进清理和锁外析构；继续测量大 key 操作 P99/P99.9 并评估分批删除。
+- AOF 与启动恢复：已实现启动时修复不完整尾帧并保留完整前缀，协议损坏时拒绝启动且保留日志；继续补充长日志冷启动测量、校验与快照或 rewrite 评估。
 - Redis 兼容性：按公开命令语义逐步增加命令与 RESP3，维护兼容性测试矩阵。
 - 分布式可用性：先定义复制、故障检测、一致性和运维契约，再实现节点间协议与恢复流程。
 
