@@ -90,6 +90,7 @@ async fn handle_connection(
 ) -> io::Result<()> {
     let _connection = metrics.map(ActiveConnectionGuard::new);
     stream.set_nodelay(true)?;
+    let client_addr = stream.peer_addr()?;
     let mut input = BytesMut::with_capacity(READ_BUFFER_CAPACITY);
     let mut output = BytesMut::with_capacity(WRITE_BUFFER_CAPACITY);
 
@@ -114,7 +115,10 @@ async fn handle_connection(
         loop {
             match Parser::parse(&mut input) {
                 Ok(Some(request)) => {
-                    executor.execute(request).await.encode(&mut output);
+                    executor
+                        .execute_with_client_addr(request, Some(client_addr))
+                        .await
+                        .encode(&mut output);
                 }
                 Ok(None) => break,
                 Err(error) => {
@@ -195,6 +199,7 @@ mod tests {
     use std::{
         io,
         pin::Pin,
+        sync::Mutex,
         task::{Context, Poll},
     };
     use std::{net::SocketAddr, sync::Arc, time::Duration};
@@ -249,7 +254,36 @@ mod tests {
         }
     }
 
+    struct AddressCaptureExecutor {
+        client_addrs: Arc<Mutex<Vec<Option<SocketAddr>>>>,
+    }
+
+    impl CommandExecutor for AddressCaptureExecutor {
+        fn execute(&self, _request: Frame) -> CommandExecution<'_> {
+            CommandExecution::ready(Frame::SimpleString(Bytes::from_static(b"OK")))
+        }
+
+        fn execute_with_client_addr(
+            &self,
+            request: Frame,
+            client_addr: Option<SocketAddr>,
+        ) -> CommandExecution<'_> {
+            self.client_addrs.lock().unwrap().push(client_addr);
+            self.execute(request)
+        }
+    }
+
     async fn start_server() -> (
+        SocketAddr,
+        watch::Sender<bool>,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+    ) {
+        start_server_with_executor(Arc::new(ErrorThenOk)).await
+    }
+
+    async fn start_server_with_executor(
+        executor: Arc<dyn CommandExecutor>,
+    ) -> (
         SocketAddr,
         watch::Sender<bool>,
         tokio::task::JoinHandle<std::io::Result<()>>,
@@ -257,8 +291,41 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let task = tokio::spawn(serve(listener, Arc::new(ErrorThenOk), shutdown_rx));
+        let task = tokio::spawn(serve(listener, executor, shutdown_rx));
         (addr, shutdown_tx, task)
+    }
+
+    #[tokio::test]
+    async fn connection_peer_address_is_passed_to_the_executor() {
+        let client_addrs = Arc::new(Mutex::new(Vec::new()));
+        let executor = Arc::new(AddressCaptureExecutor {
+            client_addrs: Arc::clone(&client_addrs),
+        });
+        let (addr, shutdown_tx, server_task) = start_server_with_executor(executor).await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let expected_client_addr = client.local_addr().unwrap();
+
+        let mut request = BytesMut::new();
+        Frame::BulkString(Some(Bytes::from_static(b"PING"))).encode(&mut request);
+        client.write_all(&request).await.unwrap();
+
+        let mut response = [0; 5];
+        timeout(Duration::from_secs(1), client.read_exact(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&response, b"+OK\r\n");
+        assert_eq!(
+            *client_addrs.lock().unwrap(),
+            vec![Some(expected_client_addr)]
+        );
+
+        shutdown_tx.send(true).unwrap();
+        timeout(Duration::from_secs(1), server_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

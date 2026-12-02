@@ -5,6 +5,7 @@ use crate::storage::{ExpirationError, IncrementError, SetCondition, ShardedDb, S
 use crate::{CommandExecution, CommandExecutor};
 use bytes::Bytes;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -55,16 +56,35 @@ impl Dispatcher {
     }
 
     fn execute_recorded(&self, request: Frame) -> Frame {
+        self.execute_recorded_with_client_addr(request, None)
+    }
+
+    fn execute_recorded_with_client_addr(
+        &self,
+        request: Frame,
+        client_addr: Option<SocketAddr>,
+    ) -> Frame {
         let started = Instant::now();
         let command = request_command(&request).cloned();
         let response = self.dispatch(request);
-        self.record_execution(command.as_deref(), &response, started.elapsed());
+        self.record_execution(
+            command.as_deref(),
+            &response,
+            started.elapsed(),
+            client_addr,
+        );
         response
     }
 
-    fn record_execution(&self, command: Option<&[u8]>, response: &Frame, elapsed: Duration) {
+    fn record_execution(
+        &self,
+        command: Option<&[u8]>,
+        response: &Frame,
+        elapsed: Duration,
+        client_addr: Option<SocketAddr>,
+    ) {
         self.metrics
-            .record_command(command.unwrap_or_default(), elapsed);
+            .record_command(command.unwrap_or_default(), elapsed, None, client_addr);
         let Some(command) = command else {
             return;
         };
@@ -637,6 +657,7 @@ impl Dispatcher {
         request: Frame,
         aof: AofWriterHandle,
         lock: impl Future<Output = OwnedMutexGuard<()>> + Send + 'a,
+        client_addr: Option<SocketAddr>,
     ) -> Frame {
         let started = Instant::now();
         let command = request_command(&request).cloned();
@@ -644,14 +665,24 @@ impl Dispatcher {
         let original = request.clone();
         let response = self.dispatch(request);
         let Some(record) = self.persistence_record(&original, &response) else {
-            self.record_execution(command.as_deref(), &response, started.elapsed());
+            self.record_execution(
+                command.as_deref(),
+                &response,
+                started.elapsed(),
+                client_addr,
+            );
             return response;
         };
         let response = match aof.append(&record).await {
             Ok(()) => response,
             Err(aof_error) => error(&format!("MISCONF AOF write failed: {aof_error}")),
         };
-        self.record_execution(command.as_deref(), &response, started.elapsed());
+        self.record_execution(
+            command.as_deref(),
+            &response,
+            started.elapsed(),
+            client_addr,
+        );
         response
     }
 
@@ -698,8 +729,18 @@ impl Dispatcher {
 
 impl CommandExecutor for Dispatcher {
     fn execute(&self, request: Frame) -> CommandExecution<'_> {
+        self.execute_with_client_addr(request, None)
+    }
+
+    fn execute_with_client_addr(
+        &self,
+        request: Frame,
+        client_addr: Option<SocketAddr>,
+    ) -> CommandExecution<'_> {
         let Some(aof) = self.aof.clone() else {
-            return CommandExecution::ready(self.execute_recorded(request));
+            return CommandExecution::ready(
+                self.execute_recorded_with_client_addr(request, client_addr),
+            );
         };
         if is_write_command(&request) {
             let write_order = Arc::clone(&self.write_order);
@@ -708,9 +749,9 @@ impl CommandExecutor for Dispatcher {
                     Ok(guard) => Box::pin(async move { guard }),
                     Err(_) => Box::pin(write_order.lock_owned()),
                 };
-            CommandExecution::pending(self.execute_with_aof(request, aof, lock))
+            CommandExecution::pending(self.execute_with_aof(request, aof, lock, client_addr))
         } else {
-            CommandExecution::ready(self.execute_recorded(request))
+            CommandExecution::ready(self.execute_recorded_with_client_addr(request, client_addr))
         }
     }
 }

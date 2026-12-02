@@ -1,4 +1,4 @@
-use std::{future::Future, pin::Pin};
+use std::{future::Future, net::SocketAddr, pin::Pin};
 
 #[cfg(feature = "admin-ui")]
 pub mod admin;
@@ -57,4 +57,12 @@ impl Future for CommandExecution<'_> {
 /// durability policies to complete before the server sends the response.
 pub trait CommandExecutor: Send + Sync + 'static {
     fn execute(&self, request: Frame) -> CommandExecution<'_>;
+
+    fn execute_with_client_addr(
+        &self,
+        request: Frame,
+        _client_addr: Option<SocketAddr>,
+    ) -> CommandExecution<'_> {
+        self.execute(request)
+    }
 }
