@@ -49,7 +49,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 ~~~
 
-The current CI benchmark smoke job runs SET and GET with `redis-benchmark`, using `-P 1` and `-P 16`. The user maintains `benches/`. Agents may review or run existing benchmarks, but should not edit that directory.
+The current CI benchmark smoke job runs SET and GET with `redis-benchmark`, using `-P 1` and `-P 16`. On GitHub Actions run `46844260601` (commit `1c60f22`, December 2, 2026), the observed results were `-P 1` SET 67,659 / GET 68,823 ops/s with p50 0.391 / 0.391 ms, and `-P 16` SET 1,113,586 / GET 1,133,787 ops/s with p50 0.383 / 0.367 ms. Hosted runner hardware is not fixed, so these are smoke observations and do not establish a performance gain over an earlier run. The user maintains `benches/`. Agents may review or run existing benchmarks, but should not edit that directory.
 
 ## Project documents
 

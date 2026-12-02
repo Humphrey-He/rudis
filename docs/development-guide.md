@@ -47,6 +47,12 @@ cargo test --all-targets
 6. 审查锁作用域、分配、克隆、慢路径清理对尾延迟的影响，以及 AOF 顺序和故障恢复语义。
 7. 每个里程碑更新 README、开发手册和进度页。里程碑代码及文档通过 CI 后再创建对应 tag 并推送。
 
+## 1.0 基线记录
+
+- GitHub Actions run `46844260601`（commit `1c60f22`，2026-12-02）中，`-P 1` SET/GET 为 67,659 / 68,823 ops/s，p50 为 0.391 / 0.391 ms；`-P 16` SET/GET 为 1,113,586 / 1,133,787 ops/s，p50 为 0.383 / 0.367 ms。
+- GitHub hosted runner 硬件未固定。该结果仅作 smoke 观察值，不作为性能提升归因或固定机器 SLA。
+- 同一提交通过前端构建、fmt、Clippy、`cargo test --all-targets`、Release 构建与 benchmark-smoke。
+
 ## Release 记录规则
 
 - 版本 tag 使用用户指定的名字。项目 Cargo package 版本、README 和 tag 应保持一致。
