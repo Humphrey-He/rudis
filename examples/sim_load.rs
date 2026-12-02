@@ -24,10 +24,10 @@
 //!       ~16-20 MB total. This is the reliable >10 ms slowlog trigger via `MGET`.
 //!     * `--cold-keys 20000` (~32 B values) + hot/hash/list/set/ttl samples: a few MB.
 //!     * Default total server-side data is ~30 MB, far below 512 MB.
-//! Scaling `--cold-keys` / `--slowlog-keys` grows memory roughly linearly
-//! (~100 B/key across shards); scaling `--big-size` grows a SINGLE key and hits the
-//! per-shard ceiling first. Client-side pools cost ~40 B/key; the reused 200k-key
-//! `MGET` request is ~3.4 MB encoded; `--cleanup` enumeration is ~10 MB transient.
+//!     Scaling `--cold-keys` / `--slowlog-keys` grows memory roughly linearly
+//!     (~100 B/key across shards); scaling `--big-size` grows a SINGLE key and hits the
+//!     per-shard ceiling first. Client-side pools cost ~40 B/key; the reused 200k-key
+//!     `MGET` request is ~3.4 MB encoded; `--cleanup` enumeration is ~10 MB transient.
 //!
 //! NOTE: rudis does not implement `LLEN`/`SCARD`; liveness uses `EXISTS` instead.
 
