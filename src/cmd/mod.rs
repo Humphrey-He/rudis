@@ -520,6 +520,9 @@ impl Dispatcher {
             Err(IncrementError::WrongType) => wrong_type_error(),
             Err(IncrementError::NotInteger) => error("ERR value is not an integer or out of range"),
             Err(IncrementError::Overflow) => error("ERR increment or decrement would overflow"),
+            Err(IncrementError::InvalidStreamId | IncrementError::NonIncreasingStreamId) => {
+                error("ERR value is not an integer or out of range")
+            }
         }
     }
 
@@ -1733,7 +1736,7 @@ mod tests {
             let CommandExecution::Ready(response) = dispatcher.execute(request) else {
                 panic!("non-blocking XREAD should complete immediately");
             };
-            let Frame::Array(Some(streams)) = &response else {
+            let Some(Frame::Array(Some(streams))) = response.as_ref() else {
                 panic!("expected XREAD stream array, got {response:?}");
             };
             assert_eq!(streams.len(), 1);
