@@ -238,7 +238,7 @@ struct KeyListItem {
 /// following pages walks the keyspace in order and ends with cursor `0`.
 fn collect_key_page(
     database: &ShardedDb,
-    cursor: u64,
+    mut cursor: u64,
     pattern: Option<&[u8]>,
     type_filter: Option<&str>,
     limit: usize,
