@@ -1,14 +1,17 @@
 use crate::metrics::MetricsRegistry;
 use crate::persistence::AofWriterHandle;
 use crate::protocol::Frame;
-use crate::storage::{ExpirationError, IncrementError, SetCondition, ShardedDb, StorageError};
+use crate::storage::{
+    ExpirationError, IncrementError, SetCondition, ShardedDb, StorageError, StreamAddId,
+    StreamBound, StreamEntry, StreamId, StreamSubscription, StreamTrim,
+};
 use crate::{CommandExecution, CommandExecutor};
 use bytes::Bytes;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 pub struct Dispatcher {
@@ -16,6 +19,19 @@ pub struct Dispatcher {
     metrics: Arc<MetricsRegistry>,
     aof: Option<AofWriterHandle>,
     write_order: Arc<Mutex<()>>,
+}
+
+#[derive(Clone, Copy)]
+enum XReadCursor {
+    Latest,
+    After(StreamId),
+}
+
+struct ParsedXRead {
+    keys: Vec<Bytes>,
+    cursors: Vec<XReadCursor>,
+    count: Option<usize>,
+    block: Option<Duration>,
 }
 
 impl Dispatcher {
@@ -127,6 +143,18 @@ impl Dispatcher {
         if command_bytes.eq_ignore_ascii_case(b"PING") {
             return self.ping(&arguments);
         }
+        if command_bytes.eq_ignore_ascii_case(b"QUIT") {
+            return match arguments.as_slice() {
+                [_] => simple_string(b"OK"),
+                _ => wrong_arity("quit"),
+            };
+        }
+        if command_bytes.eq_ignore_ascii_case(b"SELECT") {
+            return self.select(&arguments);
+        }
+        if command_bytes.eq_ignore_ascii_case(b"CLIENT") {
+            return self.client(&arguments);
+        }
         if command_bytes.eq_ignore_ascii_case(b"ECHO") {
             return self.echo(&arguments);
         }
@@ -175,6 +203,18 @@ impl Dispatcher {
         if command_bytes.eq_ignore_ascii_case(b"SISMEMBER") {
             return self.sismember(&arguments);
         }
+        if command_bytes.eq_ignore_ascii_case(b"XADD") {
+            return self.xadd(&arguments);
+        }
+        if command_bytes.eq_ignore_ascii_case(b"XLEN") {
+            return self.xlen(&arguments);
+        }
+        if command_bytes.eq_ignore_ascii_case(b"XRANGE") {
+            return self.xrange(&arguments);
+        }
+        if command_bytes.eq_ignore_ascii_case(b"XREAD") {
+            return self.xread(&arguments);
+        }
         if command_bytes.eq_ignore_ascii_case(b"DEL") {
             return self.delete(&arguments);
         }
@@ -190,11 +230,20 @@ impl Dispatcher {
         if command_bytes.eq_ignore_ascii_case(b"TTL") {
             return self.ttl(&arguments);
         }
+        if command_bytes.eq_ignore_ascii_case(b"PTTL") {
+            return self.pttl(&arguments);
+        }
         if command_bytes.eq_ignore_ascii_case(b"INCR") {
             return self.increment(&arguments, 1, "incr");
         }
         if command_bytes.eq_ignore_ascii_case(b"DECR") {
             return self.increment(&arguments, -1, "decr");
+        }
+        if command_bytes.eq_ignore_ascii_case(b"INCRBY") {
+            return self.increment_by(&arguments);
+        }
+        if command_bytes.eq_ignore_ascii_case(b"TYPE") {
+            return self.key_type(&arguments);
         }
         if command_bytes.eq_ignore_ascii_case(b"MGET") {
             return self.mget(&arguments);
@@ -205,6 +254,50 @@ impl Dispatcher {
 
         let command = String::from_utf8_lossy(command_bytes);
         error(&format!("ERR unknown command '{command}'"))
+    }
+
+    fn select(&self, arguments: &[Frame]) -> Frame {
+        let [_, database] = arguments else {
+            return wrong_arity("select");
+        };
+        let Some(database) = frame_bytes(database) else {
+            return error("ERR value is not an integer or out of range");
+        };
+        match parse_nonnegative_integer(database) {
+            Ok(0) => simple_string(b"OK"),
+            Ok(_) => error("ERR DB index is out of range"),
+            Err(()) => error("ERR value is not an integer or out of range"),
+        }
+    }
+
+    fn client(&self, arguments: &[Frame]) -> Frame {
+        let Some(operation) = arguments.get(1).and_then(frame_bytes) else {
+            return wrong_arity("client");
+        };
+        if operation.eq_ignore_ascii_case(b"SETNAME") {
+            return match arguments {
+                [_, _, name] if frame_bytes(name).is_some() => simple_string(b"OK"),
+                _ => wrong_arity("client|setname"),
+            };
+        }
+        if operation.eq_ignore_ascii_case(b"SETINFO") {
+            return match arguments {
+                [_, _, kind, value]
+                    if frame_bytes(kind).is_some_and(|kind| {
+                        kind.eq_ignore_ascii_case(b"LIB-NAME")
+                            || kind.eq_ignore_ascii_case(b"LIB-VER")
+                    }) && frame_bytes(value).is_some() =>
+                {
+                    simple_string(b"OK")
+                }
+                [_, _, kind, _] if frame_bytes(kind).is_some() => {
+                    error("ERR unknown subcommand 'client|setinfo'")
+                }
+                _ => wrong_arity("client|setinfo"),
+            };
+        }
+        let operation = String::from_utf8_lossy(operation);
+        error(&format!("ERR unknown subcommand '{operation}'"))
     }
 
     fn ping(&self, arguments: &[Frame]) -> Frame {
@@ -398,6 +491,23 @@ impl Dispatcher {
         Frame::Integer(self.database.ttl(key))
     }
 
+    fn pttl(&self, arguments: &[Frame]) -> Frame {
+        let [_, key] = arguments else {
+            return wrong_arity("pttl");
+        };
+        let Some(key) = frame_bytes(key) else {
+            return error("ERR invalid argument type");
+        };
+        let ttl = self.database.ttl(key);
+        if ttl < 0 {
+            return Frame::Integer(ttl);
+        }
+        let Some(deadline) = self.database.expire_at_unix_ms(key) else {
+            return Frame::Integer(-2);
+        };
+        Frame::Integer(deadline.saturating_sub(unix_time_ms()).min(i64::MAX as u64) as i64)
+    }
+
     fn increment(&self, arguments: &[Frame], delta: i64, command: &'static str) -> Frame {
         let [_, key] = arguments else {
             return wrong_arity(command);
@@ -411,6 +521,36 @@ impl Dispatcher {
             Err(IncrementError::NotInteger) => error("ERR value is not an integer or out of range"),
             Err(IncrementError::Overflow) => error("ERR increment or decrement would overflow"),
         }
+    }
+
+    fn increment_by(&self, arguments: &[Frame]) -> Frame {
+        let [_, key, amount] = arguments else {
+            return wrong_arity("incrby");
+        };
+        let (Some(key), Some(amount)) = (frame_bytes(key), frame_bytes(amount)) else {
+            return error("ERR value is not an integer or out of range");
+        };
+        let Ok(amount) = parse_integer(amount) else {
+            return error("ERR value is not an integer or out of range");
+        };
+        match self.database.increment(key, amount) {
+            Ok(value) => Frame::Integer(value),
+            Err(error) => storage_error(error),
+        }
+    }
+
+    fn key_type(&self, arguments: &[Frame]) -> Frame {
+        let [_, key] = arguments else {
+            return wrong_arity("type");
+        };
+        let Some(key) = frame_bytes(key).cloned() else {
+            return error("ERR invalid argument type");
+        };
+        let kind = self
+            .database
+            .key_snapshot(&key)
+            .map_or("none", |snapshot| snapshot.value.type_name());
+        simple_string(kind.as_bytes())
     }
 
     fn mget(&self, arguments: &[Frame]) -> Frame {
@@ -652,6 +792,283 @@ impl Dispatcher {
         }
     }
 
+    fn xadd(&self, arguments: &[Frame]) -> Frame {
+        if arguments.len() < 5 {
+            return wrong_arity("xadd");
+        }
+        let Some(key) = frame_bytes(&arguments[1]).cloned() else {
+            return error("ERR invalid argument type");
+        };
+
+        let mut index = 2;
+        let mut trim = None;
+        if frame_bytes(&arguments[index])
+            .is_some_and(|option| option.eq_ignore_ascii_case(b"MAXLEN"))
+        {
+            index += 1;
+            let mut approximate = false;
+            if let Some(mode) = arguments.get(index).and_then(frame_bytes) {
+                if mode.as_ref() == b"~" {
+                    approximate = true;
+                    index += 1;
+                } else if mode.as_ref() == b"=" {
+                    index += 1;
+                }
+            }
+            let Some(length) = arguments.get(index).and_then(frame_bytes) else {
+                return error("ERR syntax error");
+            };
+            let Ok(length) = parse_nonnegative_integer(length) else {
+                return error("ERR value is not an integer or out of range");
+            };
+            let Ok(length) = usize::try_from(length) else {
+                return error("ERR value is not an integer or out of range");
+            };
+            trim = Some(if approximate {
+                StreamTrim::Approximate(length)
+            } else {
+                StreamTrim::Exact(length)
+            });
+            index += 1;
+        }
+
+        if index >= arguments.len() || (arguments.len() - index - 1) < 2 {
+            return wrong_arity("xadd");
+        }
+        let Some(id_bytes) = frame_bytes(&arguments[index]) else {
+            return error("ERR Invalid stream ID specified as stream command argument");
+        };
+        let requested_id = if id_bytes.as_ref() == b"*" {
+            StreamAddId::Auto
+        } else {
+            match StreamId::parse(id_bytes) {
+                Ok(id) => StreamAddId::Explicit(id),
+                Err(error_value) => return storage_error(error_value),
+            }
+        };
+        index += 1;
+        if !(arguments.len() - index).is_multiple_of(2) {
+            return wrong_arity("xadd");
+        }
+        let mut fields = Vec::with_capacity((arguments.len() - index) / 2);
+        for pair in arguments[index..].chunks_exact(2) {
+            let (Some(field), Some(value)) = (frame_bytes(&pair[0]), frame_bytes(&pair[1])) else {
+                return error("ERR invalid argument type");
+            };
+            fields.push((field.clone(), value.clone()));
+        }
+
+        match self.database.stream_add(&key, requested_id, fields, trim) {
+            Ok(id) => bulk_string(Some(Bytes::from(id.to_string()))),
+            Err(StorageError::Overflow) => error("ERR stream ID is out of range"),
+            Err(error_value) => storage_error(error_value),
+        }
+    }
+
+    fn xlen(&self, arguments: &[Frame]) -> Frame {
+        let [_, key] = arguments else {
+            return wrong_arity("xlen");
+        };
+        let Some(key) = frame_bytes(key) else {
+            return error("ERR invalid argument type");
+        };
+        match self.database.stream_len(key) {
+            Ok(length) => integer(length),
+            Err(error_value) => storage_error(error_value),
+        }
+    }
+
+    fn xrange(&self, arguments: &[Frame]) -> Frame {
+        if arguments.len() != 4 && arguments.len() != 6 {
+            return wrong_arity("xrange");
+        }
+        let Some(key) = frame_bytes(&arguments[1]) else {
+            return error("ERR invalid argument type");
+        };
+        let (Some(start_bytes), Some(end_bytes)) =
+            (frame_bytes(&arguments[2]), frame_bytes(&arguments[3]))
+        else {
+            return error("ERR invalid stream ID specified as stream command argument");
+        };
+        let start = match parse_stream_bound(start_bytes, true) {
+            Ok(bound) => bound,
+            Err(error_value) => return storage_error(error_value),
+        };
+        let end = match parse_stream_bound(end_bytes, false) {
+            Ok(bound) => bound,
+            Err(error_value) => return storage_error(error_value),
+        };
+
+        let count = if arguments.len() == 6 {
+            if !frame_bytes(&arguments[4])
+                .is_some_and(|option| option.eq_ignore_ascii_case(b"COUNT"))
+            {
+                return error("ERR syntax error");
+            }
+            let Some(count) = frame_bytes(&arguments[5]) else {
+                return error("ERR value is not an integer or out of range");
+            };
+            let Ok(count) = parse_integer(count) else {
+                return error("ERR value is not an integer or out of range");
+            };
+            let Ok(count) = usize::try_from(count.max(0)) else {
+                return error("ERR value is not an integer or out of range");
+            };
+            (count > 0).then_some(count)
+        } else {
+            None
+        };
+
+        match self.database.stream_range(key, start, end, count) {
+            Ok(entries) => stream_entries_frame(entries),
+            Err(error_value) => storage_error(error_value),
+        }
+    }
+
+    fn xread(&self, arguments: &[Frame]) -> Frame {
+        let parsed = match parse_xread(arguments) {
+            Ok(parsed) => parsed,
+            Err(error_frame) => return error_frame,
+        };
+        let cursors = match self.resolve_xread_cursors(&parsed) {
+            Ok(cursors) => cursors,
+            Err(error_value) => return storage_error(error_value),
+        };
+        match self.read_xread(&parsed, &cursors) {
+            Ok(streams) => xread_frame(streams),
+            Err(error_value) => storage_error(error_value),
+        }
+    }
+
+    fn resolve_xread_cursors(&self, request: &ParsedXRead) -> Result<Vec<StreamId>, StorageError> {
+        request
+            .keys
+            .iter()
+            .zip(&request.cursors)
+            .map(|(key, cursor)| match cursor {
+                XReadCursor::Latest => Ok(self
+                    .database
+                    .stream_last_id(key)?
+                    .unwrap_or(StreamId { ms: 0, seq: 0 })),
+                XReadCursor::After(id) => Ok(*id),
+            })
+            .collect()
+    }
+
+    fn read_xread(
+        &self,
+        request: &ParsedXRead,
+        cursors: &[StreamId],
+    ) -> Result<Vec<(Bytes, Vec<StreamEntry>)>, StorageError> {
+        request
+            .keys
+            .iter()
+            .zip(cursors)
+            .map(|(key, cursor)| {
+                self.database
+                    .stream_read_after(key, *cursor, request.count)
+                    .map(|entries| (key.clone(), entries))
+            })
+            .collect()
+    }
+
+    fn start_blocking_xread<'a>(
+        &'a self,
+        request: &Frame,
+        client_addr: Option<SocketAddr>,
+    ) -> Option<CommandExecution<'a>> {
+        let command = request_command(request)?;
+        if !command.eq_ignore_ascii_case(b"XREAD") {
+            return None;
+        }
+        let started = Instant::now();
+        let Frame::Array(Some(arguments)) = request else {
+            return None;
+        };
+        let parsed = parse_xread(arguments).ok()?;
+        parsed.block?;
+        let cursors = match self.resolve_xread_cursors(&parsed) {
+            Ok(cursors) => cursors,
+            Err(error_value) => {
+                let response = storage_error(error_value);
+                self.record_execution(
+                    Some(command.as_ref()),
+                    &response,
+                    started.elapsed(),
+                    client_addr,
+                );
+                return Some(CommandExecution::ready(response));
+            }
+        };
+
+        let subscription = self.database.subscribe_streams(&parsed.keys);
+        match self.read_xread(&parsed, &cursors) {
+            Ok(streams) if streams.iter().any(|(_, entries)| !entries.is_empty()) => {
+                let response = xread_frame(streams);
+                self.record_execution(
+                    Some(command.as_ref()),
+                    &response,
+                    started.elapsed(),
+                    client_addr,
+                );
+                Some(CommandExecution::ready(response))
+            }
+            Err(error_value) => {
+                let response = storage_error(error_value);
+                self.record_execution(
+                    Some(command.as_ref()),
+                    &response,
+                    started.elapsed(),
+                    client_addr,
+                );
+                Some(CommandExecution::ready(response))
+            }
+            Ok(_) => {
+                let response = Frame::Array(None);
+                self.record_execution(Some(command), &response, started.elapsed(), client_addr);
+                Some(CommandExecution::disconnect_cancellable(
+                    self.wait_for_xread(parsed, cursors, subscription),
+                ))
+            }
+        }
+    }
+
+    async fn wait_for_xread<'a>(
+        &'a self,
+        request: ParsedXRead,
+        cursors: Vec<StreamId>,
+        subscription: StreamSubscription<'a>,
+    ) -> Frame {
+        let mut remaining_timeout = request.block.filter(|timeout| *timeout != Duration::ZERO);
+        loop {
+            let wait_started = Instant::now();
+            if let Some(remaining) = remaining_timeout {
+                if remaining.is_zero() {
+                    return Frame::Array(None);
+                }
+                let wait_slice = remaining.min(Duration::from_secs(24 * 60 * 60));
+                if tokio::time::timeout(wait_slice, subscription.wait())
+                    .await
+                    .is_err()
+                {
+                    remaining_timeout = Some(remaining.saturating_sub(wait_started.elapsed()));
+                    continue;
+                }
+                remaining_timeout = Some(remaining.saturating_sub(wait_started.elapsed()));
+            } else {
+                subscription.wait().await;
+            }
+
+            match self.read_xread(&request, &cursors) {
+                Ok(streams) if streams.iter().any(|(_, entries)| !entries.is_empty()) => {
+                    return xread_frame(streams);
+                }
+                Ok(_) => {}
+                Err(error_value) => return storage_error(error_value),
+            }
+        }
+    }
+
     async fn execute_with_aof<'a>(
         &'a self,
         request: Frame,
@@ -695,6 +1112,15 @@ impl Dispatcher {
             _ => return Some(request.clone()),
         };
         let command = arguments.first().and_then(frame_bytes)?;
+        if command.eq_ignore_ascii_case(b"XADD") {
+            let Frame::BulkString(Some(generated_id)) = response else {
+                return None;
+            };
+            let id_index = xadd_id_argument_index(arguments)?;
+            let mut canonical_arguments = arguments.clone();
+            *canonical_arguments.get_mut(id_index)? = bulk(generated_id.clone());
+            return Some(Frame::Array(Some(canonical_arguments)));
+        }
         if command.eq_ignore_ascii_case(b"SET") {
             let key = frame_bytes(arguments.get(1)?)?.clone();
             let value = frame_bytes(arguments.get(2)?)?.clone();
@@ -737,6 +1163,9 @@ impl CommandExecutor for Dispatcher {
         request: Frame,
         client_addr: Option<SocketAddr>,
     ) -> CommandExecution<'_> {
+        if let Some(execution) = self.start_blocking_xread(&request, client_addr) {
+            return execution;
+        }
         let Some(aof) = self.aof.clone() else {
             return CommandExecution::ready(
                 self.execute_recorded_with_client_addr(request, client_addr),
@@ -792,6 +1221,181 @@ fn parse_nonnegative_integer(bytes: &[u8]) -> Result<u64, ()> {
         .map_err(|_| ())
 }
 
+fn parse_xread(arguments: &[Frame]) -> Result<ParsedXRead, Frame> {
+    let mut count = None;
+    let mut block = None;
+    let mut index = 1;
+    let mut saw_count = false;
+    let mut saw_block = false;
+    while index < arguments.len() {
+        let Some(option) = frame_bytes(&arguments[index]) else {
+            return Err(error("ERR syntax error"));
+        };
+        if option.eq_ignore_ascii_case(b"STREAMS") {
+            index += 1;
+            break;
+        }
+        if option.eq_ignore_ascii_case(b"COUNT") {
+            if saw_count || index + 1 >= arguments.len() {
+                return Err(error("ERR syntax error"));
+            }
+            let Some(value) = frame_bytes(&arguments[index + 1]) else {
+                return Err(error("ERR value is not an integer or out of range"));
+            };
+            let Ok(value) = parse_integer(value) else {
+                return Err(error("ERR value is not an integer or out of range"));
+            };
+            let Ok(value) = usize::try_from(value.max(0)) else {
+                return Err(error("ERR value is not an integer or out of range"));
+            };
+            count = (value > 0).then_some(value);
+            saw_count = true;
+            index += 2;
+            continue;
+        }
+        if option.eq_ignore_ascii_case(b"BLOCK") {
+            if saw_block || index + 1 >= arguments.len() {
+                return Err(error("ERR syntax error"));
+            }
+            let Some(value) = frame_bytes(&arguments[index + 1]) else {
+                return Err(error("ERR timeout is not a valid integer"));
+            };
+            let Ok(value) = parse_nonnegative_integer(value) else {
+                return Err(error("ERR timeout is not a valid integer"));
+            };
+            block = Some(Duration::from_millis(value));
+            saw_block = true;
+            index += 2;
+            continue;
+        }
+        return Err(error("ERR syntax error"));
+    }
+
+    let remaining = arguments.len().saturating_sub(index);
+    if remaining < 2 || !remaining.is_multiple_of(2) {
+        return Err(error("ERR syntax error"));
+    }
+    let stream_count = remaining / 2;
+    let mut keys = Vec::with_capacity(stream_count);
+    for key in &arguments[index..index + stream_count] {
+        let Some(key) = frame_bytes(key) else {
+            return Err(error("ERR invalid argument type"));
+        };
+        keys.push(key.clone());
+    }
+    let mut cursors = Vec::with_capacity(stream_count);
+    for id in &arguments[index + stream_count..] {
+        let Some(id) = frame_bytes(id) else {
+            return Err(error(
+                "ERR invalid stream ID specified as stream command argument",
+            ));
+        };
+        if id.as_ref() == b"$" {
+            cursors.push(XReadCursor::Latest);
+        } else {
+            let Ok(id) = parse_xread_id(id) else {
+                return Err(error(
+                    "ERR Invalid stream ID specified as stream command argument",
+                ));
+            };
+            cursors.push(XReadCursor::After(id));
+        }
+    }
+    Ok(ParsedXRead {
+        keys,
+        cursors,
+        count,
+        block,
+    })
+}
+
+fn parse_xread_id(bytes: &[u8]) -> Result<StreamId, StorageError> {
+    if !bytes.contains(&b'-') {
+        let ms = parse_nonnegative_integer(bytes).map_err(|_| StorageError::InvalidStreamId)?;
+        return Ok(StreamId { ms, seq: 0 });
+    }
+    StreamId::parse(bytes)
+}
+
+fn parse_stream_bound(bytes: &[u8], is_start: bool) -> Result<StreamBound, StorageError> {
+    if bytes == b"-" {
+        return Ok(StreamBound::Min);
+    }
+    if bytes == b"+" {
+        return Ok(StreamBound::Max);
+    }
+    if let Some(exclusive_id) = bytes.strip_prefix(b"(") {
+        let id = StreamId::parse(exclusive_id)?;
+        return Ok(if is_start {
+            successor_stream_bound(id)
+        } else {
+            predecessor_stream_bound(id)
+        });
+    }
+    StreamId::parse(bytes).map(StreamBound::Inclusive)
+}
+
+fn predecessor_stream_bound(id: StreamId) -> StreamBound {
+    if id.seq > 0 {
+        return StreamBound::Inclusive(StreamId {
+            ms: id.ms,
+            seq: id.seq - 1,
+        });
+    }
+    if id.ms > 0 {
+        return StreamBound::Inclusive(StreamId {
+            ms: id.ms - 1,
+            seq: u64::MAX,
+        });
+    }
+    StreamBound::Min
+}
+
+fn successor_stream_bound(id: StreamId) -> StreamBound {
+    if let Some(seq) = id.seq.checked_add(1) {
+        return StreamBound::Inclusive(StreamId { ms: id.ms, seq });
+    }
+    if let Some(ms) = id.ms.checked_add(1) {
+        return StreamBound::Inclusive(StreamId { ms, seq: 0 });
+    }
+    StreamBound::Max
+}
+
+fn stream_entries_frame(entries: Vec<StreamEntry>) -> Frame {
+    Frame::Array(Some(entries.into_iter().map(stream_entry_frame).collect()))
+}
+
+fn stream_entry_frame(entry: StreamEntry) -> Frame {
+    let fields = Frame::Array(Some(
+        entry
+            .fields
+            .into_iter()
+            .flat_map(|(field, value)| [bulk(field), bulk(value)])
+            .collect(),
+    ));
+    Frame::Array(Some(vec![bulk(Bytes::from(entry.id.to_string())), fields]))
+}
+
+fn xread_frame(streams: Vec<(Bytes, Vec<StreamEntry>)>) -> Frame {
+    let streams = streams
+        .into_iter()
+        .filter(|(_, entries)| !entries.is_empty())
+        .map(|(key, entries)| Frame::Array(Some(vec![bulk(key), stream_entries_frame(entries)])))
+        .collect::<Vec<_>>();
+    if streams.is_empty() {
+        Frame::Array(None)
+    } else {
+        Frame::Array(Some(streams))
+    }
+}
+
+fn unix_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
 fn is_write_command(request: &Frame) -> bool {
     let Some(command) = request_command(request) else {
         return false;
@@ -803,6 +1407,7 @@ fn is_write_command(request: &Frame) -> bool {
         b"EXPIRE",
         b"PEXPIREAT",
         b"INCR",
+        b"INCRBY",
         b"DECR",
         b"MSET",
         b"HSET",
@@ -813,6 +1418,7 @@ fn is_write_command(request: &Frame) -> bool {
         b"RPOP",
         b"SADD",
         b"SREM",
+        b"XADD",
     ]
     .iter()
     .any(|name| command.eq_ignore_ascii_case(name))
@@ -841,8 +1447,14 @@ fn is_successful_mutation(request: &Frame, response: &Frame) -> bool {
     if command.eq_ignore_ascii_case(b"SET") || command.eq_ignore_ascii_case(b"MSET") {
         return matches!(response, Frame::SimpleString(value) if value.as_ref() == b"OK");
     }
-    if command.eq_ignore_ascii_case(b"INCR") || command.eq_ignore_ascii_case(b"DECR") {
+    if command.eq_ignore_ascii_case(b"INCR")
+        || command.eq_ignore_ascii_case(b"INCRBY")
+        || command.eq_ignore_ascii_case(b"DECR")
+    {
         return matches!(response, Frame::Integer(_));
+    }
+    if command.eq_ignore_ascii_case(b"XADD") {
+        return matches!(response, Frame::BulkString(Some(_)));
     }
     if command.eq_ignore_ascii_case(b"LPOP") || command.eq_ignore_ascii_case(b"RPOP") {
         return matches!(response, Frame::BulkString(Some(_)));
@@ -873,6 +1485,26 @@ fn request_command(request: &Frame) -> Option<&Bytes> {
         Frame::Array(Some(arguments)) => arguments.first().and_then(frame_bytes),
         _ => None,
     }
+}
+
+fn xadd_id_argument_index(arguments: &[Frame]) -> Option<usize> {
+    let mut index = 2;
+    if arguments
+        .get(index)
+        .and_then(frame_bytes)
+        .is_some_and(|option| option.eq_ignore_ascii_case(b"MAXLEN"))
+    {
+        index += 1;
+        if arguments
+            .get(index)
+            .and_then(frame_bytes)
+            .is_some_and(|mode| mode.as_ref() == b"~" || mode.as_ref() == b"=")
+        {
+            index += 1;
+        }
+        index += 1;
+    }
+    arguments.get(index).and_then(frame_bytes).map(|_| index)
 }
 
 fn array_of_bulk(values: Vec<Bytes>) -> Frame {
@@ -913,6 +1545,9 @@ fn storage_error(error_value: StorageError) -> Frame {
         StorageError::WrongType => wrong_type_error(),
         StorageError::NotInteger => error("ERR value is not an integer or out of range"),
         StorageError::Overflow => error("ERR increment or decrement would overflow"),
+        value @ (StorageError::InvalidStreamId | StorageError::NonIncreasingStreamId) => {
+            error(&value.to_string())
+        }
     }
 }
 
@@ -983,6 +1618,191 @@ mod tests {
         assert_eq!(
             bulk(dispatcher.execute_sync(command(&[b"GET", b"key"]))),
             Some(Bytes::from_static(b"one"))
+        );
+    }
+
+    #[test]
+    fn handshake_type_pttl_and_increment_by_commands_work() {
+        let dispatcher = dispatcher();
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"QUIT"])),
+            Frame::SimpleString(Bytes::from_static(b"OK"))
+        );
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"SELECT", b"0"])),
+            Frame::SimpleString(Bytes::from_static(b"OK"))
+        );
+        assert!(matches!(
+            dispatcher.execute_sync(command(&[b"SELECT", b"1"])),
+            Frame::Error(message) if message.as_ref() == b"ERR DB index is out of range"
+        ));
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"CLIENT", b"SETNAME", b"test-client"])),
+            Frame::SimpleString(Bytes::from_static(b"OK"))
+        );
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"CLIENT", b"SETINFO", b"LIB-NAME", b"redis-rs"])),
+            Frame::SimpleString(Bytes::from_static(b"OK"))
+        );
+        assert!(matches!(
+            dispatcher.execute_sync(command(&[b"HELLO", b"3"])),
+            Frame::Error(message) if message.as_ref() == b"ERR unknown command 'HELLO'"
+        ));
+
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"TYPE", b"missing"])),
+            Frame::SimpleString(Bytes::from_static(b"none"))
+        );
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"SET", b"counter", b"40", b"PX", b"5000"])),
+            Frame::SimpleString(Bytes::from_static(b"OK"))
+        );
+        assert!(matches!(
+            dispatcher.execute_sync(command(&[b"PTTL", b"counter"])),
+            Frame::Integer(1..=5000)
+        ));
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"INCRBY", b"counter", b"2"])),
+            Frame::Integer(42)
+        );
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"TYPE", b"counter"])),
+            Frame::SimpleString(Bytes::from_static(b"string"))
+        );
+        assert!(matches!(
+            dispatcher.execute_sync(command(&[b"PTTL", b"missing"])),
+            Frame::Integer(-2)
+        ));
+    }
+
+    #[test]
+    fn stream_commands_add_range_read_and_use_resp2_shapes() {
+        let dispatcher = dispatcher();
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"XADD", b"events", b"1-0", b"kind", b"open"])),
+            bulk_frame(b"1-0")
+        );
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"XADD", b"events", b"2-0", b"kind", b"close"])),
+            bulk_frame(b"2-0")
+        );
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"XLEN", b"events"])),
+            Frame::Integer(2)
+        );
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"XRANGE", b"events", b"(1-0", b"+"])),
+            Frame::Array(Some(vec![Frame::Array(Some(vec![
+                bulk_frame(b"2-0"),
+                Frame::Array(Some(vec![bulk_frame(b"kind"), bulk_frame(b"close")])),
+            ]))]))
+        );
+        assert_eq!(
+            dispatcher.execute_sync(command(&[
+                b"XREAD", b"COUNT", b"1", b"STREAMS", b"events", b"1-0"
+            ])),
+            Frame::Array(Some(vec![Frame::Array(Some(vec![
+                bulk_frame(b"events"),
+                Frame::Array(Some(vec![Frame::Array(Some(vec![
+                    bulk_frame(b"2-0"),
+                    Frame::Array(Some(vec![bulk_frame(b"kind"), bulk_frame(b"close")])),
+                ]))])),
+            ]))]))
+        );
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"XREAD", b"STREAMS", b"events", b"$",])),
+            Frame::Array(None)
+        );
+        dispatcher.execute_sync(command(&[b"SET", b"string", b"value"]));
+        assert_wrongtype(dispatcher.execute_sync(command(&[b"XLEN", b"string"])))
+    }
+
+    #[test]
+    fn nonblocking_xread_accepts_zero_cursors_and_zero_count() {
+        let dispatcher = dispatcher();
+        dispatcher.execute_sync(command(&[b"XADD", b"events", b"1-0", b"kind", b"open"]));
+        dispatcher.execute_sync(command(&[b"XADD", b"events", b"2-0", b"kind", b"close"]));
+
+        let requests = [
+            command(&[b"XREAD", b"STREAMS", b"events", b"0"]),
+            command(&[b"XREAD", b"STREAMS", b"events", b"0-0"]),
+            command(&[b"XREAD", b"COUNT", b"0", b"STREAMS", b"events", b"0"]),
+        ];
+        let mut expected = None;
+        for request in requests {
+            let CommandExecution::Ready(response) = dispatcher.execute(request) else {
+                panic!("non-blocking XREAD should complete immediately");
+            };
+            let Frame::Array(Some(streams)) = &response else {
+                panic!("expected XREAD stream array, got {response:?}");
+            };
+            assert_eq!(streams.len(), 1);
+            let Frame::Array(Some(stream)) = &streams[0] else {
+                panic!("expected stream tuple, got {:?}", streams[0]);
+            };
+            assert_eq!(stream[0], bulk_frame(b"events"));
+            let Frame::Array(Some(entries)) = &stream[1] else {
+                panic!("expected stream entries, got {:?}", stream[1]);
+            };
+            assert_eq!(entries.len(), 2);
+            if let Some(expected) = &expected {
+                assert_eq!(&response, expected);
+            } else {
+                expected = Some(response);
+            }
+        }
+    }
+
+    #[test]
+    fn aof_canonicalizes_generated_xadd_ids_while_preserving_trim_options() {
+        let dispatcher = dispatcher();
+        let request = command(&[
+            b"XADD", b"events", b"MAXLEN", b"~", b"20", b"*", b"kind", b"open",
+        ]);
+        let response = dispatcher.execute_sync(request.clone());
+        let Some(Frame::Array(Some(record))) = dispatcher.persistence_record(&request, &response)
+        else {
+            panic!("expected canonical XADD record");
+        };
+        assert_eq!(record[2], bulk_frame(b"MAXLEN"));
+        assert_eq!(record[3], bulk_frame(b"~"));
+        assert_eq!(record[4], bulk_frame(b"20"));
+        assert_eq!(record[5], response);
+    }
+
+    #[tokio::test]
+    async fn blocking_xread_uses_snapshot_and_handles_a_large_timeout() {
+        let dispatcher = dispatcher();
+        dispatcher.execute_sync(command(&[b"XADD", b"events", b"1-0", b"kind", b"old"]));
+        let execution = dispatcher.execute(command(&[
+            b"XREAD",
+            b"BLOCK",
+            b"18446744073709551615",
+            b"STREAMS",
+            b"events",
+            b"$",
+        ]));
+        assert!(matches!(
+            &execution,
+            CommandExecution::DisconnectCancellable(_)
+        ));
+
+        let waiting = async { execution.await };
+        let write = async {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            dispatcher.execute_sync(command(&[b"XADD", b"events", b"2-0", b"kind", b"new"]))
+        };
+        let (response, write_response) = tokio::join!(waiting, write);
+        assert_eq!(write_response, bulk_frame(b"2-0"));
+        assert_eq!(
+            response,
+            Frame::Array(Some(vec![Frame::Array(Some(vec![
+                bulk_frame(b"events"),
+                Frame::Array(Some(vec![Frame::Array(Some(vec![
+                    bulk_frame(b"2-0"),
+                    Frame::Array(Some(vec![bulk_frame(b"kind"), bulk_frame(b"new")])),
+                ]))])),
+            ]))]))
         );
     }
 

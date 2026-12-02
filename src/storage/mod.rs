@@ -1,13 +1,15 @@
 use ahash::RandomState;
 use bytes::Bytes;
-use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::mem::size_of;
+use std::ops::Bound;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 
 const DEFAULT_SHARD_COUNT: usize = 64;
 const CLEANUP_INTERVAL: Duration = Duration::from_millis(100);
@@ -17,6 +19,7 @@ const EVICTION_SAMPLE_SIZE: usize = 5;
 const ENTRY_OVERHEAD_BYTES: usize = 64;
 const MAX_SCAN_RESULTS: usize = 200;
 const MAX_SCAN_BATCH: usize = 512;
+const STREAM_APPROXIMATE_TRIM_BLOCK: usize = 100;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum DbError {
@@ -38,6 +41,10 @@ pub enum StorageError {
     NotInteger,
     #[error("integer operation would overflow")]
     Overflow,
+    #[error("ERR Invalid stream ID specified as stream command argument")]
+    InvalidStreamId,
+    #[error("ERR The ID specified in XADD is equal or smaller than the target stream top item")]
+    NonIncreasingStreamId,
 }
 
 pub type IncrementError = StorageError;
@@ -49,12 +56,89 @@ pub enum SetCondition {
     IfPresent,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct StreamId {
+    pub ms: u64,
+    pub seq: u64,
+}
+
+impl StreamId {
+    pub fn parse(value: &[u8]) -> Result<Self, StorageError> {
+        let separator = value
+            .iter()
+            .position(|byte| *byte == b'-')
+            .ok_or(StorageError::InvalidStreamId)?;
+        if separator == 0 || separator + 1 == value.len() {
+            return Err(StorageError::InvalidStreamId);
+        }
+        let ms = parse_stream_id_component(&value[..separator])?;
+        let seq = parse_stream_id_component(&value[separator + 1..])?;
+        Ok(Self { ms, seq })
+    }
+}
+
+impl std::fmt::Display for StreamId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}-{}", self.ms, self.seq)
+    }
+}
+
+impl FromStr for StreamId {
+    type Err = StorageError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value.as_bytes())
+    }
+}
+
+fn parse_stream_id_component(value: &[u8]) -> Result<u64, StorageError> {
+    if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
+        return Err(StorageError::InvalidStreamId);
+    }
+    std::str::from_utf8(value)
+        .map_err(|_| StorageError::InvalidStreamId)?
+        .parse::<u64>()
+        .map_err(|_| StorageError::InvalidStreamId)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamAddId {
+    Auto,
+    Explicit(StreamId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamTrim {
+    Exact(usize),
+    Approximate(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamBound {
+    Min,
+    Max,
+    Inclusive(StreamId),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamEntry {
+    pub id: StreamId,
+    pub fields: Vec<(Bytes, Bytes)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamData {
+    pub last_id: StreamId,
+    pub entries: BTreeMap<StreamId, Vec<(Bytes, Bytes)>>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DataValue {
     String(Bytes),
     Hash(HashMap<Bytes, Bytes>),
     List(VecDeque<Bytes>),
     Set(HashSet<Bytes>),
+    Stream(StreamData),
 }
 
 impl DataValue {
@@ -64,6 +148,7 @@ impl DataValue {
             Self::Hash(_) => "hash",
             Self::List(_) => "list",
             Self::Set(_) => "set",
+            Self::Stream(_) => "stream",
         }
     }
 }
@@ -121,6 +206,21 @@ impl DataValue {
                     .saturating_add(size_of::<Bytes>())
                     .saturating_add(16)
             }),
+            Self::Stream(stream) => stream.entries.iter().fold(
+                ENTRY_OVERHEAD_BYTES.saturating_add(size_of::<StreamId>()),
+                |total, (_id, fields)| {
+                    let entry_size = total
+                        .saturating_add(size_of::<StreamId>())
+                        .saturating_add(size_of::<Vec<(Bytes, Bytes)>>())
+                        .saturating_add(16);
+                    fields.iter().fold(entry_size, |total, (field, value)| {
+                        total
+                            .saturating_add(field.len())
+                            .saturating_add(value.len())
+                            .saturating_add(size_of::<(Bytes, Bytes)>())
+                    })
+                },
+            ),
         }
     }
 }
@@ -175,6 +275,41 @@ struct Shard {
     memory_usage: usize,
     memory_limit: Option<usize>,
     evicted_keys: u64,
+}
+
+type StreamWaiterMap = HashMap<Bytes, Vec<Weak<Notify>>, RandomState>;
+
+pub struct StreamSubscription<'a> {
+    database: &'a ShardedDb,
+    keys: Vec<Bytes>,
+    notify: Arc<Notify>,
+}
+
+impl StreamSubscription<'_> {
+    pub async fn wait(&self) {
+        self.notify.notified().await;
+    }
+}
+
+impl Drop for StreamSubscription<'_> {
+    fn drop(&mut self) {
+        for key in &self.keys {
+            let shard_index = self.database.shard_index(key.as_ref());
+            let mut waiters = self.database.stream_waiters[shard_index].lock();
+            let mut remove_key = false;
+            if let Some(key_waiters) = waiters.get_mut(key) {
+                key_waiters.retain(|waiter| {
+                    waiter
+                        .upgrade()
+                        .is_some_and(|registered| !Arc::ptr_eq(&registered, &self.notify))
+                });
+                remove_key = key_waiters.is_empty();
+            }
+            if remove_key {
+                waiters.remove(key);
+            }
+        }
+    }
 }
 
 impl Shard {
@@ -375,6 +510,7 @@ impl std::ops::DerefMut for ExpiringWriteGuard<'_> {
 
 pub struct ShardedDb {
     shards: Vec<RwLock<Shard>>,
+    stream_waiters: Vec<Mutex<StreamWaiterMap>>,
     hash_builder: RandomState,
     cleanup_sequence: AtomicU64,
     access_sequence: AtomicU64,
@@ -403,9 +539,13 @@ impl ShardedDb {
                 RwLock::new(Shard::new(hash_builder.clone(), memory_limit))
             })
             .collect();
+        let stream_waiters = (0..shard_count)
+            .map(|_| Mutex::new(HashMap::with_hasher(hash_builder.clone())))
+            .collect();
 
         Ok(Self {
             shards,
+            stream_waiters,
             hash_builder,
             cleanup_sequence: AtomicU64::new(0),
             access_sequence: AtomicU64::new(0),
@@ -1311,6 +1451,228 @@ impl ShardedDb {
         .map(|value| value.unwrap_or(false))
     }
 
+    pub fn stream_add(
+        &self,
+        key: &Bytes,
+        requested_id: StreamAddId,
+        fields: Vec<(Bytes, Bytes)>,
+        trim: Option<StreamTrim>,
+    ) -> Result<StreamId, StorageError> {
+        let mut retired_keys = Vec::new();
+        let mut retired_entries = Vec::new();
+        let mut retired_fields = Vec::new();
+        let mut shard = self.write_shard_expiring(key);
+
+        let previous_id = match shard.entries.get(key) {
+            Some(entry) => {
+                entry
+                    .last_access
+                    .store(self.next_access(), Ordering::Relaxed);
+                match &entry.value {
+                    DataValue::Stream(stream) => Some(stream.last_id),
+                    _ => return Err(StorageError::WrongType),
+                }
+            }
+            None => None,
+        };
+        let zero_id = StreamId { ms: 0, seq: 0 };
+        let previous_id_or_zero = previous_id.unwrap_or(zero_id);
+        let id = match requested_id {
+            StreamAddId::Explicit(id) => {
+                if id <= previous_id_or_zero {
+                    return Err(StorageError::NonIncreasingStreamId);
+                }
+                id
+            }
+            StreamAddId::Auto => {
+                let now_ms = unix_time_ms();
+                if now_ms > previous_id_or_zero.ms {
+                    StreamId { ms: now_ms, seq: 0 }
+                } else if let Some(seq) = previous_id_or_zero.seq.checked_add(1) {
+                    StreamId {
+                        ms: previous_id_or_zero.ms,
+                        seq,
+                    }
+                } else if let Some(ms) = previous_id_or_zero.ms.checked_add(1) {
+                    StreamId { ms, seq: 0 }
+                } else {
+                    return Err(StorageError::Overflow);
+                }
+            }
+        };
+
+        let mut entry = match shard.remove_entry(key) {
+            Some(RetiredEntry {
+                _key: removed_key,
+                _entry: entry,
+            }) => {
+                retired_keys.push(removed_key);
+                entry
+            }
+            None => Entry::new(
+                key,
+                DataValue::Stream(StreamData {
+                    last_id: zero_id,
+                    entries: BTreeMap::new(),
+                }),
+                None,
+                None,
+                self.next_access(),
+            ),
+        };
+        let DataValue::Stream(stream) = &mut entry.value else {
+            unreachable!("the entry type was checked before removal")
+        };
+        stream.last_id = id;
+        stream.entries.insert(id, fields);
+        trim_stream_entries(stream, trim, &mut retired_fields);
+        entry
+            .last_access
+            .store(self.next_access(), Ordering::Relaxed);
+        entry.recalculate_bytes(key);
+        shard.insert_entry(key.clone(), entry, &mut retired_entries);
+        drop(shard);
+        drop(retired_entries);
+        drop(retired_keys);
+        drop(retired_fields);
+        self.notify_stream_waiters(key);
+        Ok(id)
+    }
+
+    pub fn stream_len(&self, key: &Bytes) -> Result<usize, StorageError> {
+        self.read_live(key, |value| match value {
+            DataValue::Stream(stream) => Ok(stream.entries.len()),
+            _ => Err(StorageError::WrongType),
+        })
+        .map(Option::unwrap_or_default)
+    }
+
+    pub fn stream_last_id(&self, key: &Bytes) -> Result<Option<StreamId>, StorageError> {
+        self.read_live(key, |value| match value {
+            DataValue::Stream(stream) => Ok(Some(stream.last_id)),
+            _ => Err(StorageError::WrongType),
+        })
+        .map(Option::unwrap_or_default)
+    }
+
+    pub fn stream_read_after(
+        &self,
+        key: &Bytes,
+        id: StreamId,
+        count: Option<usize>,
+    ) -> Result<Vec<StreamEntry>, StorageError> {
+        self.read_live(key, |value| match value {
+            DataValue::Stream(stream) => Ok(stream
+                .entries
+                .range((Bound::Excluded(id), Bound::Unbounded))
+                .take(count.unwrap_or(usize::MAX))
+                .map(|(id, fields)| StreamEntry {
+                    id: *id,
+                    fields: fields.clone(),
+                })
+                .collect()),
+            _ => Err(StorageError::WrongType),
+        })
+        .map(Option::unwrap_or_default)
+    }
+
+    pub fn stream_range(
+        &self,
+        key: &Bytes,
+        start: StreamBound,
+        end: StreamBound,
+        count: Option<usize>,
+    ) -> Result<Vec<StreamEntry>, StorageError> {
+        let lower = match start {
+            StreamBound::Min => Bound::Included(StreamId { ms: 0, seq: 0 }),
+            StreamBound::Inclusive(id) => Bound::Included(id),
+            StreamBound::Max => Bound::Included(StreamId {
+                ms: u64::MAX,
+                seq: u64::MAX,
+            }),
+        };
+        let upper = match end {
+            StreamBound::Max => Bound::Included(StreamId {
+                ms: u64::MAX,
+                seq: u64::MAX,
+            }),
+            StreamBound::Inclusive(id) => Bound::Included(id),
+            StreamBound::Min => Bound::Included(StreamId { ms: 0, seq: 0 }),
+        };
+
+        self.read_live(key, |value| match value {
+            DataValue::Stream(stream) => {
+                if count == Some(0) || stream_range_is_empty(start, end) {
+                    return Ok(Vec::new());
+                }
+                Ok(stream
+                    .entries
+                    .range((lower, upper))
+                    .take(count.unwrap_or(usize::MAX))
+                    .map(|(id, fields)| StreamEntry {
+                        id: *id,
+                        fields: fields.clone(),
+                    })
+                    .collect())
+            }
+            _ => Err(StorageError::WrongType),
+        })
+        .map(Option::unwrap_or_default)
+    }
+
+    pub fn subscribe_streams(&self, keys: &[Bytes]) -> StreamSubscription<'_> {
+        let notify = Arc::new(Notify::new());
+        let mut seen = HashSet::with_hasher(self.hash_builder.clone());
+        let mut registered_keys = Vec::with_capacity(keys.len());
+
+        for key in keys {
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let shard_index = self.shard_index(key.as_ref());
+            self.stream_waiters[shard_index]
+                .lock()
+                .entry(key.clone())
+                .or_default()
+                .push(Arc::downgrade(&notify));
+            registered_keys.push(key.clone());
+        }
+
+        StreamSubscription {
+            database: self,
+            keys: registered_keys,
+            notify,
+        }
+    }
+
+    fn notify_stream_waiters(&self, key: &Bytes) {
+        let shard_index = self.shard_index(key.as_ref());
+        let notifications = {
+            let mut waiters = self.stream_waiters[shard_index].lock();
+            let mut notifications = Vec::new();
+            let mut remove_key = false;
+            if let Some(key_waiters) = waiters.get_mut(key) {
+                key_waiters.retain(|waiter| {
+                    if let Some(notify) = waiter.upgrade() {
+                        notifications.push(notify);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                remove_key = key_waiters.is_empty();
+            }
+            if remove_key {
+                waiters.remove(key);
+            }
+            notifications
+        };
+
+        for notify in notifications {
+            notify.notify_one();
+        }
+    }
+
     fn read_live<T>(
         &self,
         key: &Bytes,
@@ -1600,11 +1962,66 @@ fn normalize_range(length: usize, start: i64, stop: i64) -> Option<(usize, usize
     (start <= stop).then_some((start, stop))
 }
 
+fn trim_stream_entries(
+    stream: &mut StreamData,
+    trim: Option<StreamTrim>,
+    retired_fields: &mut Vec<Vec<(Bytes, Bytes)>>,
+) {
+    let Some(trim) = trim else {
+        return;
+    };
+    let (max_length, approximate) = match trim {
+        StreamTrim::Exact(max_length) => (max_length, false),
+        StreamTrim::Approximate(max_length) => (max_length, true),
+    };
+
+    if approximate {
+        let threshold = max_length.saturating_add(STREAM_APPROXIMATE_TRIM_BLOCK);
+        while stream.entries.len() > threshold {
+            for _ in 0..STREAM_APPROXIMATE_TRIM_BLOCK {
+                if stream.entries.len() <= max_length {
+                    break;
+                }
+                if let Some((_, fields)) = stream.entries.pop_first() {
+                    retired_fields.push(fields);
+                }
+            }
+        }
+    } else {
+        while stream.entries.len() > max_length {
+            if let Some((_, fields)) = stream.entries.pop_first() {
+                retired_fields.push(fields);
+            }
+        }
+    }
+}
+
+fn stream_range_is_empty(start: StreamBound, end: StreamBound) -> bool {
+    let start_id = match start {
+        StreamBound::Min => StreamId { ms: 0, seq: 0 },
+        StreamBound::Max => StreamId {
+            ms: u64::MAX,
+            seq: u64::MAX,
+        },
+        StreamBound::Inclusive(id) => id,
+    };
+    let end_id = match end {
+        StreamBound::Min => StreamId { ms: 0, seq: 0 },
+        StreamBound::Max => StreamId {
+            ms: u64::MAX,
+            seq: u64::MAX,
+        },
+        StreamBound::Inclusive(id) => id,
+    };
+    start_id > end_id
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         unix_time_ms, DataValue, DbError, Entry, IncrementError, SetCondition, Shard, ShardedDb,
-        StorageError, MAX_EXPIRED_PER_SHARD_CLEANUP,
+        StorageError, StreamAddId, StreamBound, StreamId, StreamTrim,
+        MAX_EXPIRED_PER_SHARD_CLEANUP,
     };
     use bytes::Bytes;
     use std::collections::HashSet;
@@ -2332,5 +2749,180 @@ mod tests {
         thread::sleep(Duration::from_millis(3));
         assert_eq!(db.exists_many(&[key.clone(), key.clone()]), 0);
         assert_eq!(db.delete_many(&[key.clone(), key]), 0);
+    }
+
+    #[test]
+    fn stream_ids_parse_and_format_without_losing_u64_precision() {
+        let id = StreamId {
+            ms: u64::MAX,
+            seq: u64::MAX - 1,
+        };
+        assert_eq!(id.to_string(), format!("{}-{}", u64::MAX, u64::MAX - 1));
+        assert_eq!(StreamId::parse(id.to_string().as_bytes()), Ok(id));
+        assert_eq!(
+            "12-34".parse::<StreamId>(),
+            Ok(StreamId { ms: 12, seq: 34 })
+        );
+        assert_eq!(StreamId::parse(b"12-*"), Err(StorageError::InvalidStreamId));
+        assert_eq!(
+            StreamId::parse(b"12-34-56"),
+            Err(StorageError::InvalidStreamId)
+        );
+    }
+
+    #[test]
+    fn stream_add_orders_ids_trims_and_reads_inclusive_and_exclusive_ranges() {
+        let db = ShardedDb::new(4).unwrap();
+        let key = Bytes::from_static(b"events");
+        let fields =
+            |value: &'static [u8]| vec![(Bytes::from_static(b"field"), Bytes::from_static(value))];
+        let first = StreamId { ms: 10, seq: 0 };
+        let second = StreamId { ms: 10, seq: 1 };
+        let third = StreamId { ms: 11, seq: 0 };
+
+        assert_eq!(
+            db.stream_add(&key, StreamAddId::Explicit(first), fields(b"a"), None),
+            Ok(first)
+        );
+        assert_eq!(
+            db.stream_add(&key, StreamAddId::Explicit(second), fields(b"b"), None),
+            Ok(second)
+        );
+        assert_eq!(
+            db.stream_add(
+                &key,
+                StreamAddId::Explicit(first),
+                fields(b"duplicate"),
+                None
+            ),
+            Err(StorageError::NonIncreasingStreamId)
+        );
+        assert_eq!(
+            db.stream_add(
+                &key,
+                StreamAddId::Explicit(third),
+                fields(b"c"),
+                Some(StreamTrim::Exact(2)),
+            ),
+            Ok(third)
+        );
+
+        assert_eq!(db.stream_len(&key), Ok(2));
+        assert_eq!(db.stream_last_id(&key), Ok(Some(third)));
+        assert_eq!(
+            db.stream_read_after(&key, first, None)
+                .unwrap()
+                .iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>(),
+            vec![second, third]
+        );
+        assert_eq!(
+            db.stream_range(
+                &key,
+                StreamBound::Inclusive(second),
+                StreamBound::Inclusive(second),
+                None,
+            )
+            .unwrap()
+            .iter()
+            .map(|entry| entry.id)
+            .collect::<Vec<_>>(),
+            vec![second]
+        );
+        assert_eq!(
+            db.stream_range(&key, StreamBound::Inclusive(third), StreamBound::Min, None),
+            Ok(Vec::new())
+        );
+    }
+
+    #[test]
+    fn stream_auto_ids_remain_monotonic_and_mutations_preserve_ttl() {
+        let db = ShardedDb::new(4).unwrap();
+        let key = Bytes::from_static(b"auto-stream");
+        let first = db
+            .stream_add(&key, StreamAddId::Auto, Vec::new(), None)
+            .unwrap();
+        assert!(db.expire_after(&key, Duration::from_secs(30)).unwrap());
+        let expiration = db.expire_at_unix_ms(&key);
+        let second = db
+            .stream_add(&key, StreamAddId::Auto, Vec::new(), None)
+            .unwrap();
+        assert!(second > first);
+        assert_eq!(db.expire_at_unix_ms(&key), expiration);
+        assert_eq!(db.stream_last_id(&key), Ok(Some(second)));
+    }
+
+    #[test]
+    fn stream_approximate_trim_is_bounded_and_delete_releases_memory() {
+        let db = ShardedDb::new(4).unwrap();
+        let key = Bytes::from_static(b"trimmed-stream");
+        for ms in 1..=450 {
+            db.stream_add(
+                &key,
+                StreamAddId::Explicit(StreamId { ms, seq: 0 }),
+                vec![(Bytes::from_static(b"f"), Bytes::from_static(b"v"))],
+                Some(StreamTrim::Approximate(100)),
+            )
+            .unwrap();
+        }
+        assert!((100..=200).contains(&db.stream_len(&key).unwrap()));
+        assert_eq!(db.key_snapshot(&key).unwrap().value.type_name(), "stream");
+        assert!(db.memory_usage() > 0);
+        assert!(db.delete_key(&key));
+        assert_eq!(db.memory_usage(), 0);
+    }
+
+    #[test]
+    fn stream_commands_preserve_wrongtype_and_empty_key_semantics() {
+        let db = ShardedDb::new(4).unwrap();
+        let missing = Bytes::from_static(b"missing-stream");
+        let string = Bytes::from_static(b"string-key");
+        db.set_with_condition(
+            string.clone(),
+            Bytes::from_static(b"value"),
+            None,
+            SetCondition::Always,
+        )
+        .unwrap();
+
+        assert_eq!(db.stream_len(&missing), Ok(0));
+        assert_eq!(db.stream_last_id(&missing), Ok(None));
+        assert!(db
+            .stream_range(&missing, StreamBound::Min, StreamBound::Max, None)
+            .unwrap()
+            .is_empty());
+        assert_eq!(db.stream_len(&string), Err(StorageError::WrongType));
+        assert_eq!(db.stream_last_id(&string), Err(StorageError::WrongType));
+        assert_eq!(
+            db.stream_read_after(&string, StreamId { ms: 0, seq: 0 }, Some(0)),
+            Err(StorageError::WrongType)
+        );
+        assert_eq!(
+            db.stream_range(&string, StreamBound::Max, StreamBound::Min, Some(0)),
+            Err(StorageError::WrongType)
+        );
+        assert_eq!(
+            db.stream_add(&string, StreamAddId::Auto, Vec::new(), None),
+            Err(StorageError::WrongType)
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_subscription_catches_writes_before_wait_and_unregisters_on_drop() {
+        let db = ShardedDb::new(4).unwrap();
+        let key = Bytes::from_static(b"subscribed-stream");
+        let subscription = db.subscribe_streams(&[key.clone(), key.clone()]);
+        let shard_index = db.shard_index(key.as_ref());
+        assert_eq!(db.stream_waiters[shard_index].lock()[&key].len(), 1);
+
+        db.stream_add(&key, StreamAddId::Auto, Vec::new(), None)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), subscription.wait())
+            .await
+            .expect("the write should leave a notification permit");
+        assert_eq!(db.stream_len(&key), Ok(1));
+        drop(subscription);
+        assert!(!db.stream_waiters[shard_index].lock().contains_key(&key));
     }
 }

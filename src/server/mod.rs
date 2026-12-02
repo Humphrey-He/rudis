@@ -1,6 +1,7 @@
 use crate::{metrics::MetricsRegistry, protocol::Decoder, CommandExecutor};
+use crate::{protocol::Frame, CommandExecution};
 use bytes::BytesMut;
-use std::{io, net::SocketAddr, sync::Arc};
+use std::{future::Future, io, net::SocketAddr, sync::Arc};
 use tokio::{
     io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -112,13 +113,43 @@ async fn handle_connection(
             return Ok(());
         }
 
+        let mut close_after_write = false;
         loop {
             match decoder.decode() {
                 Ok(Some(request)) => {
-                    executor
-                        .execute_with_client_addr(request, Some(client_addr))
-                        .await
-                        .encode(&mut output);
+                    if is_quit_request(&request) {
+                        Frame::SimpleString(bytes::Bytes::from_static(b"OK")).encode(&mut output);
+                        close_after_write = true;
+                        break;
+                    }
+
+                    let execution = executor.execute_with_client_addr(request, Some(client_addr));
+                    let response = match execution {
+                        CommandExecution::DisconnectCancellable(future) => {
+                            if !output.is_empty() {
+                                if !write_response(&mut stream, &output, &mut shutdown).await? {
+                                    return Ok(());
+                                }
+                                output.clear();
+                                reset_oversized_empty_buffer(
+                                    &mut output,
+                                    WRITE_BUFFER_CAPACITY,
+                                );
+                            }
+                            await_command_or_disconnect(
+                                &mut stream,
+                                &mut decoder,
+                                &mut shutdown,
+                                future,
+                            )
+                            .await?
+                        }
+                        other => Some(other.await),
+                    };
+                    let Some(response) = response else {
+                        return Ok(());
+                    };
+                    response.encode(&mut output);
                 }
                 Ok(None) => break,
                 Err(error) => {
@@ -135,6 +166,55 @@ async fn handle_connection(
             }
             output.clear();
             reset_oversized_empty_buffer(&mut output, WRITE_BUFFER_CAPACITY);
+        }
+
+        if close_after_write {
+            return Ok(());
+        }
+    }
+}
+
+fn is_quit_request(request: &Frame) -> bool {
+    let Frame::Array(Some(arguments)) = request else {
+        return false;
+    };
+    if arguments.len() != 1 {
+        return false;
+    }
+
+    match &arguments[0] {
+        Frame::BulkString(Some(command)) | Frame::SimpleString(command) => {
+            command.as_ref().eq_ignore_ascii_case(b"QUIT")
+        }
+        _ => false,
+    }
+}
+
+async fn await_command_or_disconnect<F>(
+    stream: &mut TcpStream,
+    decoder: &mut Decoder,
+    shutdown: &mut watch::Receiver<bool>,
+    execution: F,
+) -> io::Result<Option<Frame>>
+where
+    F: Future<Output = Frame>,
+{
+    tokio::pin!(execution);
+
+    loop {
+        tokio::select! {
+            response = &mut execution => return Ok(Some(response)),
+            read = stream.read_buf(decoder.buffer_mut()) => {
+                let read = read?;
+                if read == 0 {
+                    return Ok(None);
+                }
+            }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow_and_update() {
+                    return Ok(None);
+                }
+            }
         }
     }
 }
@@ -188,18 +268,38 @@ where
         remaining = &remaining[written..];
     }
 
-    Ok(true)
+    loop {
+        tokio::select! {
+            result = writer.flush() => {
+                result?;
+                return Ok(true);
+            }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow_and_update() {
+                    return Ok(false);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{serve, write_response};
-    use crate::{protocol::Frame, CommandExecution, CommandExecutor};
+    use crate::{
+        cmd::Dispatcher,
+        protocol::{Decoder, Frame},
+        storage::ShardedDb,
+        CommandExecution, CommandExecutor,
+    };
     use bytes::{Bytes, BytesMut};
     use std::{
         io,
         pin::Pin,
-        sync::Mutex,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Mutex,
+        },
         task::{Context, Poll},
     };
     use std::{net::SocketAddr, sync::Arc, time::Duration};
@@ -258,6 +358,25 @@ mod tests {
         client_addrs: Arc<Mutex<Vec<Option<SocketAddr>>>>,
     }
 
+    struct PendingDropExecutor {
+        started: Mutex<Option<oneshot::Sender<()>>>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    struct PendingCompletionExecutor {
+        started: Mutex<Option<oneshot::Sender<()>>>,
+        release: Mutex<Option<oneshot::Receiver<()>>>,
+        completed: Mutex<Option<oneshot::Sender<()>>>,
+    }
+
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
     impl CommandExecutor for AddressCaptureExecutor {
         fn execute(&self, _request: Frame) -> CommandExecution<'_> {
             CommandExecution::ready(Frame::SimpleString(Bytes::from_static(b"OK")))
@@ -270,6 +389,38 @@ mod tests {
         ) -> CommandExecution<'_> {
             self.client_addrs.lock().unwrap().push(client_addr);
             self.execute(request)
+        }
+    }
+
+    impl CommandExecutor for PendingDropExecutor {
+        fn execute(&self, _request: Frame) -> CommandExecution<'_> {
+            CommandExecution::disconnect_cancellable(async {
+                let _drop_flag = DropFlag(Arc::clone(&self.dropped));
+                if let Some(started) = self.started.lock().unwrap().take() {
+                    let _ = started.send(());
+                }
+                std::future::pending().await
+            })
+        }
+    }
+
+    impl CommandExecutor for PendingCompletionExecutor {
+        fn execute(&self, _request: Frame) -> CommandExecution<'_> {
+            let started = self.started.lock().unwrap().take();
+            let release = self.release.lock().unwrap().take();
+            let completed = self.completed.lock().unwrap().take();
+            CommandExecution::pending(async move {
+                if let Some(started) = started {
+                    let _ = started.send(());
+                }
+                if let Some(release) = release {
+                    let _ = release.await;
+                }
+                if let Some(completed) = completed {
+                    let _ = completed.send(());
+                }
+                Frame::SimpleString(Bytes::from_static(b"DONE"))
+            })
         }
     }
 
@@ -293,6 +444,36 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let task = tokio::spawn(serve(listener, executor, shutdown_rx));
         (addr, shutdown_tx, task)
+    }
+
+    async fn read_frame(stream: &mut TcpStream, decoder: &mut Decoder) -> io::Result<Frame> {
+        loop {
+            if let Some(frame) = decoder
+                .decode()
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+            {
+                return Ok(frame);
+            }
+            if stream.read_buf(decoder.buffer_mut()).await? == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "connection closed before a complete RESP frame arrived",
+                ));
+            }
+        }
+    }
+
+    fn command_frame(arguments: &[&[u8]]) -> Frame {
+        Frame::Array(Some(
+            arguments
+                .iter()
+                .map(|argument| bulk_frame(argument))
+                .collect(),
+        ))
+    }
+
+    fn bulk_frame(value: &[u8]) -> Frame {
+        Frame::BulkString(Some(Bytes::copy_from_slice(value)))
     }
 
     #[tokio::test]
@@ -349,6 +530,215 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(received, expected.as_ref());
+
+        shutdown_tx.send(true).unwrap();
+        timeout(Duration::from_secs(1), server_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pipeline_reply_is_flushed_before_blocking_xread() {
+        let database = Arc::new(ShardedDb::new(4).unwrap());
+        let executor = Arc::new(Dispatcher::new(database));
+        let (addr, shutdown_tx, server_task) = start_server_with_executor(executor).await;
+        let mut blocking_client = TcpStream::connect(addr).await.unwrap();
+        let mut blocking_decoder = Decoder::with_capacity(1024);
+
+        let mut requests = BytesMut::new();
+        command_frame(&[b"PING"]).encode(&mut requests);
+        command_frame(&[
+            b"XREAD",
+            b"BLOCK",
+            b"0",
+            b"STREAMS",
+            b"events",
+            b"$",
+        ])
+        .encode(&mut requests);
+        blocking_client.write_all(&requests).await.unwrap();
+
+        let ping = timeout(
+            Duration::from_secs(1),
+            read_frame(&mut blocking_client, &mut blocking_decoder),
+        )
+        .await
+        .expect("PING must be flushed before XREAD blocks")
+        .unwrap();
+        assert_eq!(ping, Frame::SimpleString(Bytes::from_static(b"PONG")));
+
+        let mut writer = TcpStream::connect(addr).await.unwrap();
+        let mut writer_decoder = Decoder::with_capacity(1024);
+        let mut xadd = BytesMut::new();
+        command_frame(&[b"XADD", b"events", b"1-0", b"kind", b"ready"])
+            .encode(&mut xadd);
+        writer.write_all(&xadd).await.unwrap();
+        let xadd_response = timeout(
+            Duration::from_secs(1),
+            read_frame(&mut writer, &mut writer_decoder),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            xadd_response,
+            Frame::BulkString(Some(Bytes::from_static(b"1-0")))
+        );
+
+        let xread_response = timeout(
+            Duration::from_secs(1),
+            read_frame(&mut blocking_client, &mut blocking_decoder),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            xread_response,
+            Frame::Array(Some(vec![Frame::Array(Some(vec![
+                bulk_frame(b"events"),
+                Frame::Array(Some(vec![Frame::Array(Some(vec![
+                    bulk_frame(b"1-0"),
+                    Frame::Array(Some(vec![bulk_frame(b"kind"), bulk_frame(b"ready")])),
+                ]))]))
+            ]))]))
+        );
+
+        shutdown_tx.send(true).unwrap();
+        timeout(Duration::from_secs(1), server_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn quit_returns_ok_then_closes_the_connection() {
+        let (addr, shutdown_tx, server_task) = start_server().await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let mut requests = BytesMut::new();
+        Frame::Array(Some(vec![Frame::BulkString(Some(Bytes::from_static(
+            b"QUIT",
+        )))]))
+        .encode(&mut requests);
+        Frame::Array(Some(vec![Frame::BulkString(Some(Bytes::from_static(
+            b"PING",
+        )))]))
+        .encode(&mut requests);
+        client.write_all(&requests).await.unwrap();
+
+        let mut response = [0; 5];
+        timeout(Duration::from_secs(1), client.read_exact(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&response, b"+OK\r\n");
+
+        let mut byte = [0; 1];
+        assert_eq!(
+            timeout(Duration::from_secs(1), client.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0,
+            "QUIT must close the connection after its response"
+        );
+
+        shutdown_tx.send(true).unwrap();
+        timeout(Duration::from_secs(1), server_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn peer_fin_cancels_a_pending_command_future() {
+        let (started_tx, started_rx) = oneshot::channel();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let executor = Arc::new(PendingDropExecutor {
+            started: Mutex::new(Some(started_tx)),
+            dropped: Arc::clone(&dropped),
+        });
+        let (addr, shutdown_tx, server_task) = start_server_with_executor(executor).await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let mut request = BytesMut::new();
+        Frame::BulkString(Some(Bytes::from_static(b"wait"))).encode(&mut request);
+        client.write_all(&request).await.unwrap();
+        timeout(Duration::from_secs(1), started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut later_request = BytesMut::new();
+        Frame::BulkString(Some(Bytes::from_static(b"later"))).encode(&mut later_request);
+        client.write_all(&later_request).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut byte = [0; 1];
+        assert_eq!(
+            timeout(Duration::from_secs(1), client.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0,
+            "the connection should close when the peer sends FIN"
+        );
+        assert!(dropped.load(Ordering::SeqCst));
+
+        shutdown_tx.send(true).unwrap();
+        timeout(Duration::from_secs(1), server_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn peer_fin_does_not_cancel_an_ordinary_pending_command() {
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let (completed_tx, completed_rx) = oneshot::channel();
+        let executor = Arc::new(PendingCompletionExecutor {
+            started: Mutex::new(Some(started_tx)),
+            release: Mutex::new(Some(release_rx)),
+            completed: Mutex::new(Some(completed_tx)),
+        });
+        let (addr, shutdown_tx, server_task) = start_server_with_executor(executor).await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let mut request = BytesMut::new();
+        Frame::BulkString(Some(Bytes::from_static(b"write"))).encode(&mut request);
+        client.write_all(&request).await.unwrap();
+        timeout(Duration::from_secs(1), started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        client.shutdown().await.unwrap();
+        assert!(timeout(Duration::from_millis(50), &mut completed_rx)
+            .await
+            .is_err());
+        release_tx.send(()).unwrap();
+        timeout(Duration::from_secs(1), completed_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut response = [0; 7];
+        timeout(Duration::from_secs(1), client.read_exact(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&response, b"+DONE\r\n");
+
+        let mut byte = [0; 1];
+        assert_eq!(
+            timeout(Duration::from_secs(1), client.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
 
         shutdown_tx.send(true).unwrap();
         timeout(Duration::from_secs(1), server_task)
