@@ -1,16 +1,30 @@
-use crate::protocol::{Frame, Parser, ProtocolError};
-use bytes::BytesMut;
-use std::{io, path::Path, time::Duration};
+use crate::{
+    protocol::{Frame, Parser, ProtocolError},
+    storage::{AofSnapshotEntry, DataValue, ShardedDb},
+};
+use bytes::{Bytes, BytesMut};
+use parking_lot::Mutex as ParkingMutex;
+use std::{
+    collections::HashSet,
+    io,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
 use thiserror::Error;
 use tokio::{
     fs::{File, OpenOptions},
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
-    sync::{mpsc, oneshot},
-    task::JoinHandle,
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter},
+    sync::{mpsc, oneshot, Mutex},
+    task::{JoinHandle, OwnedMutexGuard},
     time::{self, MissedTickBehavior},
 };
 
 const DEFAULT_BUFFER_CAPACITY: usize = 16 * 1024;
+const REWRITE_IO_BUFFER_CAPACITY: usize = 64 * 1024;
 const SYNC_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +52,87 @@ pub enum AofError {
     TruncatedLog,
     #[error("AOF replay command failed at frame {0}")]
     ReplayCommandFailed(usize),
+    #[error("AOF rewrite is already in progress")]
+    RewriteAlreadyInProgress,
+    #[error("AOF rewrite failed: {0}")]
+    RewriteFailed(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AofRewriteStatus {
+    pub enabled: bool,
+    pub file_size_bytes: u64,
+    pub rewriting: bool,
+    pub last_rewrite_duration_ms: Option<u64>,
+}
+
+struct AofSharedState {
+    rewriting: AtomicBool,
+    file_size_bytes: AtomicU64,
+    has_last_rewrite: AtomicBool,
+    last_rewrite_duration_ms: AtomicU64,
+    rewrite_base_keys: ParkingMutex<HashSet<Bytes>>,
+    rewrite_capture_lock: Mutex<()>,
+}
+
+impl AofSharedState {
+    fn status(&self) -> AofRewriteStatus {
+        AofRewriteStatus {
+            enabled: true,
+            file_size_bytes: self.file_size_bytes.load(Ordering::Relaxed),
+            rewriting: self.rewriting.load(Ordering::Acquire),
+            last_rewrite_duration_ms: self
+                .has_last_rewrite
+                .load(Ordering::Acquire)
+                .then(|| self.last_rewrite_duration_ms.load(Ordering::Relaxed)),
+        }
+    }
+
+    fn record_rewrite_duration(&self, started: Instant) {
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_rewrite_duration_ms
+            .store(duration_ms, Ordering::Relaxed);
+        self.has_last_rewrite.store(true, Ordering::Release);
+    }
+}
+
+struct RewriteLifecycleGuard {
+    shared: Arc<AofSharedState>,
+    started: Option<Instant>,
+}
+
+struct AofRenameOutcome {
+    // The rename has completed even when syncing the parent directory fails.
+    parent_sync_error: Option<io::Error>,
+}
+
+impl RewriteLifecycleGuard {
+    fn new(shared: Arc<AofSharedState>) -> Self {
+        Self {
+            shared,
+            started: None,
+        }
+    }
+
+    fn begin(&mut self) {
+        self.shared.rewrite_base_keys.lock().clear();
+        self.started = Some(Instant::now());
+        self.shared.rewriting.store(true, Ordering::Release);
+    }
+
+    fn finish(&mut self) {
+        self.shared.rewriting.store(false, Ordering::Release);
+        self.shared.rewrite_base_keys.lock().clear();
+        if let Some(started) = self.started.take() {
+            self.shared.record_rewrite_duration(started);
+        }
+    }
+}
+
+impl Drop for RewriteLifecycleGuard {
+    fn drop(&mut self) {
+        self.finish();
+    }
 }
 
 pub struct AofWriter;
@@ -52,28 +147,57 @@ impl AofWriter {
             return Err(AofError::InvalidQueueCapacity);
         }
 
+        let path = path.as_ref().to_owned();
         let mut file = OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(path)
+            .open(&path)
             .await?;
         scan_and_repair_tail(&mut file, |_, _| Ok(())).await?;
+        let shared = Arc::new(AofSharedState {
+            rewriting: AtomicBool::new(false),
+            file_size_bytes: AtomicU64::new(file.metadata().await?.len()),
+            has_last_rewrite: AtomicBool::new(false),
+            last_rewrite_duration_ms: AtomicU64::new(0),
+            rewrite_base_keys: ParkingMutex::new(HashSet::new()),
+            rewrite_capture_lock: Mutex::new(()),
+        });
         let (sender, receiver) = mpsc::channel(queue_capacity);
-        let writer_task = tokio::spawn(run_writer(file, receiver, policy));
+        let writer_task = tokio::spawn(run_writer(
+            file,
+            receiver,
+            policy,
+            Arc::clone(&shared),
+            path.clone(),
+        ));
 
-        Ok((AofWriterHandle { sender, policy }, writer_task))
+        Ok((
+            AofWriterHandle {
+                sender,
+                policy,
+                path: Arc::new(path),
+                shared,
+            },
+            writer_task,
+        ))
     }
 }
 
 #[derive(Clone)]
 pub struct AofWriterHandle {
-    sender: mpsc::Sender<AppendRequest>,
+    sender: mpsc::Sender<WriterRequest>,
     policy: AppendFsync,
+    path: Arc<PathBuf>,
+    shared: Arc<AofSharedState>,
 }
 
 impl AofWriterHandle {
+    pub fn rewrite_status(&self) -> AofRewriteStatus {
+        self.shared.status()
+    }
+
     pub async fn append(&self, frame: &Frame) -> Result<(), AofError> {
         let mut encoded = BytesMut::new();
         frame.encode(&mut encoded);
@@ -86,10 +210,10 @@ impl AofWriterHandle {
         };
 
         self.sender
-            .send(AppendRequest {
+            .send(WriterRequest::Append(AppendRequest {
                 bytes: encoded.freeze(),
                 acknowledgement,
-            })
+            }))
             .await
             .map_err(|_| AofError::WriterClosed)?;
 
@@ -103,6 +227,169 @@ impl AofWriterHandle {
             Ok(())
         }
     }
+
+    pub async fn capture_rewrite_base(
+        &self,
+        database: &ShardedDb,
+        keys: &[Bytes],
+    ) -> Result<(), AofError> {
+        if !self.shared.rewriting.load(Ordering::Acquire) || keys.is_empty() {
+            return Ok(());
+        }
+
+        let _capture_guard = self.shared.rewrite_capture_lock.lock().await;
+        if !self.shared.rewriting.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
+        let new_keys = {
+            let captured_keys = self.shared.rewrite_base_keys.lock();
+            keys.iter()
+                .filter(|key| !captured_keys.contains(*key))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        if new_keys.is_empty() {
+            return Ok(());
+        }
+
+        let entries = new_keys
+            .iter()
+            .map(|key| {
+                let frames = match database.aof_snapshot_key(key) {
+                    Some(entry) => {
+                        let mut frames = vec![command_frame(&[
+                            Bytes::from_static(b"DEL"),
+                            key.clone(),
+                        ])];
+                        frames.extend(snapshot_commands(entry));
+                        frames
+                    }
+                    None => vec![command_frame(&[
+                        Bytes::from_static(b"DEL"),
+                        key.clone(),
+                    ])],
+                };
+                let encoded_frames = frames
+                    .into_iter()
+                    .map(|frame| {
+                        let mut encoded = BytesMut::new();
+                        frame.encode(&mut encoded);
+                        encoded.freeze()
+                    })
+                    .collect();
+                (key.clone(), encoded_frames)
+            })
+            .collect();
+        let (acknowledgement, acknowledgement_rx) = oneshot::channel();
+        self.sender
+            .send(WriterRequest::CaptureRewriteBase {
+                entries,
+                acknowledgement,
+            })
+            .await
+            .map_err(|_| AofError::WriterClosed)?;
+        match acknowledgement_rx.await {
+            Ok(Ok(())) => {
+                if self.shared.rewriting.load(Ordering::Acquire) {
+                    let mut captured_keys = self.shared.rewrite_base_keys.lock();
+                    captured_keys.extend(new_keys);
+                }
+                Ok(())
+            }
+            Ok(Err(error)) => Err(AofError::WriterFailure(error)),
+            Err(_) => Err(AofError::WriterStopped),
+        }
+    }
+
+    pub async fn start_rewrite(
+        &self,
+        database: Arc<ShardedDb>,
+        write_order: Arc<Mutex<()>>,
+    ) -> Result<(), AofError> {
+        let writer = self.clone();
+        let (acknowledgement, acknowledgement_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            match writer.begin_rewrite().await {
+                Ok(()) => {
+                    let _ = acknowledgement.send(Ok(()));
+                    writer
+                        .rewrite_snapshot_and_finish(database, write_order)
+                        .await;
+                }
+                Err(error) => {
+                    let _ = acknowledgement.send(Err(error));
+                }
+            }
+        });
+        acknowledgement_rx
+            .await
+            .map_err(|_| AofError::WriterStopped)?
+    }
+
+    async fn begin_rewrite(&self) -> Result<(), AofError> {
+        let (acknowledgement, acknowledgement_rx) = oneshot::channel();
+        self.sender
+            .send(WriterRequest::BeginRewrite { acknowledgement })
+            .await
+            .map_err(|_| AofError::WriterClosed)?;
+        match acknowledgement_rx.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) if error == "rewrite already in progress" => {
+                Err(AofError::RewriteAlreadyInProgress)
+            }
+            Ok(Err(error)) => Err(AofError::WriterFailure(error)),
+            Err(_) => Err(AofError::WriterStopped),
+        }
+    }
+
+    async fn rewrite_snapshot_and_finish(
+        &self,
+        database: Arc<ShardedDb>,
+        write_order: Arc<Mutex<()>>,
+    ) {
+        match write_rewrite_snapshot(&database, &self.path).await {
+            Ok(temporary_path) => {
+                let _write_barrier: OwnedMutexGuard<()> = write_order.lock_owned().await;
+                if self.finish_rewrite(temporary_path.clone()).await.is_err() {
+                    let _ = tokio::fs::remove_file(temporary_path).await;
+                    let _ = self.abort_rewrite().await;
+                }
+            }
+            Err(_) => {
+                let _ = tokio::fs::remove_file(rewrite_temp_path(&self.path)).await;
+                let _ = self.abort_rewrite().await;
+            }
+        }
+    }
+
+    async fn finish_rewrite(&self, temporary_path: PathBuf) -> Result<(), AofError> {
+        let (acknowledgement, acknowledgement_rx) = oneshot::channel();
+        self.sender
+            .send(WriterRequest::FinishRewrite {
+                temporary_path,
+                acknowledgement,
+            })
+            .await
+            .map_err(|_| AofError::WriterClosed)?;
+        match acknowledgement_rx.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(AofError::RewriteFailed(error)),
+            Err(_) => Err(AofError::WriterStopped),
+        }
+    }
+
+    async fn abort_rewrite(&self) -> Result<(), AofError> {
+        let (acknowledgement, acknowledgement_rx) = oneshot::channel();
+        self.sender
+            .send(WriterRequest::AbortRewrite { acknowledgement })
+            .await
+            .map_err(|_| AofError::WriterClosed)?;
+        acknowledgement_rx
+            .await
+            .map_err(|_| AofError::WriterStopped)?
+            .map_err(AofError::WriterFailure)
+    }
 }
 
 struct AppendRequest {
@@ -110,17 +397,42 @@ struct AppendRequest {
     acknowledgement: Option<oneshot::Sender<Result<(), String>>>,
 }
 
+enum WriterRequest {
+    Append(AppendRequest),
+    BeginRewrite {
+        acknowledgement: oneshot::Sender<Result<(), String>>,
+    },
+    CaptureRewriteBase {
+        entries: Vec<(Bytes, Vec<bytes::Bytes>)>,
+        acknowledgement: oneshot::Sender<Result<(), String>>,
+    },
+    FinishRewrite {
+        temporary_path: PathBuf,
+        acknowledgement: oneshot::Sender<Result<(), String>>,
+    },
+    AbortRewrite {
+        acknowledgement: oneshot::Sender<Result<(), String>>,
+    },
+}
+
 async fn run_writer(
     mut file: File,
-    mut receiver: mpsc::Receiver<AppendRequest>,
+    mut receiver: mpsc::Receiver<WriterRequest>,
     policy: AppendFsync,
+    shared: Arc<AofSharedState>,
+    path: PathBuf,
 ) -> Result<(), AofError> {
     let mut sync_interval = time::interval(SYNC_INTERVAL);
     sync_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut pending = Vec::new();
+    let mut rewrite_buffer: Option<Vec<bytes::Bytes>> = None;
+    let mut rewrite_lifecycle = RewriteLifecycleGuard::new(Arc::clone(&shared));
+    let mut pending_control = None;
 
     loop {
-        let request = if policy == AppendFsync::EverySecond {
+        let request = if let Some(request) = pending_control.take() {
+            Some(request)
+        } else if policy == AppendFsync::EverySecond {
             tokio::select! {
                 request = receiver.recv() => request,
                 _ = sync_interval.tick() => {
@@ -136,42 +448,141 @@ async fn run_writer(
             break;
         };
 
-        pending.push(request);
-        while let Ok(request) = receiver.try_recv() {
-            pending.push(request);
-        }
+        match request {
+            WriterRequest::Append(request) => {
+                pending.push(request);
+                loop {
+                    match receiver.try_recv() {
+                        Ok(WriterRequest::Append(request)) => pending.push(request),
+                        Ok(control) => {
+                            pending_control = Some(control);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
 
-        let mut batch = BytesMut::new();
-        for request in &pending {
-            batch.extend_from_slice(&request.bytes);
-        }
+                let mut batch = BytesMut::new();
+                for request in &pending {
+                    batch.extend_from_slice(&request.bytes);
+                }
 
-        let write_result = async {
-            file.write_all(&batch).await?;
-            file.flush().await?;
-            if policy == AppendFsync::Always {
-                file.sync_data().await?;
-            }
-            Ok::<(), io::Error>(())
-        }
-        .await;
+                let write_result = async {
+                    file.write_all(&batch).await?;
+                    file.flush().await?;
+                    if policy == AppendFsync::Always {
+                        file.sync_data().await?;
+                    }
+                    Ok::<(), io::Error>(())
+                }
+                .await;
 
-        match write_result {
-            Ok(()) => {
-                for request in pending.drain(..) {
-                    if let Some(acknowledgement) = request.acknowledgement {
-                        let _ = acknowledgement.send(Ok(()));
+                match write_result {
+                    Ok(()) => {
+                        let batch_size = u64::try_from(batch.len()).unwrap_or(u64::MAX);
+                        let _ = shared.file_size_bytes.fetch_update(
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                            |size| Some(size.saturating_add(batch_size)),
+                        );
+                        if let Some(buffer) = &mut rewrite_buffer {
+                            buffer.extend(pending.iter().map(|request| request.bytes.clone()));
+                        }
+                        for request in pending.drain(..) {
+                            if let Some(acknowledgement) = request.acknowledgement {
+                                let _ = acknowledgement.send(Ok(()));
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let message = error.to_string();
+                        for request in pending.drain(..) {
+                            if let Some(acknowledgement) = request.acknowledgement {
+                                let _ = acknowledgement.send(Err(message.clone()));
+                            }
+                        }
+                        return Err(AofError::Io(error));
                     }
                 }
             }
-            Err(error) => {
-                let message = error.to_string();
-                for request in pending.drain(..) {
-                    if let Some(acknowledgement) = request.acknowledgement {
-                        let _ = acknowledgement.send(Err(message.clone()));
+            WriterRequest::BeginRewrite { acknowledgement } => {
+                if rewrite_buffer.is_some() {
+                    let _ = acknowledgement.send(Err("rewrite already in progress".to_owned()));
+                } else {
+                    rewrite_buffer = Some(Vec::new());
+                    rewrite_lifecycle.begin();
+                    let _ = acknowledgement.send(Ok(()));
+                }
+            }
+            WriterRequest::CaptureRewriteBase {
+                entries,
+                acknowledgement,
+            } => {
+                if let Some(buffer) = &mut rewrite_buffer {
+                    for (_key, frames) in entries {
+                        buffer.extend(frames);
                     }
                 }
-                return Err(AofError::Io(error));
+                let _ = acknowledgement.send(Ok(()));
+            }
+            WriterRequest::FinishRewrite {
+                temporary_path,
+                acknowledgement,
+            } => {
+                let Some(buffer) = rewrite_buffer.as_ref() else {
+                    let _ = acknowledgement.send(Err("rewrite is not active".to_owned()));
+                    continue;
+                };
+                let finish_result = async {
+                    let mut temporary_file = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .append(true)
+                        .open(&temporary_path)
+                        .await?;
+                    append_rewrite_buffer(&mut temporary_file, buffer).await?;
+                    temporary_file.flush().await?;
+                    temporary_file.sync_all().await?;
+                    let file_size = temporary_file.metadata().await?.len();
+                    let rename_path = temporary_path.clone();
+                    let destination_path = path.clone();
+                    let rename_outcome = tokio::task::spawn_blocking(move || {
+                        rename_aof_and_sync_parent(&rename_path, &destination_path)
+                    })
+                    .await
+                    .map_err(|error| io::Error::other(error.to_string()))??;
+                    Ok::<(File, u64, AofRenameOutcome), io::Error>((
+                        temporary_file,
+                        file_size,
+                        rename_outcome,
+                    ))
+                }
+                .await;
+
+                match finish_result {
+                    Ok((replacement_file, file_size, rename_outcome)) => {
+                        // The path already points to the replacement, so keep its handle even
+                        // when the parent-directory sync reports an error.
+                        file = replacement_file;
+                        shared.file_size_bytes.store(file_size, Ordering::Relaxed);
+                        rewrite_buffer = None;
+                        rewrite_lifecycle.finish();
+                        let result = rename_outcome
+                            .parent_sync_error
+                            .map_or(Ok(()), |error| Err(error.to_string()));
+                        let _ = acknowledgement.send(result);
+                    }
+                    Err(error) => {
+                        rewrite_buffer = None;
+                        rewrite_lifecycle.finish();
+                        let _ = acknowledgement.send(Err(error.to_string()));
+                    }
+                }
+            }
+            WriterRequest::AbortRewrite { acknowledgement } => {
+                rewrite_buffer = None;
+                rewrite_lifecycle.finish();
+                let _ = acknowledgement.send(Ok(()));
             }
         }
     }
@@ -181,6 +592,182 @@ async fn run_writer(
         file.sync_data().await?;
     }
     Ok(())
+}
+
+fn rename_aof_and_sync_parent(
+    temporary_path: &Path,
+    destination_path: &Path,
+) -> io::Result<AofRenameOutcome> {
+    std::fs::rename(temporary_path, destination_path)?;
+
+    #[cfg(unix)]
+    let parent_sync_error = sync_parent_directory(destination_path).err();
+    #[cfg(not(unix))]
+    let parent_sync_error = None;
+
+    Ok(AofRenameOutcome { parent_sync_error })
+}
+
+#[cfg(unix)]
+fn sync_parent_directory(path: &Path) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::File::open(parent)?.sync_all()
+}
+
+async fn write_rewrite_snapshot(
+    database: &ShardedDb,
+    path: &Path,
+) -> Result<PathBuf, AofError> {
+    let temporary_path = rewrite_temp_path(path);
+    match tokio::fs::remove_file(&temporary_path).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(AofError::Io(error)),
+    }
+    let temporary_file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&temporary_path)
+        .await?;
+    let mut temporary_file =
+        BufWriter::with_capacity(REWRITE_IO_BUFFER_CAPACITY, temporary_file);
+    let mut encoded = BytesMut::with_capacity(DEFAULT_BUFFER_CAPACITY);
+
+    for shard_index in 0..database.shard_count() {
+        let Some(entries) = database.aof_snapshot_shard(shard_index) else {
+            continue;
+        };
+        for entry in entries {
+            for frame in snapshot_commands(entry) {
+                encoded.clear();
+                frame.encode(&mut encoded);
+                temporary_file.write_all(&encoded).await?;
+                if encoded.capacity() > REWRITE_IO_BUFFER_CAPACITY {
+                    encoded = BytesMut::with_capacity(DEFAULT_BUFFER_CAPACITY);
+                }
+            }
+        }
+    }
+
+    temporary_file.flush().await?;
+    temporary_file.get_ref().sync_all().await?;
+    Ok(temporary_path)
+}
+
+async fn append_rewrite_buffer(file: &mut File, frames: &[Bytes]) -> io::Result<()> {
+    let mut batch = BytesMut::with_capacity(REWRITE_IO_BUFFER_CAPACITY);
+    for frame in frames {
+        if frame.len() > REWRITE_IO_BUFFER_CAPACITY {
+            if !batch.is_empty() {
+                file.write_all(&batch).await?;
+                batch.clear();
+            }
+            file.write_all(frame).await?;
+            continue;
+        }
+
+        if batch.len().saturating_add(frame.len()) > REWRITE_IO_BUFFER_CAPACITY {
+            file.write_all(&batch).await?;
+            batch.clear();
+        }
+        batch.extend_from_slice(frame);
+    }
+
+    if !batch.is_empty() {
+        file.write_all(&batch).await?;
+    }
+    Ok(())
+}
+
+fn rewrite_temp_path(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_default();
+    name.push(".rewrite.tmp");
+    path.with_file_name(name)
+}
+
+fn snapshot_commands(entry: AofSnapshotEntry) -> Vec<Frame> {
+    let mut commands = Vec::new();
+    let key = entry.key;
+    match entry.value {
+        DataValue::String(value) => {
+            commands.push(command_frame(&[
+                Bytes::from_static(b"SET"),
+                key.clone(),
+                value,
+            ]));
+        }
+        DataValue::Hash(fields) => {
+            let mut arguments = vec![Bytes::from_static(b"HSET"), key.clone()];
+            for (field, value) in fields {
+                arguments.push(field);
+                arguments.push(value);
+            }
+            commands.push(command_frame(&arguments));
+        }
+        DataValue::List(values) => {
+            let mut arguments = vec![Bytes::from_static(b"RPUSH"), key.clone()];
+            arguments.extend(values);
+            commands.push(command_frame(&arguments));
+        }
+        DataValue::Set(values) => {
+            let mut arguments = vec![Bytes::from_static(b"SADD"), key.clone()];
+            arguments.extend(values);
+            commands.push(command_frame(&arguments));
+        }
+        DataValue::Stream(stream) => {
+            if stream.entries.is_empty() {
+                commands.push(command_frame(&[
+                    Bytes::from_static(b"XADD"),
+                    key.clone(),
+                    Bytes::from_static(b"MAXLEN"),
+                    Bytes::from_static(b"="),
+                    Bytes::from_static(b"0"),
+                    Bytes::from(stream.last_id.to_string()),
+                    Bytes::from_static(b"__rudis_rewrite__"),
+                    Bytes::new(),
+                ]));
+            } else {
+                for (id, fields) in stream.entries {
+                    let mut arguments = vec![
+                        Bytes::from_static(b"XADD"),
+                        key.clone(),
+                        Bytes::from(id.to_string()),
+                    ];
+                    for (field, value) in fields {
+                        arguments.push(field);
+                        arguments.push(value);
+                    }
+                    commands.push(command_frame(&arguments));
+                }
+            }
+        }
+    }
+    if let Some(deadline) = entry.expires_at_unix_ms {
+        commands.push(command_frame(&[
+            Bytes::from_static(b"PEXPIREAT"),
+            key,
+            Bytes::from(deadline.to_string()),
+        ]));
+    }
+    commands
+}
+
+fn command_frame(arguments: &[Bytes]) -> Frame {
+    Frame::Array(Some(
+        arguments
+            .iter()
+            .cloned()
+            .map(|argument| Frame::BulkString(Some(argument)))
+            .collect(),
+    ))
 }
 
 pub async fn replay(
@@ -241,11 +828,17 @@ async fn scan_and_repair_tail(
 #[cfg(test)]
 mod tests {
     use super::{replay, AofError, AofWriter, AppendFsync};
+    use crate::{
+        cmd::Dispatcher,
+        storage::ShardedDb,
+        CommandExecutor,
+    };
     use crate::protocol::{Frame, ProtocolError};
     use bytes::{Bytes, BytesMut};
     use std::{
         path::PathBuf,
         sync::atomic::{AtomicU64, Ordering},
+        sync::Arc,
     };
     use tokio::fs;
 
@@ -326,6 +919,153 @@ mod tests {
             assert_eq!(replayed, 1);
             fs::remove_file(path).await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn aof_persists_evicted_keys_as_delete_commands() {
+        let path = temporary_path("eviction");
+        let database = Arc::new(ShardedDb::with_maxmemory(1, Some(100)).unwrap());
+        let (writer, task) = AofWriter::start(&path, AppendFsync::No, 8)
+            .await
+            .unwrap();
+        let dispatcher = Dispatcher::with_aof(Arc::clone(&database), writer.clone());
+
+        for (key, value) in [(b"a".as_slice(), b"1".as_slice()), (b"b", b"2")] {
+            assert_eq!(
+                dispatcher
+                    .execute(command(b"SET", key, value))
+                    .await,
+                Frame::SimpleString(Bytes::from_static(b"OK"))
+            );
+        }
+
+        drop(dispatcher);
+        drop(writer);
+        task.await.unwrap().unwrap();
+
+        let mut replayed = Vec::new();
+        replay(&path, |frame| {
+            replayed.push(frame);
+            Frame::SimpleString(Bytes::from_static(b"OK"))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            replayed,
+            vec![
+                command(b"SET", b"a", b"1"),
+                command(b"SET", b"b", b"2"),
+                Frame::Array(Some(vec![
+                    Frame::BulkString(Some(Bytes::from_static(b"DEL"))),
+                    Frame::BulkString(Some(Bytes::from_static(b"a"))),
+                ])),
+            ]
+        );
+        fs::remove_file(path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn canceled_rewrite_base_capture_does_not_poison_later_captures() {
+        let path = temporary_path("cancelled-base-capture");
+        let (writer, task) = AofWriter::start(&path, AppendFsync::No, 8)
+            .await
+            .unwrap();
+        let database = Arc::new(ShardedDb::new(1).unwrap());
+        let key = Bytes::from_static(b"captured-key");
+        database
+            .set_value_with_ttl(
+                key.clone(),
+                crate::storage::DataValue::String(Bytes::from_static(b"value")),
+                None,
+            )
+            .unwrap();
+        writer.begin_rewrite().await.unwrap();
+
+        let capture_guard = writer.shared.rewrite_capture_lock.lock().await;
+        let capture_writer = writer.clone();
+        let capture_database = Arc::clone(&database);
+        let capture_key = key.clone();
+        let mut capture_task = tokio::spawn(async move {
+            capture_writer
+                .capture_rewrite_base(&capture_database, &[capture_key])
+                .await
+        });
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            &mut capture_task,
+        )
+        .await
+        .is_err());
+        capture_task.abort();
+        assert!(capture_task.await.unwrap_err().is_cancelled());
+        drop(capture_guard);
+
+        writer
+            .capture_rewrite_base(&database, std::slice::from_ref(&key))
+            .await
+            .unwrap();
+        assert!(writer.shared.rewrite_base_keys.lock().contains(&key));
+        writer.abort_rewrite().await.unwrap();
+        drop(writer);
+        task.await.unwrap().unwrap();
+        fs::remove_file(path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn canceled_rewrite_start_waiter_leaves_background_rewrite_to_finish() {
+        let path = temporary_path("cancelled-rewrite-start");
+        let (writer, task) = AofWriter::start(&path, AppendFsync::No, 8)
+            .await
+            .unwrap();
+        let database = Arc::new(ShardedDb::new(1).unwrap());
+        let key = Bytes::from_static(b"rewrite-key");
+        let value = Bytes::from_static(b"rewrite-value");
+        database
+            .set_value_with_ttl(
+                key.clone(),
+                crate::storage::DataValue::String(value.clone()),
+                None,
+            )
+            .unwrap();
+        let write_order = Arc::new(tokio::sync::Mutex::new(()));
+        let mut start = Box::pin(writer.start_rewrite(Arc::clone(&database), write_order));
+        let first_poll_pending = std::future::poll_fn(|context| {
+            match std::future::Future::poll(start.as_mut(), context) {
+                std::task::Poll::Pending => std::task::Poll::Ready(true),
+                std::task::Poll::Ready(_) => std::task::Poll::Ready(false),
+            }
+        })
+        .await;
+        assert!(first_poll_pending);
+        drop(start);
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while writer.rewrite_status().last_rewrite_duration_ms.is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("detached AOF rewrite should finish after its waiter is canceled");
+        assert!(!writer.rewrite_status().rewriting);
+
+        drop(writer);
+        task.await.unwrap().unwrap();
+
+        let restored_database = Arc::new(ShardedDb::new(1).unwrap());
+        let restored_dispatcher = Dispatcher::new(Arc::clone(&restored_database));
+        assert_eq!(
+            replay(&path, |request| restored_dispatcher.execute_sync(request))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            restored_database
+                .key_snapshot(&key)
+                .map(|snapshot| snapshot.value),
+            Some(crate::storage::DataValue::String(value))
+        );
+        fs::remove_file(path).await.unwrap();
     }
 
     #[tokio::test]

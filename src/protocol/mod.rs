@@ -26,7 +26,18 @@ impl Frame {
             }
             Self::Error(value) => {
                 dst.put_u8(b'-');
-                dst.extend_from_slice(value);
+                // Error text may include an invalid command or argument supplied by
+                // the peer. Keep it on one RESP line so it cannot inject replies.
+                let mut remaining = value.as_ref();
+                while let Some(index) = remaining
+                    .iter()
+                    .position(|byte| *byte == b'\r' || *byte == b'\n')
+                {
+                    dst.extend_from_slice(&remaining[..index]);
+                    dst.put_u8(b' ');
+                    remaining = &remaining[index + 1..];
+                }
+                dst.extend_from_slice(remaining);
                 dst.extend_from_slice(b"\r\n");
             }
             Self::Integer(value) => {
@@ -781,5 +792,85 @@ mod tests {
         frame.encode(&mut encoded);
         assert_eq!(Parser::parse(&mut encoded).unwrap(), Some(frame));
         assert!(encoded.is_empty());
+    }
+
+    #[test]
+    fn fragmented_empty_and_binary_bulk_commands_preserve_pipeline_boundaries() {
+        let commands = vec![
+            Frame::Array(Some(vec![
+                Frame::BulkString(Some(Bytes::from_static(b"SET"))),
+                Frame::BulkString(Some(Bytes::new())),
+                Frame::BulkString(Some(Bytes::new())),
+            ])),
+            Frame::Array(Some(vec![
+                Frame::BulkString(Some(Bytes::from_static(b"SET"))),
+                Frame::BulkString(Some(Bytes::from_static(b"key\r\n\0tail"))),
+                Frame::BulkString(Some(Bytes::from_static(b"\0\r\n$4\r\nPING\r\n"))),
+            ])),
+        ];
+        let mut encoded = BytesMut::new();
+        for command in &commands {
+            command.encode(&mut encoded);
+        }
+        assert_eq!(parse_all(encoded.clone()), commands);
+
+        let mut decoder = Decoder::with_capacity(4);
+        let mut decoded = Vec::new();
+        for chunk in encoded.chunks(1) {
+            decoder.buffer_mut().extend_from_slice(chunk);
+            while let Some(frame) = decoder.decode().unwrap() {
+                decoded.push(frame);
+            }
+        }
+        assert_eq!(decoded, commands);
+        assert!(decoder.buffer_mut().is_empty());
+    }
+
+    #[test]
+    fn oversized_headers_are_rejected_before_a_payload_is_received() {
+        for (encoded, expected) in [
+            (
+                format!("${}\r\n", super::MAX_BULK_LEN + 1),
+                ProtocolError::BulkTooLarge,
+            ),
+            (
+                format!("*{}\r\n", super::MAX_ARRAY_LEN + 1),
+                ProtocolError::ArrayTooLarge,
+            ),
+            (
+                format!("+{}\r\n", "x".repeat(super::MAX_LINE_LEN + 1)),
+                ProtocolError::LineTooLong,
+            ),
+        ] {
+            let mut input = BytesMut::from(encoded.as_bytes());
+            assert_eq!(Parser::parse(&mut input).unwrap_err(), expected);
+            assert_eq!(input.as_ref(), encoded.as_bytes());
+
+            let mut decoder = Decoder::with_capacity(encoded.len());
+            decoder.buffer_mut().extend_from_slice(encoded.as_bytes());
+            assert_eq!(decoder.decode().unwrap_err(), expected);
+            assert_eq!(decoder.buffer_mut().as_ref(), encoded.as_bytes());
+        }
+    }
+
+    #[test]
+    fn error_text_cannot_inject_additional_resp_reply_lines() {
+        let mut encoded = BytesMut::new();
+        let error = Frame::Error(Bytes::from_static(b"ERR bad\r\n+INJECTED\r\n\0tail"));
+        error.encode(&mut encoded);
+        Frame::SimpleString(Bytes::from_static(b"PONG")).encode(&mut encoded);
+        let expected = vec![
+            Frame::Error(Bytes::from_static(b"ERR bad  +INJECTED  \0tail")),
+            Frame::SimpleString(Bytes::from_static(b"PONG")),
+        ];
+        assert_eq!(parse_all(encoded.clone()), expected);
+
+        let mut decoder = Decoder::with_capacity(encoded.len());
+        decoder.buffer_mut().extend_from_slice(&encoded);
+        let mut decoded = Vec::new();
+        while let Some(frame) = decoder.decode().unwrap() {
+            decoded.push(frame);
+        }
+        assert_eq!(decoded, expected);
     }
 }

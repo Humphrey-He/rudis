@@ -68,6 +68,8 @@ jobs:
         env:
           RUDIS_BIN: ${{ github.workspace }}/target/release/rudis
         run: go test -count=1 -v ./...
+      - name: Run real-client command compatibility matrix
+        run: python tests/client_compat/run.py --binary target/release/rudis
 
   benchmark-smoke:
     name: benchmark-smoke

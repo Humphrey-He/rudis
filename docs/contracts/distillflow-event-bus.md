@@ -67,6 +67,8 @@ Entry ID 是事件在 Stream 中的唯一游标。字段值按 UTF-8 文本编�
 
 启用 AOF 时，`XADD *` 先生成 Entry ID，再将带具体 ID 的命令写入 AOF。重放后 Entry ID 与写入前一致。AOF 的耐久确认遵循配置的 `appendfsync` 策略，`always` 会在成功响应前等待写入确认。AOF 可提供本机重启后的恢复，不提供副本或跨节点高可用。
 
+当前开发线实现 `BGREWRITEAOF`，在后台逐分片导出有效键，并把重写期间的并发修改作为写前 key 基线和有序增量追加到临时 RESP 文件。Stream 使用具体 Entry ID，因此重放不会重新生成 ID。临时文件 fsync 后在统一写入屏障下原子替换 AOF。`/api/overview` 暴露 AOF 开启状态、文件大小、重写状态和上次重写耗时。此功能尚待当前分支云端集成门禁确认，已发布的 2.0.0 不包含该实现。
+
 ## 交付边界
 
 接入前应在目标部署版本上验证连接握手、实际使用的命令参数组合、AOF 策略和 Stream 保留长度。该契约不代表完整 Redis 兼容，也不承诺 Redis Cluster、复制、故障切换、RESP3 或消费者组语义。

@@ -104,8 +104,25 @@ fn router(state: AdminState) -> Router {
         .with_state(state)
 }
 
-async fn get_overview() -> Json<crate::BuildInfo> {
-    Json(crate::BUILD_INFO)
+#[derive(Serialize)]
+struct OverviewResponse {
+    #[serde(flatten)]
+    build: crate::BuildInfo,
+    aof_enabled: bool,
+    aof_file_size_bytes: u64,
+    aof_rewriting: bool,
+    last_aof_rewrite_duration_ms: Option<u64>,
+}
+
+async fn get_overview(State(state): State<AdminState>) -> Json<OverviewResponse> {
+    let aof = state.dispatcher.aof_rewrite_status();
+    Json(OverviewResponse {
+        build: crate::BUILD_INFO,
+        aof_enabled: aof.enabled,
+        aof_file_size_bytes: aof.file_size_bytes,
+        aof_rewriting: aof.rewriting,
+        last_aof_rewrite_duration_ms: aof.last_rewrite_duration_ms,
+    })
 }
 
 async fn wait_for_shutdown(mut shutdown: watch::Receiver<bool>) {
@@ -828,19 +845,28 @@ impl IntoResponse for ApiError {
 mod tests {
     use super::{
         admin_edit_commands, collect_key_page, format_frame, key_record, parse_data_value,
-        tokenize_command, validate_admin_addr, StatusCode,
+        tokenize_command, validate_admin_addr, AdminState, StatusCode,
     };
+    use crate::cmd::Dispatcher;
+    use crate::metrics::MetricsRegistry;
     use crate::protocol::Frame;
     use crate::storage::{DataValue, KeyScanPage, KeySnapshot, ShardedDb, StreamData, StreamId};
     use bytes::Bytes;
     use serde_json::json;
     use std::collections::{BTreeMap, HashSet};
     use std::net::SocketAddr;
+    use std::sync::Arc;
 
     #[tokio::test]
-    async fn overview_exposes_the_compiled_build_info_without_state() {
-        let response = super::get_overview().await;
-        assert_eq!(response.0, crate::BUILD_INFO);
+    async fn overview_exposes_build_info_and_aof_state() {
+        let database = Arc::new(ShardedDb::new(64).unwrap());
+        let metrics = Arc::new(MetricsRegistry::new(64));
+        let dispatcher = Arc::new(Dispatcher::with_metrics(
+            Arc::clone(&database),
+            Arc::clone(&metrics),
+        ));
+        let state = AdminState::new(database, dispatcher, metrics, false);
+        let response = super::get_overview(super::State(state)).await;
         assert_eq!(
             serde_json::to_value(response.0).unwrap(),
             json!({
@@ -851,6 +877,10 @@ mod tests {
                 "build_time": crate::BUILD_INFO.build_time,
                 "profile": crate::BUILD_INFO.profile,
                 "target": crate::BUILD_INFO.target,
+                "aof_enabled": false,
+                "aof_file_size_bytes": 0,
+                "aof_rewriting": false,
+                "last_aof_rewrite_duration_ms": null,
             })
         );
     }

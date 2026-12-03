@@ -1,5 +1,5 @@
 use crate::metrics::MetricsRegistry;
-use crate::persistence::AofWriterHandle;
+use crate::persistence::{AofRewriteStatus, AofWriterHandle};
 use crate::protocol::Frame;
 use crate::storage::{
     ExpirationError, IncrementError, SetCondition, ShardedDb, StorageError, StreamAddId,
@@ -11,7 +11,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 pub struct Dispatcher {
@@ -59,12 +59,20 @@ impl Dispatcher {
         aof: AofWriterHandle,
         metrics: Arc<MetricsRegistry>,
     ) -> Self {
+        database.enable_aof_eviction_tracking();
         Self {
             database,
             metrics,
             aof: Some(aof),
             write_order: Arc::new(Mutex::new(())),
         }
+    }
+
+    pub fn aof_rewrite_status(&self) -> AofRewriteStatus {
+        self.aof
+            .as_ref()
+            .map(AofWriterHandle::rewrite_status)
+            .unwrap_or_default()
     }
 
     pub fn execute_sync(&self, request: Frame) -> Frame {
@@ -254,6 +262,25 @@ impl Dispatcher {
         if command_bytes.eq_ignore_ascii_case(b"INFO") {
             return self.info(&arguments);
         }
+        if command_bytes.eq_ignore_ascii_case(b"BGREWRITEAOF") {
+            return if self.aof.is_some() {
+                error("ERR BGREWRITEAOF requires asynchronous execution")
+            } else {
+                error("ERR AOF is disabled")
+            };
+        }
+        if command_bytes.eq_ignore_ascii_case(b"PEXPIRE") {
+            return self.relative_expire(&arguments, false);
+        }
+        if command_bytes.eq_ignore_ascii_case(b"PERSIST") {
+            return self.persist(&arguments);
+        }
+        if command_bytes.eq_ignore_ascii_case(b"KEYS") {
+            return self.keys(&arguments);
+        }
+        if command_bytes.eq_ignore_ascii_case(b"SCAN") {
+            return self.scan(&arguments);
+        }
 
         let command = String::from_utf8_lossy(command_bytes);
         error(&format!("ERR unknown command '{command}'"))
@@ -281,7 +308,7 @@ impl Dispatcher {
         let Some(database) = frame_bytes(database) else {
             return error("ERR value is not an integer or out of range");
         };
-        match parse_nonnegative_integer(database) {
+        match parse_integer(database) {
             Ok(0) => simple_string(b"OK"),
             Ok(_) => error("ERR DB index is out of range"),
             Err(()) => error("ERR value is not an integer or out of range"),
@@ -377,14 +404,13 @@ impl Dispatcher {
                 let Some(amount) = frame_bytes(&arguments[index + 1]) else {
                     return error("ERR value is not an integer or out of range");
                 };
-                let parsed_amount = if option.eq_ignore_ascii_case(b"PXAT") {
-                    parse_nonnegative_integer(amount)
-                } else {
-                    parse_positive_integer(amount)
+                let Ok(amount) = parse_integer(amount) else {
+                    return error("ERR value is not an integer or out of range");
                 };
-                let Ok(amount) = parsed_amount else {
+                if amount <= 0 {
                     return error("ERR invalid expire time in 'set' command");
-                };
+                }
+                let amount = amount as u64;
                 if option.eq_ignore_ascii_case(b"PXAT") {
                     absolute_expiration = Some(amount);
                 } else if option.eq_ignore_ascii_case(b"EX") {
@@ -448,31 +474,38 @@ impl Dispatcher {
     }
 
     fn expire(&self, arguments: &[Frame]) -> Frame {
-        let [_, key, seconds] = arguments else {
-            return wrong_arity("expire");
+        self.relative_expire(arguments, true)
+    }
+
+    fn relative_expire(&self, arguments: &[Frame], seconds: bool) -> Frame {
+        let command = if seconds { "expire" } else { "pexpire" };
+        let [_, key, amount] = arguments else {
+            return wrong_arity(command);
         };
         let Some(key) = frame_bytes(key) else {
             return error("ERR invalid argument type");
         };
-        let Some(seconds) = frame_bytes(seconds) else {
+        let Some(amount) = frame_bytes(amount) else {
             return error("ERR value is not an integer or out of range");
         };
-        let Ok(seconds) = parse_integer(seconds) else {
+        let Ok(amount) = parse_integer(amount) else {
             return error("ERR value is not an integer or out of range");
         };
 
-        if seconds <= 0 {
+        if amount <= 0 {
             return integer(usize::from(
                 self.database.delete_many(std::slice::from_ref(key)) > 0,
             ));
         }
-        match self
-            .database
-            .expire_after(key, Duration::from_secs(seconds as u64))
-        {
+        let duration = if seconds {
+            Duration::from_secs(amount as u64)
+        } else {
+            Duration::from_millis(amount as u64)
+        };
+        match self.database.expire_after(key, duration) {
             Ok(expired) => integer(usize::from(expired)),
             Err(ExpirationError::OutOfRange) => {
-                error("ERR invalid expire time in 'expire' command")
+                error(&format!("ERR invalid expire time in '{command}' command"))
             }
         }
     }
@@ -487,11 +520,17 @@ impl Dispatcher {
         let Some(timestamp) = frame_bytes(timestamp) else {
             return error("ERR value is not an integer or out of range");
         };
-        let Ok(timestamp) = parse_nonnegative_integer(timestamp) else {
+        let Ok(timestamp) = parse_integer(timestamp) else {
             return error("ERR value is not an integer or out of range");
         };
 
-        match self.database.set_expire_at_unix_ms(key, timestamp) {
+        if timestamp <= 0 {
+            return integer(usize::from(
+                self.database.delete_many(std::slice::from_ref(key)) > 0,
+            ));
+        }
+
+        match self.database.set_expire_at_unix_ms(key, timestamp as u64) {
             Ok(expired) => integer(usize::from(expired)),
             Err(ExpirationError::OutOfRange) => {
                 error("ERR invalid expire time in 'pexpireat' command")
@@ -516,14 +555,74 @@ impl Dispatcher {
         let Some(key) = frame_bytes(key) else {
             return error("ERR invalid argument type");
         };
-        let ttl = self.database.ttl(key);
-        if ttl < 0 {
-            return Frame::Integer(ttl);
-        }
-        let Some(deadline) = self.database.expire_at_unix_ms(key) else {
-            return Frame::Integer(-2);
+        Frame::Integer(self.database.pttl(key))
+    }
+
+    fn persist(&self, arguments: &[Frame]) -> Frame {
+        let [_, key] = arguments else {
+            return wrong_arity("persist");
         };
-        Frame::Integer(deadline.saturating_sub(unix_time_ms()).min(i64::MAX as u64) as i64)
+        let Some(key) = frame_bytes(key) else {
+            return error("ERR invalid argument type");
+        };
+        integer(usize::from(self.database.persist(key)))
+    }
+
+    fn keys(&self, arguments: &[Frame]) -> Frame {
+        let [_, pattern] = arguments else {
+            return wrong_arity("keys");
+        };
+        let Some(pattern) = frame_bytes(pattern) else {
+            return error("ERR invalid argument type");
+        };
+        Frame::Array(Some(
+            self.database.keys(pattern).into_iter().map(bulk).collect(),
+        ))
+    }
+
+    fn scan(&self, arguments: &[Frame]) -> Frame {
+        let Some(cursor) = arguments.get(1).and_then(frame_bytes) else {
+            return wrong_arity("scan");
+        };
+        let Ok(cursor) = parse_nonnegative_integer(cursor) else {
+            return error("ERR invalid cursor");
+        };
+        let mut pattern = None;
+        let mut type_filter = None;
+        let mut count = 10;
+        let mut index = 2;
+        while index < arguments.len() {
+            let (Some(option), Some(value)) = (
+                arguments.get(index).and_then(frame_bytes),
+                arguments.get(index + 1).and_then(frame_bytes),
+            ) else {
+                return error("ERR syntax error");
+            };
+            if option.eq_ignore_ascii_case(b"MATCH") {
+                pattern = Some(value.as_ref());
+            } else if option.eq_ignore_ascii_case(b"TYPE") {
+                type_filter = Some(std::str::from_utf8(value).unwrap_or(""));
+            } else if option.eq_ignore_ascii_case(b"COUNT") {
+                let Ok(amount) = parse_integer(value) else {
+                    return error("ERR value is not an integer or out of range");
+                };
+                if amount <= 0 {
+                    return error("ERR syntax error");
+                }
+                let Ok(amount) = usize::try_from(amount) else {
+                    return error("ERR value is not an integer or out of range");
+                };
+                count = amount;
+            } else {
+                return error("ERR syntax error");
+            }
+            index += 2;
+        }
+        let page = self.database.scan_keys(cursor, pattern, type_filter, count);
+        Frame::Array(Some(vec![
+            bulk(Bytes::from(page.next_cursor.to_string())),
+            Frame::Array(Some(page.keys.into_iter().map(|key| bulk(key.key)).collect())),
+        ]))
     }
 
     fn increment(&self, arguments: &[Frame], delta: i64, command: &'static str) -> Frame {
@@ -933,10 +1032,17 @@ impl Dispatcher {
             let Ok(count) = parse_integer(count) else {
                 return error("ERR value is not an integer or out of range");
             };
-            let Ok(count) = usize::try_from(count.max(0)) else {
+            if count <= 0 {
+                return match self.database.stream_last_id(key) {
+                    Ok(Some(_)) => Frame::Array(None),
+                    Ok(None) => Frame::Array(Some(Vec::new())),
+                    Err(error_value) => storage_error(error_value),
+                };
+            }
+            let Ok(count) = usize::try_from(count) else {
                 return error("ERR value is not an integer or out of range");
             };
-            (count > 0).then_some(count)
+            Some(count)
         } else {
             None
         };
@@ -1102,8 +1208,25 @@ impl Dispatcher {
         let command = request_command(&request).cloned();
         let _write_order = lock.await;
         let original = request.clone();
-        let response = self.dispatch(request);
-        let Some(record) = self.persistence_record(&original, &response) else {
+
+        if command
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(b"BGREWRITEAOF"))
+        {
+            let response = match request_arguments(&original) {
+                Some(arguments) if arguments.len() == 1 => match aof
+                    .start_rewrite(Arc::clone(&self.database), Arc::clone(&self.write_order))
+                    .await
+                {
+                    Ok(()) => simple_string(b"Background append only file rewriting started"),
+                    Err(crate::persistence::AofError::RewriteAlreadyInProgress) => {
+                        error("ERR Background append only file rewriting already in progress")
+                    }
+                    Err(aof_error) => error(&format!("MISCONF AOF rewrite failed: {aof_error}")),
+                },
+                Some(_) => wrong_arity("bgrewriteaof"),
+                None => error("ERR expected RESP array command"),
+            };
             self.record_execution(
                 command.as_deref(),
                 &response,
@@ -1111,11 +1234,47 @@ impl Dispatcher {
                 client_addr,
             );
             return response;
-        };
-        let response = match aof.append(&record).await {
-            Ok(()) => response,
-            Err(aof_error) => error(&format!("MISCONF AOF write failed: {aof_error}")),
-        };
+        }
+
+        if let Err(aof_error) = aof
+            .capture_rewrite_base(&self.database, &rewrite_keys(&original))
+            .await
+        {
+            let response = error(&format!("MISCONF AOF write failed: {aof_error}"));
+            self.record_execution(
+                command.as_deref(),
+                &response,
+                started.elapsed(),
+                client_addr,
+            );
+            return response;
+        }
+
+        let response = self.dispatch(request);
+        let evicted_keys = self.database.take_aof_evicted_keys();
+        let mut records = self
+            .persistence_record(&original, &response)
+            .into_iter()
+            .collect::<Vec<_>>();
+        records.extend(evicted_keys.into_iter().map(|key| {
+            array_of_bulk(vec![Bytes::from_static(b"DEL"), key])
+        }));
+        if records.is_empty() {
+            self.record_execution(
+                command.as_deref(),
+                &response,
+                started.elapsed(),
+                client_addr,
+            );
+            return response;
+        }
+        let mut response = response;
+        for record in records {
+            if let Err(aof_error) = aof.append(&record).await {
+                response = error(&format!("MISCONF AOF write failed: {aof_error}"));
+                break;
+            }
+        }
         self.record_execution(
             command.as_deref(),
             &response,
@@ -1160,7 +1319,7 @@ impl Dispatcher {
             }
             return Some(array_of_bulk(vec![Bytes::from_static(b"SET"), key, value]));
         }
-        if command.eq_ignore_ascii_case(b"EXPIRE") {
+        if command.eq_ignore_ascii_case(b"EXPIRE") || command.eq_ignore_ascii_case(b"PEXPIRE") {
             let key = frame_bytes(arguments.get(1)?)?.clone();
             return Some(match self.database.expire_at_unix_ms(&key) {
                 Some(deadline) => array_of_bulk(vec![
@@ -1221,22 +1380,46 @@ fn collect_keys(arguments: &[Frame]) -> Option<Vec<Bytes>> {
         .collect()
 }
 
-fn parse_integer(bytes: &[u8]) -> Result<i64, ()> {
-    std::str::from_utf8(bytes)
-        .map_err(|_| ())?
-        .parse::<i64>()
-        .map_err(|_| ())
+fn rewrite_keys(request: &Frame) -> Vec<Bytes> {
+    let Some(arguments) = request_arguments(request) else {
+        return Vec::new();
+    };
+    let Some(command) = request_command(request) else {
+        return Vec::new();
+    };
+
+    if command.eq_ignore_ascii_case(b"DEL") {
+        return arguments[1..]
+            .iter()
+            .filter_map(|argument| frame_bytes(argument).cloned())
+            .collect();
+    }
+    if command.eq_ignore_ascii_case(b"MSET") {
+        return arguments[1..]
+            .iter()
+            .step_by(2)
+            .filter_map(|argument| frame_bytes(argument).cloned())
+            .collect();
+    }
+    if is_write_command(request) && !command.eq_ignore_ascii_case(b"BGREWRITEAOF") {
+        return arguments
+            .get(1)
+            .and_then(frame_bytes)
+            .cloned()
+            .into_iter()
+            .collect();
+    }
+    Vec::new()
 }
 
-fn parse_positive_integer(bytes: &[u8]) -> Result<u64, ()> {
-    let value = parse_integer(bytes).map_err(|_| ())?;
-    if value <= 0 {
-        return Err(());
-    }
-    Ok(value as u64)
+fn parse_integer(bytes: &[u8]) -> Result<i64, ()> {
+    crate::storage::parse_integer(bytes).map_err(|_| ())
 }
 
 fn parse_nonnegative_integer(bytes: &[u8]) -> Result<u64, ()> {
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return Err(());
+    }
     std::str::from_utf8(bytes)
         .map_err(|_| ())?
         .parse::<u64>()
@@ -1411,13 +1594,6 @@ fn xread_frame(streams: Vec<(Bytes, Vec<StreamEntry>)>) -> Frame {
     }
 }
 
-fn unix_time_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
-}
-
 fn is_write_command(request: &Frame) -> bool {
     let Some(command) = request_command(request) else {
         return false;
@@ -1427,7 +1603,9 @@ fn is_write_command(request: &Frame) -> bool {
         b"SET".as_slice(),
         b"DEL",
         b"EXPIRE",
+        b"PEXPIRE",
         b"PEXPIREAT",
+        b"PERSIST",
         b"INCR",
         b"INCRBY",
         b"DECR",
@@ -1441,6 +1619,7 @@ fn is_write_command(request: &Frame) -> bool {
         b"SADD",
         b"SREM",
         b"XADD",
+        b"BGREWRITEAOF",
     ]
     .iter()
     .any(|name| command.eq_ignore_ascii_case(name))
@@ -1487,7 +1666,9 @@ fn is_successful_mutation(request: &Frame, response: &Frame) -> bool {
     if [
         b"DEL".as_slice(),
         b"EXPIRE",
+        b"PEXPIRE",
         b"PEXPIREAT",
+        b"PERSIST",
         b"HDEL",
         b"LPUSH",
         b"RPUSH",
@@ -1505,6 +1686,13 @@ fn is_successful_mutation(request: &Frame, response: &Frame) -> bool {
 fn request_command(request: &Frame) -> Option<&Bytes> {
     match request {
         Frame::Array(Some(arguments)) => arguments.first().and_then(frame_bytes),
+        _ => None,
+    }
+}
+
+fn request_arguments(request: &Frame) -> Option<&[Frame]> {
+    match request {
+        Frame::Array(Some(arguments)) => Some(arguments),
         _ => None,
     }
 }

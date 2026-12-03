@@ -161,6 +161,13 @@ pub struct KeySnapshot {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AofSnapshotEntry {
+    pub key: Bytes,
+    pub value: DataValue,
+    pub expires_at_unix_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeySummary {
     pub key: Bytes,
     pub value_type: &'static str,
@@ -275,6 +282,8 @@ struct Shard {
     memory_usage: usize,
     memory_limit: Option<usize>,
     evicted_keys: u64,
+    aof_eviction_tracking: Arc<AtomicBool>,
+    aof_eviction_events: Arc<Mutex<Vec<Bytes>>>,
 }
 
 type StreamWaiterMap = HashMap<Bytes, Vec<Weak<Notify>>, RandomState>;
@@ -314,12 +323,34 @@ impl Drop for StreamSubscription<'_> {
 
 impl Shard {
     fn new(hash_builder: RandomState, memory_limit: Option<usize>) -> Self {
+        Self::with_aof_eviction_tracking(
+            hash_builder,
+            memory_limit,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(Vec::new())),
+        )
+    }
+
+    fn with_aof_eviction_tracking(
+        hash_builder: RandomState,
+        memory_limit: Option<usize>,
+        aof_eviction_tracking: Arc<AtomicBool>,
+        aof_eviction_events: Arc<Mutex<Vec<Bytes>>>,
+    ) -> Self {
         Self {
             entries: HashMap::with_hasher(hash_builder),
             expiration_index: BTreeSet::new(),
             memory_usage: 0,
             memory_limit,
             evicted_keys: 0,
+            aof_eviction_tracking,
+            aof_eviction_events,
+        }
+    }
+
+    fn record_aof_eviction(&self, key: &Bytes) {
+        if self.aof_eviction_tracking.load(Ordering::Acquire) {
+            self.aof_eviction_events.lock().push(key.clone());
         }
     }
 
@@ -425,6 +456,7 @@ impl Shard {
 
         if let Some(evicted) = oldest_key.and_then(|key| self.remove_entry(&key)) {
             self.evicted_keys = self.evicted_keys.saturating_add(1);
+            self.record_aof_eviction(&evicted._key);
             retired_entries.push(evicted);
             true
         } else {
@@ -450,6 +482,7 @@ impl Shard {
                 break;
             };
             self.evicted_keys = self.evicted_keys.saturating_add(1);
+            self.record_aof_eviction(&entry._key);
             evicted_entries.push(entry);
         }
         evicted_entries
@@ -516,6 +549,8 @@ pub struct ShardedDb {
     access_sequence: AtomicU64,
     max_memory_bytes: AtomicUsize,
     max_memory_enabled: AtomicBool,
+    aof_eviction_tracking: Arc<AtomicBool>,
+    aof_eviction_events: Arc<Mutex<Vec<Bytes>>>,
 }
 
 impl ShardedDb {
@@ -532,11 +567,18 @@ impl ShardedDb {
         }
 
         let hash_builder = RandomState::new();
+        let aof_eviction_tracking = Arc::new(AtomicBool::new(false));
+        let aof_eviction_events = Arc::new(Mutex::new(Vec::new()));
         let shards = (0..shard_count)
             .map(|index| {
                 let memory_limit = max_memory_bytes
                     .map(|limit| limit / shard_count + usize::from(index < limit % shard_count));
-                RwLock::new(Shard::new(hash_builder.clone(), memory_limit))
+                RwLock::new(Shard::with_aof_eviction_tracking(
+                    hash_builder.clone(),
+                    memory_limit,
+                    Arc::clone(&aof_eviction_tracking),
+                    Arc::clone(&aof_eviction_events),
+                ))
             })
             .collect();
         let stream_waiters = (0..shard_count)
@@ -551,7 +593,22 @@ impl ShardedDb {
             access_sequence: AtomicU64::new(0),
             max_memory_bytes: AtomicUsize::new(max_memory_bytes.unwrap_or_default()),
             max_memory_enabled: AtomicBool::new(max_memory_bytes.is_some_and(|limit| limit > 0)),
+            aof_eviction_tracking,
+            aof_eviction_events,
         })
+    }
+
+    /// Enables recording of keys evicted by later writes so AOF can persist them.
+    /// Call after replay and before serving AOF-backed commands.
+    pub fn enable_aof_eviction_tracking(&self) {
+        let mut events = self.aof_eviction_events.lock();
+        events.clear();
+        self.aof_eviction_tracking.store(true, Ordering::Release);
+    }
+
+    /// Drains keys evicted since AOF tracking was enabled.
+    pub fn take_aof_evicted_keys(&self) -> Vec<Bytes> {
+        std::mem::take(&mut *self.aof_eviction_events.lock())
     }
 
     pub fn maxmemory(&self) -> Option<usize> {
@@ -603,6 +660,42 @@ impl ShardedDb {
         self.shards.len()
     }
 
+    /// Copies one shard's live entries for AOF rewriting. Callers serialize and
+    /// write the returned values after this method releases the shard lock.
+    pub fn aof_snapshot_shard(&self, shard_index: usize) -> Option<Vec<AofSnapshotEntry>> {
+        let shard = self.shards.get(shard_index)?;
+        let guard = shard.read();
+        let now = Instant::now();
+        Some(
+            guard
+                .entries
+                .iter()
+                .filter(|(_, entry)| entry.expires_at.is_none_or(|deadline| deadline > now))
+                .map(|(key, entry)| AofSnapshotEntry {
+                    key: key.clone(),
+                    value: entry.value.clone(),
+                    expires_at_unix_ms: entry.expires_at_unix_ms,
+                })
+                .collect(),
+        )
+    }
+
+    pub fn aof_snapshot_key(&self, key: &Bytes) -> Option<AofSnapshotEntry> {
+        let shard = &self.shards[self.shard_index(key.as_ref())];
+        let guard = shard.read();
+        let now = Instant::now();
+        guard.entries.get(key).and_then(|entry| {
+            entry
+                .expires_at
+                .is_none_or(|deadline| deadline > now)
+                .then(|| AofSnapshotEntry {
+                    key: key.clone(),
+                    value: entry.value.clone(),
+                    expires_at_unix_ms: entry.expires_at_unix_ms,
+                })
+        })
+    }
+
     pub fn shard_snapshots(&self) -> Vec<ShardSnapshot> {
         self.shards
             .iter()
@@ -614,6 +707,27 @@ impl ShardedDb {
                 }
             })
             .collect()
+    }
+
+    /// Collects live matching keys while holding only one shard's read lock.
+    /// This is intentionally a full-keyspace operation; callers should prefer SCAN.
+    pub fn keys(&self, pattern: &[u8]) -> Vec<Bytes> {
+        let mut keys = Vec::new();
+        for shard in &self.shards {
+            let shard = shard.read();
+            let now = Instant::now();
+            keys.extend(
+                shard
+                    .entries
+                    .iter()
+                    .filter(|(key, entry)| {
+                        entry.expires_at.is_none_or(|deadline| deadline > now)
+                            && glob_matches(pattern, key.as_ref())
+                    })
+                    .map(|(key, _)| key.clone()),
+            );
+        }
+        keys
     }
 
     /// Scans keys from one shard at a time. The cursor packs the shard index
@@ -631,10 +745,10 @@ impl ShardedDb {
         let scan_budget = limit.saturating_mul(4).clamp(64, MAX_SCAN_BATCH);
         let mut keys = Vec::with_capacity(limit);
         let mut scanned = 0usize;
-        let now = Instant::now();
 
         while shard_index < self.shards.len() {
             let shard = self.shards[shard_index].read();
+            let now = Instant::now();
             let shard_len = shard.entries.len();
             if offset >= shard_len {
                 shard_index += 1;
@@ -1724,6 +1838,19 @@ impl ShardedDb {
             .and_then(|entry| entry.expires_at_unix_ms)
     }
 
+    pub fn persist(&self, key: &Bytes) -> bool {
+        let mut shard = self.write_shard_expiring(key);
+        let Some(entry) = shard.entries.get_mut(key) else {
+            return false;
+        };
+        let Some(expires_at) = entry.expires_at.take() else {
+            return false;
+        };
+        entry.expires_at_unix_ms = None;
+        shard.expiration_index.remove(&(expires_at, key.clone()));
+        true
+    }
+
     pub fn set_expire_at_unix_ms(
         &self,
         key: &Bytes,
@@ -1751,6 +1878,14 @@ impl ShardedDb {
     }
 
     pub fn ttl(&self, key: &Bytes) -> i64 {
+        self.remaining_ttl(key, true)
+    }
+
+    pub fn pttl(&self, key: &Bytes) -> i64 {
+        self.remaining_ttl(key, false)
+    }
+
+    fn remaining_ttl(&self, key: &Bytes, seconds: bool) -> i64 {
         let shard = self.write_shard_expiring(key);
         let now = shard.now;
         let Some(entry) = shard.entries.get(key) else {
@@ -1759,8 +1894,13 @@ impl ShardedDb {
         let Some(expires_at) = entry.expires_at else {
             return -1;
         };
-        let seconds = expires_at.saturating_duration_since(now).as_secs();
-        i64::try_from(seconds).unwrap_or(i64::MAX)
+        let milliseconds = expires_at.saturating_duration_since(now).as_millis();
+        let remaining = if seconds {
+            milliseconds.saturating_add(500) / 1_000
+        } else {
+            milliseconds
+        };
+        i64::try_from(remaining).unwrap_or(i64::MAX)
     }
 
     pub fn increment(&self, key: &Bytes, delta: i64) -> Result<i64, IncrementError> {
@@ -1899,29 +2039,86 @@ fn scan_cursor_after(
 }
 
 fn glob_matches(pattern: &[u8], value: &[u8]) -> bool {
-    let mut reachable = vec![false; value.len() + 1];
-    reachable[0] = true;
-
-    for token in pattern {
-        let mut next = vec![false; value.len() + 1];
-        if *token == b'*' {
-            next[0] = reachable[0];
-            for index in 1..=value.len() {
-                next[index] = reachable[index] || next[index - 1];
+    let mut pattern_index = 0;
+    let mut value_index = 0;
+    let mut star = None;
+    while value_index < value.len() {
+        if pattern.get(pattern_index) == Some(&b'*') {
+            while pattern.get(pattern_index) == Some(&b'*') {
+                pattern_index += 1;
             }
-        } else {
-            for index in 1..=value.len() {
-                next[index] =
-                    reachable[index - 1] && (*token == b'?' || *token == value[index - 1]);
+            if pattern_index == pattern.len() {
+                return true;
             }
+            star = Some((pattern_index, value_index));
+            continue;
         }
-        reachable = next;
+        if let Some(next) = glob_match_byte(pattern, pattern_index, value[value_index]) {
+            pattern_index = next;
+            value_index += 1;
+        } else if let Some((restart, consumed)) = star {
+            let consumed = consumed + 1;
+            star = Some((restart, consumed));
+            pattern_index = restart;
+            value_index = consumed;
+        } else {
+            return false;
+        }
     }
-
-    reachable[value.len()]
+    while pattern.get(pattern_index) == Some(&b'*') {
+        pattern_index += 1;
+    }
+    pattern_index == pattern.len()
 }
 
-fn parse_integer(value: &[u8]) -> Result<i64, IncrementError> {
+fn glob_match_byte(pattern: &[u8], index: usize, value: u8) -> Option<usize> {
+    let token = *pattern.get(index)?;
+    if token == b'?' {
+        return Some(index + 1);
+    }
+    if token == b'\\' {
+        return match pattern.get(index + 1) {
+            Some(literal) => (*literal == value).then_some(index + 2),
+            None => (value == b'\\').then_some(index + 1),
+        };
+    }
+    if token != b'[' {
+        return (token == value).then_some(index + 1);
+    }
+
+    let mut position = index + 1;
+    let negate = pattern.get(position) == Some(&b'^');
+    position += usize::from(negate);
+    let mut matched = false;
+    while let Some(&start) = pattern.get(position) {
+        if start == b']' {
+            position += 1;
+            break;
+        }
+        if start == b'\\' && position + 1 < pattern.len() {
+            matched |= pattern[position + 1] == value;
+            position += 2;
+        } else if pattern.get(position + 1) == Some(&b'-') && position + 2 < pattern.len() {
+            let end = pattern[position + 2];
+            matched |= start.min(end) <= value && value <= start.max(end);
+            position += 3;
+        } else {
+            matched |= start == value;
+            position += 1;
+        }
+    }
+    (matched != negate).then_some(position)
+}
+
+pub(crate) fn parse_integer(value: &[u8]) -> Result<i64, IncrementError> {
+    let digits = value.strip_prefix(b"-").unwrap_or(value);
+    if digits.is_empty()
+        || (digits == b"0" && value != b"0")
+        || (digits.len() > 1 && digits[0] == b'0')
+        || !digits.iter().all(u8::is_ascii_digit)
+    {
+        return Err(IncrementError::NotInteger);
+    }
     std::str::from_utf8(value)
         .map_err(|_| IncrementError::NotInteger)?
         .parse::<i64>()
@@ -2554,6 +2751,35 @@ mod tests {
         assert_eq!(eviction_db.get(&same_shard[1]).unwrap(), None);
         assert_eq!(eviction_db.get(&same_shard[2]).unwrap(), Some(value));
         assert!(eviction_db.memory_usage() <= 4 * 240);
+    }
+
+    #[test]
+    fn aof_eviction_tracking_reports_keys_removed_by_memory_pressure() {
+        let db = ShardedDb::with_maxmemory(1, Some(100)).unwrap();
+        db.enable_aof_eviction_tracking();
+
+        db.set_value_with_ttl(
+            Bytes::from_static(b"a"),
+            DataValue::String(Bytes::from_static(b"1")),
+            None,
+        )
+        .unwrap();
+        db.set_value_with_ttl(
+            Bytes::from_static(b"b"),
+            DataValue::String(Bytes::from_static(b"2")),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            db.take_aof_evicted_keys(),
+            vec![Bytes::from_static(b"a")]
+        );
+        assert_eq!(db.get(&Bytes::from_static(b"a")).unwrap(), None);
+        assert_eq!(
+            db.get(&Bytes::from_static(b"b")).unwrap(),
+            Some(Bytes::from_static(b"2"))
+        );
     }
 
     #[test]
