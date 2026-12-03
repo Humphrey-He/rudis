@@ -18,7 +18,7 @@ use tokio::sync::watch;
 #[derive(Debug, Parser)]
 #[command(
     name = "rudis",
-    version,
+    version = rudis::BUILD_VERSION,
     about = "A high-performance Redis-compatible server"
 )]
 struct Args {

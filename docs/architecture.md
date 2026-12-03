@@ -61,6 +61,14 @@ When `max_memory_bytes` is configured, each shard keeps an estimated usage count
 
 `persistence::AofWriter::start(path, policy, queue_capacity)` returns an `AofWriterHandle` and a task handle. `AofWriterHandle::append(&Frame).await` queues RESP frames. `AppendFsync::Always` resolves only after the batch is written and `sync_data` completes. `EverySecond` queues promptly and syncs on a one-second timer. `No` writes without syncing. On startup, `persistence::replay(path, apply)` parses and applies complete RESP frames before the server accepts connections. The dispatcher serializes AOF-enabled write commands through the journal admission point so replay order matches mutation order. Successful `SET` and `EXPIRE` records are canonicalized to absolute `PXAT` and `PEXPIREAT` timestamps so downtime does not extend TTL. The writer flushes queued data when the channel closes.
 
+## Background AOF rewrite
+
+The development line adds `BGREWRITEAOF` as an asynchronous writer operation. The writer opens one rewrite window and rejects overlapping requests. A background task copies live entries one shard at a time, taking and releasing each shard read lock before encoding or writing RESP commands to `<aof-path>.rewrite.tmp`. Expired entries are omitted and surviving absolute expiration deadlines are emitted as `PEXPIREAT`.
+
+Writes continue to append to the current AOF. On the first write to a key during the rewrite window, the dispatcher captures that key's pre-mutation state once and queues a `DEL` plus the state commands in the rewrite delta. Successful mutation records follow in write order. This baseline handles non-idempotent commands, stream IDs, and key type replacement while avoiding duplicate snapshots for hot keys. After the base snapshot completes, the rewrite task takes the same asynchronous write-order barrier used by mutations, asks the writer to append the complete delta, syncs the temporary file, and atomically renames it over the active AOF. The writer then adopts the replacement handle.
+
+Shard locks are not held across `.await` or disk I/O. The final write-order barrier may briefly queue incoming mutations while the delta is synced and renamed. `/api/overview` exposes whether AOF is enabled, current file size, rewrite state, and the last rewrite duration. RDB snapshots, replication, and crash-consistent multi-file manifests remain outside this design. Cloud CI verification is required before treating this development-line feature as released.
+
 ## Quality gates
 
 Run `cargo test --all-targets` and `cargo clippy --all-targets -- -D warnings`. After TCP integration, record SET/GET results with `redis-benchmark -t set,get -n 1000000 -P 1 -q` and `-P 16 -q` when the tool is available. Run the Criterion command-dispatch baseline with `cargo bench --bench command_dispatch`.
