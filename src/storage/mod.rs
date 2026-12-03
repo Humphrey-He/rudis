@@ -2771,10 +2771,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(
-            db.take_aof_evicted_keys(),
-            vec![Bytes::from_static(b"a")]
-        );
+        assert_eq!(db.take_aof_evicted_keys(), vec![Bytes::from_static(b"a")]);
         assert_eq!(db.get(&Bytes::from_static(b"a")).unwrap(), None);
         assert_eq!(
             db.get(&Bytes::from_static(b"b")).unwrap(),

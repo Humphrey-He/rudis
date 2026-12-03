@@ -258,17 +258,12 @@ impl AofWriterHandle {
             .map(|key| {
                 let frames = match database.aof_snapshot_key(key) {
                     Some(entry) => {
-                        let mut frames = vec![command_frame(&[
-                            Bytes::from_static(b"DEL"),
-                            key.clone(),
-                        ])];
+                        let mut frames =
+                            vec![command_frame(&[Bytes::from_static(b"DEL"), key.clone()])];
                         frames.extend(snapshot_commands(entry));
                         frames
                     }
-                    None => vec![command_frame(&[
-                        Bytes::from_static(b"DEL"),
-                        key.clone(),
-                    ])],
+                    None => vec![command_frame(&[Bytes::from_static(b"DEL"), key.clone()])],
                 };
                 let encoded_frames = frames
                     .into_iter()
@@ -617,10 +612,7 @@ fn sync_parent_directory(path: &Path) -> io::Result<()> {
     std::fs::File::open(parent)?.sync_all()
 }
 
-async fn write_rewrite_snapshot(
-    database: &ShardedDb,
-    path: &Path,
-) -> Result<PathBuf, AofError> {
+async fn write_rewrite_snapshot(database: &ShardedDb, path: &Path) -> Result<PathBuf, AofError> {
     let temporary_path = rewrite_temp_path(path);
     match tokio::fs::remove_file(&temporary_path).await {
         Ok(()) => {}
@@ -634,8 +626,7 @@ async fn write_rewrite_snapshot(
         .write(true)
         .open(&temporary_path)
         .await?;
-    let mut temporary_file =
-        BufWriter::with_capacity(REWRITE_IO_BUFFER_CAPACITY, temporary_file);
+    let mut temporary_file = BufWriter::with_capacity(REWRITE_IO_BUFFER_CAPACITY, temporary_file);
     let mut encoded = BytesMut::with_capacity(DEFAULT_BUFFER_CAPACITY);
 
     for shard_index in 0..database.shard_count() {
@@ -828,12 +819,8 @@ async fn scan_and_repair_tail(
 #[cfg(test)]
 mod tests {
     use super::{replay, AofError, AofWriter, AppendFsync};
-    use crate::{
-        cmd::Dispatcher,
-        storage::ShardedDb,
-        CommandExecutor,
-    };
     use crate::protocol::{Frame, ProtocolError};
+    use crate::{cmd::Dispatcher, storage::ShardedDb, CommandExecutor};
     use bytes::{Bytes, BytesMut};
     use std::{
         path::PathBuf,
@@ -925,16 +912,12 @@ mod tests {
     async fn aof_persists_evicted_keys_as_delete_commands() {
         let path = temporary_path("eviction");
         let database = Arc::new(ShardedDb::with_maxmemory(1, Some(100)).unwrap());
-        let (writer, task) = AofWriter::start(&path, AppendFsync::No, 8)
-            .await
-            .unwrap();
+        let (writer, task) = AofWriter::start(&path, AppendFsync::No, 8).await.unwrap();
         let dispatcher = Dispatcher::with_aof(Arc::clone(&database), writer.clone());
 
         for (key, value) in [(b"a".as_slice(), b"1".as_slice()), (b"b", b"2")] {
             assert_eq!(
-                dispatcher
-                    .execute(command(b"SET", key, value))
-                    .await,
+                dispatcher.execute(command(b"SET", key, value)).await,
                 Frame::SimpleString(Bytes::from_static(b"OK"))
             );
         }
@@ -967,9 +950,7 @@ mod tests {
     #[tokio::test]
     async fn canceled_rewrite_base_capture_does_not_poison_later_captures() {
         let path = temporary_path("cancelled-base-capture");
-        let (writer, task) = AofWriter::start(&path, AppendFsync::No, 8)
-            .await
-            .unwrap();
+        let (writer, task) = AofWriter::start(&path, AppendFsync::No, 8).await.unwrap();
         let database = Arc::new(ShardedDb::new(1).unwrap());
         let key = Bytes::from_static(b"captured-key");
         database
@@ -990,12 +971,11 @@ mod tests {
                 .capture_rewrite_base(&capture_database, &[capture_key])
                 .await
         });
-        assert!(tokio::time::timeout(
-            std::time::Duration::from_millis(20),
-            &mut capture_task,
-        )
-        .await
-        .is_err());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut capture_task,)
+                .await
+                .is_err()
+        );
         capture_task.abort();
         assert!(capture_task.await.unwrap_err().is_cancelled());
         drop(capture_guard);
@@ -1014,9 +994,7 @@ mod tests {
     #[tokio::test]
     async fn canceled_rewrite_start_waiter_leaves_background_rewrite_to_finish() {
         let path = temporary_path("cancelled-rewrite-start");
-        let (writer, task) = AofWriter::start(&path, AppendFsync::No, 8)
-            .await
-            .unwrap();
+        let (writer, task) = AofWriter::start(&path, AppendFsync::No, 8).await.unwrap();
         let database = Arc::new(ShardedDb::new(1).unwrap());
         let key = Bytes::from_static(b"rewrite-key");
         let value = Bytes::from_static(b"rewrite-value");

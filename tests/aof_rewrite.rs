@@ -90,22 +90,17 @@ fn capture_expiration_deadlines(database: &ShardedDb, keys: &[Bytes]) -> Vec<Opt
 }
 
 fn pttl(dispatcher: &Dispatcher, key: &Bytes) -> i64 {
-    integer_response(dispatcher.execute_sync(owned_command([
-        Bytes::from_static(b"PTTL"),
-        key.clone(),
-    ])))
+    integer_response(
+        dispatcher.execute_sync(owned_command([Bytes::from_static(b"PTTL"), key.clone()])),
+    )
 }
 
 #[tokio::test]
 async fn background_rewrite_compacts_aof_and_restores_concurrent_writes() {
     let path = temporary_path();
-    let (writer, writer_task) = AofWriter::start(
-        &path,
-        AppendFsync::No,
-        AOF_QUEUE_CAPACITY,
-    )
-    .await
-    .expect("start AOF writer");
+    let (writer, writer_task) = AofWriter::start(&path, AppendFsync::No, AOF_QUEUE_CAPACITY)
+        .await
+        .expect("start AOF writer");
     let database = Arc::new(ShardedDb::new(64).expect("create 64-shard database"));
 
     // Seed a sizeable live keyspace without historical AOF records. The rewrite
@@ -162,23 +157,11 @@ async fn background_rewrite_compacts_aof_and_restores_concurrent_writes() {
         command(&[b"SET", b"deleted:history", b"temporary"]),
     )
     .await;
-    assert_success(
-        &dispatcher,
-        command(&[b"DEL", b"deleted:history"]),
-    )
-    .await;
+    assert_success(&dispatcher, command(&[b"DEL", b"deleted:history"])).await;
     keys.push(Bytes::from_static(b"deleted:history"));
 
-    assert_success(
-        &dispatcher,
-        command(&[b"SET", b"counter:rewrite", b"0"]),
-    )
-    .await;
-    assert_success(
-        &dispatcher,
-        command(&[b"RPUSH", b"list:rewrite", b"seed"]),
-    )
-    .await;
+    assert_success(&dispatcher, command(&[b"SET", b"counter:rewrite", b"0"])).await;
+    assert_success(&dispatcher, command(&[b"RPUSH", b"list:rewrite", b"seed"])).await;
     let seeded_stream = dispatcher
         .execute(command(&[
             b"XADD",
@@ -337,9 +320,7 @@ async fn background_rewrite_compacts_aof_and_restores_concurrent_writes() {
         .await
         .expect("concurrent writer should overlap the rewrite")
         .expect("concurrent writer should report rewrite overlap");
-    concurrent_task
-        .await
-        .expect("join concurrent write task");
+    concurrent_task.await.expect("join concurrent write task");
     wait_for_rewrite(&dispatcher).await;
 
     let final_status = dispatcher.aof_rewrite_status();
@@ -431,9 +412,8 @@ async fn background_rewrite_compacts_aof_and_restores_concurrent_writes() {
 #[tokio::test]
 async fn asynchronous_aof_replay_keeps_maxmemory_evictions() {
     let path = temporary_path();
-    let database = Arc::new(
-        ShardedDb::with_maxmemory(1, Some(100)).expect("one shard with maxmemory"),
-    );
+    let database =
+        Arc::new(ShardedDb::with_maxmemory(1, Some(100)).expect("one shard with maxmemory"));
     let (writer, writer_task) = AofWriter::start(&path, AppendFsync::No, 16)
         .await
         .expect("start AOF writer");
@@ -441,17 +421,9 @@ async fn asynchronous_aof_replay_keeps_maxmemory_evictions() {
     let evicted_key = Bytes::from_static(b"evicted:key");
     let retained_key = Bytes::from_static(b"retained:key");
 
-    assert_success(
-        &dispatcher,
-        command(&[b"SET", b"evicted:key", b"old"]),
-    )
-    .await;
+    assert_success(&dispatcher, command(&[b"SET", b"evicted:key", b"old"])).await;
     assert!(database.key_snapshot(&evicted_key).is_some());
-    assert_success(
-        &dispatcher,
-        command(&[b"SET", b"retained:key", b"new"]),
-    )
-    .await;
+    assert_success(&dispatcher, command(&[b"SET", b"retained:key", b"new"])).await;
 
     assert!(
         database.key_snapshot(&evicted_key).is_none(),
@@ -491,7 +463,9 @@ async fn asynchronous_aof_replay_keeps_maxmemory_evictions() {
         "the evicted key must not resurrect after replay"
     );
     assert_eq!(
-        restored_database.get(&retained_key).expect("read replayed key"),
+        restored_database
+            .get(&retained_key)
+            .expect("read replayed key"),
         Some(Bytes::from_static(b"new")),
         "replay should retain the write that caused eviction"
     );
@@ -503,9 +477,8 @@ async fn asynchronous_aof_replay_keeps_maxmemory_evictions() {
 async fn rewrite_snapshot_eviction_is_followed_by_aof_delete() {
     let path = temporary_path();
     let rewrite_path = PathBuf::from(format!("{}.rewrite.tmp", path.display()));
-    let database = Arc::new(
-        ShardedDb::with_maxmemory(1, Some(100)).expect("one shard with maxmemory"),
-    );
+    let database =
+        Arc::new(ShardedDb::with_maxmemory(1, Some(100)).expect("one shard with maxmemory"));
     let (writer, writer_task) = AofWriter::start(&path, AppendFsync::No, 16)
         .await
         .expect("start AOF writer");
@@ -513,11 +486,7 @@ async fn rewrite_snapshot_eviction_is_followed_by_aof_delete() {
     let evicted_key = Bytes::from_static(b"evicted:key");
     let retained_key = Bytes::from_static(b"retained:key");
 
-    assert_success(
-        &dispatcher,
-        command(&[b"SET", b"evicted:key", b"old"]),
-    )
-    .await;
+    assert_success(&dispatcher, command(&[b"SET", b"evicted:key", b"old"])).await;
     assert!(database.key_snapshot(&evicted_key).is_some());
 
     // Hold the rewrite finalization barrier so the test can wait for the
@@ -550,18 +519,17 @@ async fn rewrite_snapshot_eviction_is_followed_by_aof_delete() {
     while let Some(frame) = Parser::parse(&mut snapshot_buffer).expect("valid snapshot RESP") {
         snapshot_frames.push(frame);
     }
-    assert!(snapshot_buffer.is_empty(), "snapshot should contain complete frames");
+    assert!(
+        snapshot_buffer.is_empty(),
+        "snapshot should contain complete frames"
+    );
     assert!(
         snapshot_frames.contains(&command(&[b"SET", b"evicted:key", b"old"])),
         "the snapshot should contain the key before maxmemory evicts it"
     );
     assert!(dispatcher.aof_rewrite_status().rewriting);
 
-    assert_success(
-        &dispatcher,
-        command(&[b"SET", b"retained:key", b"new"]),
-    )
-    .await;
+    assert_success(&dispatcher, command(&[b"SET", b"retained:key", b"new"])).await;
     assert!(dispatcher.aof_rewrite_status().rewriting);
     assert!(database.key_snapshot(&evicted_key).is_none());
     assert_eq!(
@@ -594,7 +562,9 @@ async fn rewrite_snapshot_eviction_is_followed_by_aof_delete() {
     );
     assert!(restored_database.key_snapshot(&evicted_key).is_none());
     assert_eq!(
-        restored_database.get(&retained_key).expect("read replayed key"),
+        restored_database
+            .get(&retained_key)
+            .expect("read replayed key"),
         Some(Bytes::from_static(b"new"))
     );
 
