@@ -91,6 +91,7 @@ fn validate_admin_addr(addr: SocketAddr) -> io::Result<()> {
 
 fn router(state: AdminState) -> Router {
     Router::new()
+        .route("/api/overview", get(get_overview))
         .route("/api/metrics", get(get_metrics))
         .route("/api/keys", get(list_keys))
         .route(
@@ -101,6 +102,10 @@ fn router(state: AdminState) -> Router {
         .route("/api/slowlog", get(get_slowlog))
         .fallback(get(serve_asset))
         .with_state(state)
+}
+
+async fn get_overview() -> Json<crate::BuildInfo> {
+    Json(crate::BUILD_INFO)
 }
 
 async fn wait_for_shutdown(mut shutdown: watch::Receiver<bool>) {
@@ -831,6 +836,24 @@ mod tests {
     use serde_json::json;
     use std::collections::{BTreeMap, HashSet};
     use std::net::SocketAddr;
+
+    #[tokio::test]
+    async fn overview_exposes_the_compiled_build_info_without_state() {
+        let response = super::get_overview().await;
+        assert_eq!(response.0, crate::BUILD_INFO);
+        assert_eq!(
+            serde_json::to_value(response.0).unwrap(),
+            json!({
+                "version": crate::BUILD_INFO.version,
+                "git_sha": crate::BUILD_INFO.git_sha,
+                "git_sha_full": crate::BUILD_INFO.git_sha_full,
+                "dirty": crate::BUILD_INFO.dirty,
+                "build_time": crate::BUILD_INFO.build_time,
+                "profile": crate::BUILD_INFO.profile,
+                "target": crate::BUILD_INFO.target,
+            })
+        );
+    }
 
     #[test]
     fn console_tokenizer_preserves_quoted_and_escaped_arguments() {

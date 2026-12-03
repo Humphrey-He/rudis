@@ -11,6 +11,16 @@ export type Metrics = {
   shards: { index: number; keys: number; memory_bytes: number }[]
 }
 
+export type BuildInfo = Readonly<{
+  version: string
+  git_sha: string
+  git_sha_full: string
+  dirty: boolean
+  build_time: string
+  profile: string
+  target: string
+}>
+
 export type KeySummary = {
   key: string
   type: 'string' | 'hash' | 'list' | 'set'
@@ -35,6 +45,19 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const body = await response.json().catch(() => ({}))
   if (!response.ok) throw new Error(body.error ?? `Request failed (${response.status})`)
   return body as T
+}
+
+export async function fetchBuildInfo(signal?: AbortSignal): Promise<BuildInfo> {
+  const value = await api<unknown>('/api/overview', { signal, cache: 'no-store' })
+  if (value === null || typeof value !== 'object') {
+    throw new Error('Invalid build metadata response')
+  }
+  const build = value as Record<string, unknown>
+  const fields = ['version', 'git_sha', 'git_sha_full', 'build_time', 'profile', 'target'] as const
+  if (typeof build.dirty !== 'boolean' || fields.some((field) => typeof build[field] !== 'string' || build[field] === '')) {
+    throw new Error('Incomplete build metadata response')
+  }
+  return value as BuildInfo
 }
 
 export function formatBytes(bytes: number): string {

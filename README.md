@@ -40,6 +40,21 @@ Open the administration UI on its default loopback address at `http://127.0.0.1:
 
 Use `--help` to see all server options. `--maxmemory` sets the approximate total value-storage budget. `--admin-addr` configures the UI listener, which must remain loopback-bound.
 
+## Build and release provenance
+
+`build.rs` embeds the commit, dirty state, UTC build time, Cargo profile and target triple. Read the same immutable metadata through `rudis --version` / `rudis -V`, RESP2 `INFO` / `INFO server`, or Admin `GET /api/overview`. The UI footer displays the short commit and highlights dirty builds. Git and the clock are queried only while compiling; ordinary KV/Stream execution is unchanged, and INFO borrows a static response payload.
+
+The Linux release job verifies the running artifact across these interfaces before generating `build-manifest.json` and `rudis-linux-amd64.sha256`. Existing archive and `build-info.json` fields remain available. A deployment workflow can run the read-only verifier after starting the authorized target service:
+
+~~~sh
+python3 tests/verify_deployment.py \
+  --overview-url http://127.0.0.1:18084/api/overview \
+  --expected-commit <full-target-commit> \
+  --manifest build-manifest.json
+~~~
+
+Unknown commits, dirty or non-release builds, inconsistent metadata and failed requests must exit nonzero. This verifier does not deploy or restart services. See `docs/contracts/build-provenance.md` and `docs/deployment-verification.md`. Older 2.0.0 artifacts predate the embedded provenance endpoints and require the original external manifest/hash checks.
+
 ## Quality gates
 
 Run frontend builds, Rust quality gates, tests, and benchmark smoke checks through GitHub Actions or another cloud test host. Do not run project tests, load/stress tests, bulk data operations, or I/O tests on the local workstation.

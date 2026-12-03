@@ -8,6 +8,7 @@ import {
   Timer,
 } from 'lucide-react'
 import { api, type Metrics } from './api'
+import BuildBadge from './BuildBadge'
 
 const Overview = lazy(() => import('./pages/Overview'))
 const KeyBrowser = lazy(() => import('./pages/KeyBrowser'))
@@ -103,6 +104,7 @@ export default function App() {
             <span className="font-mono text-[11px] text-slate-400">{online ? 'server connected' : 'server unavailable'}</span>
           </div>
           <div className="mt-2 pl-4 font-mono text-[10px] text-slate-600">127.0.0.1 · rudis</div>
+          <BuildBadge />
         </div>
       </aside>
 

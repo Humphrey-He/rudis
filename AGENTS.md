@@ -14,7 +14,7 @@
 
 | 角色名称 | 专属负责目录 | 核心职责 |
 | :--- | :--- | :--- |
-| **Orchestrator（主控）** | `Cargo.toml`, `src/main.rs`, `src/lib.rs`, `docs/` | 需求拆解、公共类型/错误定义、任务派发、PR/代码审查、集成与汇报 |
+| **Orchestrator（主控）** | `Cargo.toml`, `build.rs`, `src/main.rs`, `src/lib.rs`, `docs/` | 需求拆解、公共类型/错误定义、编译期元数据、任务派发、PR/代码审查、集成与汇报 |
 | **NetProto-Agent（网络与协议）** | `src/protocol/`, `src/server/` | RESP2/3 零拷贝流式解析、TCP 连接管理、Pipeline 批量读写、优雅停机 |
 | **Engine-Agent（存储与命令）** | `src/storage/`, `src/cmd/`, `src/persistence/` | 分片存储引擎、数据结构、过期与淘汰策略、命令分发、异步 AOF 持久化 |
 | **WebUI-Agent（管理面板）** | `web/`, `src/admin/`, `src/metrics/` | 管理面板、管理 API、低开销指标采集与展示 |
@@ -31,6 +31,7 @@
 4. **错误处理规范**：使用 `thiserror`。业务/命令错误返回 RESP Error 帧且不断开连接；仅协议破坏或 IO 异常时断开连接。
 5. **代码门禁**：任何子任务提交前必须通过云端 CI 的 `cargo test` 和 `cargo clippy -- -D warnings`。
 6. **管理面板构建**：Rust 编译会嵌入 `web/dist/`，云端 CI 执行 Rust 构建与测试前必须先在 `web/` 目录运行 `npm ci` 和 `npm run build`。
+7. **构建来源**：CLI、INFO、Admin 与发布清单共用编译期元数据。普通命令热路径不得为来源信息增加锁、动态分配或 Git/时钟查询。发布验真拒绝 unknown、dirty 或来源不一致的产物；元数据接口不替代二进制哈希核对。
 
 ---
 

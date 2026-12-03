@@ -251,9 +251,27 @@ impl Dispatcher {
         if command_bytes.eq_ignore_ascii_case(b"MSET") {
             return self.mset(&arguments);
         }
+        if command_bytes.eq_ignore_ascii_case(b"INFO") {
+            return self.info(&arguments);
+        }
 
         let command = String::from_utf8_lossy(command_bytes);
         error(&format!("ERR unknown command '{command}'"))
+    }
+
+    fn info(&self, arguments: &[Frame]) -> Frame {
+        let payload = match arguments {
+            [_] => crate::INFO_SERVER.as_bytes(),
+            [_, section] => match frame_bytes(section) {
+                Some(section) if section.eq_ignore_ascii_case(b"server") => {
+                    crate::INFO_SERVER.as_bytes()
+                }
+                Some(_) => b"".as_slice(),
+                None => return error("ERR invalid argument type"),
+            },
+            _ => return wrong_arity("info"),
+        };
+        bulk_string(Some(Bytes::from_static(payload)))
     }
 
     fn select(&self, arguments: &[Frame]) -> Frame {
@@ -1602,6 +1620,73 @@ mod tests {
             Frame::BulkString(value) => value,
             other => panic!("expected bulk string, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn info_commands_borrow_the_compile_time_server_section() {
+        let dispatcher = dispatcher();
+        for request in [
+            command(&[b"INFO"]),
+            command(&[b"INFO", b"server"]),
+            command(&[b"iNfO", b"SeRvEr"]),
+        ] {
+            let payload = bulk(dispatcher.execute_sync(request)).expect("server section");
+            assert_eq!(payload.as_ref(), crate::INFO_SERVER.as_bytes());
+            assert!(!payload.is_unique());
+        }
+
+        let metadata = crate::BUILD_INFO;
+        for (name, value) in [
+            ("rudis_version", metadata.version),
+            ("rudis_git_sha", metadata.git_sha),
+            (
+                "rudis_git_dirty",
+                if metadata.dirty { "true" } else { "false" },
+            ),
+            ("rudis_build_time", metadata.build_time),
+            ("rudis_build_profile", metadata.profile),
+            ("rudis_build_target", metadata.target),
+        ] {
+            assert!(crate::INFO_SERVER
+                .split("\r\n")
+                .any(|line| line == format!("{name}:{value}")));
+        }
+    }
+
+    #[test]
+    fn info_unknown_sections_and_invalid_arguments_follow_resp_errors() {
+        let dispatcher = dispatcher();
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"INFO", b"memory"])),
+            Frame::BulkString(Some(Bytes::new()))
+        );
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"INFO", b"server", b"extra"])),
+            Frame::Error(Bytes::from_static(
+                b"ERR wrong number of arguments for 'info' command"
+            ))
+        );
+        assert_eq!(
+            dispatcher.execute_sync(Frame::Array(Some(vec![
+                Frame::BulkString(Some(Bytes::from_static(b"INFO"))),
+                Frame::Integer(1),
+            ]))),
+            Frame::Error(Bytes::from_static(b"ERR invalid argument type"))
+        );
+    }
+
+    #[test]
+    fn info_is_ready_read_only_and_never_generates_a_persistence_record() {
+        let dispatcher = dispatcher();
+        let request = command(&[b"INFO", b"server"]);
+        let response = dispatcher.execute_sync(request.clone());
+        assert!(!super::is_write_command(&request));
+        assert!(!super::is_successful_mutation(&request, &response));
+        assert!(dispatcher.persistence_record(&request, &response).is_none());
+        assert!(matches!(
+            dispatcher.execute(request),
+            CommandExecution::Ready(Some(Frame::BulkString(Some(_))))
+        ));
     }
 
     #[test]

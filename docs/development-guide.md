@@ -97,6 +97,15 @@ cargo test --all-targets
 
 ## Release 记录规则
 
+### 编译期与运行时来源核对
+
+- `build.rs` 使用标准库完成 Git/dirty/UTC 时间/profile/target 注入，无运行时 Git 命令、时钟查询或新依赖。普通仓库与 worktree 的 HEAD、logs/HEAD、index 和已跟踪源码变更会刷新构建元数据。无 Git 时 SHA 为 `unknown`，状态保守标记为 dirty，允许源码包构建但不能通过发布验真。
+- `src/lib.rs` 的 `BUILD_INFO`、`BUILD_VERSION`、`INFO_SERVER` 为统一公共常量。CLI、INFO、管理 JSON 和徽标不得各自拼接不同来源。INFO 使用静态 Bytes 借用，普通命令路径不增加元数据相关操作。
+- Linux 发布 job 启动实际产物，交叉核对 CLI、RESP 与 `/api/overview`，然后生成 manifest 和 SHA256。清单中的时间必须来自二进制的编译时间，不得拿打包时间冒充。
+- `tests/verify_deployment.py` 用于已授权部署后的只读来源验真。推荐完整目标提交，并提供 `build-manifest.json`；短 SHA 只能检查对应前缀。脚本不得承担读取凭据或更改线上服务的职责。命令、字段与失败语义见 `docs/deployment-verification.md`。
+
+### 版本与发布记录
+
 - 版本 tag 使用用户指定的名字。项目 Cargo package 版本、README 和 tag 应保持一致。
 - Tag 指向经过 CI 的提交。向 `main` 推送提交后等待 `ci` 和 `benchmark-smoke` 通过，再创建带注释 tag 并推送该 tag。
 - 后续阶段按版本递增，为每个 tag 在 README、开发手册和进度页留下范围、提交、CI 和性能数据。

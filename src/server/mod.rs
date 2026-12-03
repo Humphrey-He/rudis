@@ -537,6 +537,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn info_build_metadata_has_exact_bulk_framing_in_a_real_dispatcher_pipeline() {
+        let database = Arc::new(ShardedDb::new(4).unwrap());
+        let executor = Arc::new(Dispatcher::new(database));
+        let (addr, shutdown_tx, server_task) = start_server_with_executor(executor).await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+
+        let mut requests = BytesMut::new();
+        command_frame(&[b"INFO"]).encode(&mut requests);
+        command_frame(&[b"PING"]).encode(&mut requests);
+        command_frame(&[b"INFO", b"server"]).encode(&mut requests);
+        command_frame(&[b"PING"]).encode(&mut requests);
+        client.write_all(&requests).await.unwrap();
+
+        let payload = crate::INFO_SERVER.as_bytes();
+        let header = format!("${}\r\n", payload.len());
+        let mut expected = BytesMut::new();
+        for _ in 0..2 {
+            expected.extend_from_slice(header.as_bytes());
+            expected.extend_from_slice(payload);
+            expected.extend_from_slice(b"\r\n+PONG\r\n");
+        }
+        let mut received = vec![0; expected.len()];
+        timeout(Duration::from_secs(1), client.read_exact(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, expected.as_ref());
+
+        let mut ping = BytesMut::new();
+        command_frame(&[b"PING"]).encode(&mut ping);
+        client.write_all(&ping).await.unwrap();
+        let mut pong = [0; 7];
+        timeout(Duration::from_secs(1), client.read_exact(&mut pong))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&pong, b"+PONG\r\n");
+
+        shutdown_tx.send(true).unwrap();
+        timeout(Duration::from_secs(1), server_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn info_argument_errors_and_unknown_sections_preserve_the_tcp_connection() {
+        let database = Arc::new(ShardedDb::new(4).unwrap());
+        let executor = Arc::new(Dispatcher::new(database));
+        let (addr, shutdown_tx, server_task) = start_server_with_executor(executor).await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let mut decoder = Decoder::with_capacity(1024);
+
+        let mut requests = BytesMut::new();
+        command_frame(&[b"INFO", b"server", b"extra"]).encode(&mut requests);
+        command_frame(&[b"INFO", b"unsupported-section"]).encode(&mut requests);
+        command_frame(&[b"PING"]).encode(&mut requests);
+        client.write_all(&requests).await.unwrap();
+
+        let error = timeout(Duration::from_secs(1), read_frame(&mut client, &mut decoder))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(error, Frame::Error(_)));
+        let empty = timeout(Duration::from_secs(1), read_frame(&mut client, &mut decoder))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(empty, Frame::BulkString(Some(Bytes::new())));
+        let pong = timeout(Duration::from_secs(1), read_frame(&mut client, &mut decoder))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pong, Frame::SimpleString(Bytes::from_static(b"PONG")));
+
+        shutdown_tx.send(true).unwrap();
+        timeout(Duration::from_secs(1), server_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn pipeline_reply_is_flushed_before_blocking_xread() {
         let database = Arc::new(ShardedDb::new(4).unwrap());
         let executor = Arc::new(Dispatcher::new(database));

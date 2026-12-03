@@ -68,6 +68,7 @@
   </ol></nav></nav>
   <article>
     <p class="kicker">编辑导读</p>
+    <p class="note">新增里程碑：<code>feat/build-release-provenance</code> 补齐编译期注入、CLI/INFO/overview/UI 和产物验真的统一来源链路。本轮以独立 PR 和云端门禁交付，现有线上 2.0.0 保持运行；不自动发布或重启服务。</p>
     <p>2.0.0 由 <code>feat/stream-event-bus-and-goredis-compat</code> 分支和 <a href="https://github.com/Humphrey-He/rudis/pull/1">PR #1</a> 交付。功能提交 <code>a2b67b5</code> 的云端 run <code>47024038199</code> 已全绿。发布 tag 必须指向通过全部云端门禁的 main 提交，实际部署提交和校验值见 GitHub Release 附件及线上发布回执。</p>
     <p class="pull">Go RESP2 客户端、缓存常用命令与有界事件流构成本次发布边界；构建、测试和压测均在云端执行。</p>
 
@@ -137,6 +138,8 @@
     <h3>阶段 E · go-redis/v9 与轻量 Stream</h3><p><span class="status">2.0.0 发布里程碑</span> 完成 RESP2 握手与 KV 命令、XADD/XREAD/XLEN/XRANGE、阻塞通知、确定性 AOF ID 和 Go 真实客户端验证。接入边界见 <code>docs/contracts/distillflow-event-bus.md</code>，产物、部署与回滚契约见 <a href="releases/2.0.0.md">2.0.0 发布文档</a>。</p>
 
     <h2 id="sec-6">06 · 部署快照</h2>
+    <h3>构建与发布可追溯性</h3>
+    <p>编译期记录 Git 短/完整 SHA、dirty、UTC 构建时间、profile 和 target；四个入口共用只读常量。INFO 通过静态 Bytes 响应，普通 KV/Stream 路径不增加元数据操作。CI 从实际运行产物生成 <code>build-manifest.json</code> 和 <code>rudis-linux-amd64.sha256</code>，只读部署验真脚本在提交、清单或状态不一致时非零退出。来源契约见 <a href="contracts/build-provenance.md">构建来源契约</a>，操作说明见 <a href="deployment-verification.md">部署验真</a>。已有 2.0.0 不包含新入口，仍采用历史 manifest/文件哈希验真。</p>
     <p>2026-12-03 发布前只读核验：Rudis 旧版本 <code>1.0.0</code> 正常运行，AOF 约 1.65 GB，磁盘余量约 11 GB；VanX 18082/18083 均处于监听。2.0.0 发布先在独立 loopback 端口验证生产 AOF 副本，保留现有 6379/18084 地址与服务配置，仅切换 Rudis 二进制。发布后的精确提交、哈希、冷启动与健康结果记录在 GitHub Release 和 <code>/opt/rudis/releases/2.0.0/</code> 的部署回执中。以下为历史快照。</p>
     <p>2026-12-02 23:33 CST 远端只修改 Rudis systemd 管理地址并重启该服务。当前 <code>rudis.service</code> active，RESP listener 为 <code>127.0.0.1:6379</code>，管理 listener 为 <code>127.0.0.1:18084</code>。管理首页和 <code>/api/metrics</code> 返回 HTTP 200，RESP PING 返回 PONG，旧地址 <code>127.0.0.1:8080</code> 连接被拒绝。VanX Worker 仍在 <code>127.0.0.1:18083</code> 监听；VanX Server 随后只读核验为 <code>activating/auto-restart</code>、MainPID 0、NRestarts 1673、Result <code>exit-code</code>，<code>127.0.0.1:18082/readyz</code> 连接被拒绝。Rudis 操作未修改 VanX 或数据库。</p>
     <p class="caption">线上二进制位于 <code>/opt/rudis/bin/rudis</code>，版本显示 <code>1.0.0</code>，大小 2,608,712 字节，SHA-256 为 <code>a865def620aa219ae7c141ce1bea934b91755133109196797d1d8a2429d91d76</code>。它没有嵌入 Git 提交号，本轮仅切换 systemd 参数，没有更新二进制，因此线上二进制与当前 <code>main</code> 的提交一致性仍未确认。Rudis 进程于 2026-12-02 23:33:37 CST 启动。本轮工作提交已推送至 <code>main</code>。</p>
