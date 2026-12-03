@@ -737,6 +737,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn binary_unknown_command_error_does_not_inject_pipeline_responses() {
+        let database = Arc::new(ShardedDb::new(64).unwrap());
+        let executor = Arc::new(Dispatcher::new(database));
+        let (addr, shutdown_tx, server_task) = start_server_with_executor(executor).await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let mut decoder = Decoder::with_capacity(1024);
+        let mut requests = BytesMut::new();
+        command_frame(&[b"bad\r\n+INJECTED\r\n\0tail"]).encode(&mut requests);
+        command_frame(&[b"PING"]).encode(&mut requests);
+        client.write_all(&requests).await.unwrap();
+
+        let error = timeout(
+            Duration::from_secs(5),
+            read_frame(&mut client, &mut decoder),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let Frame::Error(message) = error else {
+            panic!("unknown command must return an error");
+        };
+        assert!(message.starts_with(b"ERR unknown command "));
+        assert!(!message.contains(&b'\r'));
+        assert!(!message.contains(&b'\n'));
+        let pong = timeout(
+            Duration::from_secs(5),
+            read_frame(&mut client, &mut decoder),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(pong, Frame::SimpleString(Bytes::from_static(b"PONG")));
+
+        shutdown_tx.send(true).unwrap();
+        timeout(Duration::from_secs(5), server_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_quit_and_client_metadata_acks_keep_the_connection_open() {
+        let database = Arc::new(ShardedDb::new(64).unwrap());
+        let executor = Arc::new(Dispatcher::new(database));
+        let (addr, shutdown_tx, server_task) = start_server_with_executor(executor).await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let mut decoder = Decoder::with_capacity(1024);
+        let mut requests = BytesMut::new();
+        for request in [
+            command_frame(&[b"CLIENT", b"SETNAME", b"compat-client"]),
+            command_frame(&[b"CLIENT", b"SETINFO", b"LIB-NAME", b"compat-matrix"]),
+            command_frame(&[b"QUIT", b"extra"]),
+            command_frame(&[b"PING"]),
+        ] {
+            request.encode(&mut requests);
+        }
+        client.write_all(&requests).await.unwrap();
+
+        for expected in [
+            Frame::SimpleString(Bytes::from_static(b"OK")),
+            Frame::SimpleString(Bytes::from_static(b"OK")),
+            Frame::Error(Bytes::from_static(
+                b"ERR wrong number of arguments for 'quit' command",
+            )),
+            Frame::SimpleString(Bytes::from_static(b"PONG")),
+        ] {
+            let received = timeout(
+                Duration::from_secs(5),
+                read_frame(&mut client, &mut decoder),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(received, expected);
+        }
+
+        shutdown_tx.send(true).unwrap();
+        timeout(Duration::from_secs(5), server_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn peer_fin_cancels_a_pending_command_future() {
         let (started_tx, started_rx) = oneshot::channel();
         let dropped = Arc::new(AtomicBool::new(false));

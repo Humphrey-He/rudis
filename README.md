@@ -12,12 +12,13 @@ The `1.0` tag records the original engineering baseline, and `1.0.1` records the
 - Core commands: `PING`, `ECHO`, `GET`, `SET` (`EX`, `PX`, `NX`, `XX`, and internal absolute-deadline options), `DEL`, `EXISTS`, `EXPIRE`, `TTL`, `INCR`, `DECR`, `MGET`, `MSET`, `HSET`, `HGET`, `HDEL`, `HGETALL`, `LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LRANGE`, `SADD`, `SREM`, `SMEMBERS`, and `SISMEMBER`.
 - Version 2.0.0 adds RESP2 Go-client handshake commands, `PTTL`, `INCRBY`, `TYPE`, and a bounded Streams subset (`XADD`, `XREAD`, `XLEN`, and `XRANGE`). Cloud CI and official go-redis/v9 client tests cover this milestone.
 - Asynchronous AOF writer with `always`, `everysec`, and `no` fsync policies, plus startup replay of complete RESP frames.
+- The current development line adds asynchronous `BGREWRITEAOF`, restoring the live keyspace and concurrent writes through a temporary RESP command stream. Its concurrent recovery test is awaiting cloud CI verification. Historical 2.0.0 artifacts do not include this feature.
 - Optional embedded web administration UI with metrics, cursor-based key browsing, command console, and slowlog. The admin listener defaults to loopback and only accepts loopback addresses.
 - GitHub Actions CI for frontend build, formatting, Clippy, tests, and `redis-benchmark` smoke runs.
 
 ## Compatibility boundary
 
-Rudis is not a drop-in implementation of Redis. RESP3, replication, Redis Cluster, transactions, Pub/Sub, Stream consumer groups, Lua scripting, snapshotting, AOF rewrite/compaction, and many Redis commands are not implemented. Persistence recovery currently replays complete valid RESP frames. Check command behavior and failure semantics against your workload before migration.
+Rudis is not a drop-in implementation of Redis. RESP3, replication, Redis Cluster, transactions, Pub/Sub, Stream consumer groups, Lua scripting, RDB snapshots, and many Redis commands are not implemented. AOF rewrite is being added in the current development line and remains subject to cloud verification. Persistence recovery replays complete valid RESP frames. Check command behavior and failure semantics against your workload before migration.
 
 ## Build and run
 
@@ -74,6 +75,7 @@ All project tests and validation runs belong on cloud CI or a dedicated cloud te
 ## Project documents
 
 - `docs/architecture.md` describes module boundaries and shared contracts.
+- `docs/COMPATIBILITY.md` lists the supported single-node RESP2 command subset and tested boundaries.
 - `docs/contracts/distillflow-event-bus.md` describes the Go RESP2, KV and lightweight Stream integration contract delivered in 2.0.0.
 - `docs/releases/2.0.0.md` describes the Linux release artifact, deployment verification, and rollback procedure.
 - `docs/development-guide.md` records contribution rules, quality gates, and release workflow.

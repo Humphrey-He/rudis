@@ -4,7 +4,7 @@
 
 Rudis 使用 Rust 构建面向单机的内存数据服务，当前重点是分片并行、RESP2 零拷贝解析、Pipeline 批量 I/O、低开销指标和单二进制管理面板。版本 1.0 标记当前工程基线，不代表完整复刻 Redis。
 
-当前 package 版本为 `2.0.0`，在 1.0.1 维护基线上新增 go-redis/v9 RESP2 握手兼容、KV/TTL 原子操作和轻量 Stream 事件总线，包含 `XADD`、`XREAD`、`XLEN`、`XRANGE`、阻塞读取消和确定性 AOF ID 回放。原有 TCP Pipeline、分片 String/Hash/List/Set、TTL、近似 maxmemory、嵌入式管理 API/UI、命令指标和 slowlog 保持支持。尚未实现 RESP3、Redis Cluster、跨节点复制、消费者组、Lua、事务、快照与 AOF rewrite/compaction 等能力。能力状态与验证结果以 `docs/progress.html` 为准，发布与回滚契约见 `docs/releases/2.0.0.md`。
+当前 package 版本为 `2.0.0`，已发布能力包括 go-redis/v9 RESP2 握手兼容、KV/TTL 原子操作和轻量 Stream 事件总线，包含 `XADD`、`XREAD`、`XLEN`、`XRANGE`、阻塞读取消和确定性 AOF ID 回放。当前开发线新增异步 `BGREWRITEAOF`，按分片导出有效状态并合并并发增量，待云端门禁验证后再作为已验收能力记录；历史 2.0.0 产物不包含此功能。原有 TCP Pipeline、分片 String/Hash/List/Set、TTL、近似 maxmemory、嵌入式管理 API/UI、命令指标和 slowlog 保持支持。尚未实现 RESP3、Redis Cluster、跨节点复制、消费者组、Lua、事务和 RDB 快照。能力状态与验证结果以 `docs/progress.html` 为准，发布与回滚契约见 `docs/releases/2.0.0.md`。
 
 ## 架构入口
 
@@ -13,6 +13,7 @@ Rudis 使用 Rust 构建面向单机的内存数据服务，当前重点是分�
 - `src/storage/` 管理分片、数据结构、TTL、过期清理、扫描游标和 maxmemory。
 - `src/cmd/` 实现命令解析与分派。命令错误编码为 RESP Error，允许连接继续处理后续帧。
 - `src/persistence/` 管理异步 AOF writer 和启动重放。AOF `always` 在响应前等待同步完成。
+- AOF 重写使用临时 RESP 文件、逐分片快照、首次写入时的 key 基线和有序增量缓冲，最后在写入屏障下 fsync 并原子替换正式文件。磁盘 I/O 和 `.await` 不在分片锁内执行。
 - `src/metrics/` 管理原子统计与定长 slowlog。
 - `src/admin/` 和 `web/` 提供独立管理端口 `127.0.0.1:18084` 的 API 和静态 UI。
 - `tests/` 是集成与边界测试目录。
@@ -118,7 +119,7 @@ cargo test --all-targets
 
 - 基线与可观测性：稳定 CI、记录 P1/P16 数据、补齐管理面板开销对比。
 - 低尾延迟存储：已实现过期索引、每分片每轮最多 64 项的渐进清理和锁外析构；继续测量大 key 操作 P99/P99.9 并评估分批删除。
-- AOF 与启动恢复：已实现启动时修复不完整尾帧并保留完整前缀，协议损坏时拒绝启动且保留日志；继续补充长日志冷启动测量、校验与快照或 rewrite 评估。
+- AOF 与启动恢复：已实现启动时修复不完整尾帧并保留完整前缀，协议损坏时拒绝启动且保留日志。当前开发线加入 `BGREWRITEAOF` 与并发重启恢复集成门禁，云端验证尚待完成；RDB 快照与长日志冷启动数据仍待评估。
 - Redis 兼容性：按公开命令语义逐步增加命令与 RESP3，维护兼容性测试矩阵。
 - 分布式可用性：先定义复制、故障检测、一致性和运维契约，再实现节点间协议与恢复流程。
 

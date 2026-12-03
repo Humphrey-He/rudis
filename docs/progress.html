@@ -80,7 +80,7 @@
     <table><thead><tr><th>领域</th><th>当前状态</th><th>已知边界</th></tr></thead><tbody>
       <tr><td>协议与网络</td><td>RESP2、Bytes 切片、TCP Pipeline、优雅停机、空 buffer 峰值容量回收。2.0 分支完成 go-redis 握手兼容与阻塞命令前 Pipeline 回复刷新</td><td>已验证官方 go-redis/v9 RESP2 客户端，其他协议能力见接入契约</td></tr>
       <tr><td>存储引擎</td><td>分片 String/Hash/List/Set/Stream、TTL、有界裁剪、单调 Stream ID、异步阻塞通知和断连清理</td><td>固定硬件上的前后对照与长时间内存验证仍待补齐</td></tr>
-      <tr><td>持久化</td><td>AOF async writer、always/everysec/no、启动重放和不完整尾帧修复；Stream 具体 ID、裁剪与删除顺序回放测试通过</td><td>快照、rewrite、长日志启动时间仍需评估</td></tr>
+      <tr><td>持久化</td><td>AOF async writer、always/everysec/no、启动重放和不完整尾帧修复；当前分支加入异步 BGREWRITEAOF、逐分片快照、增量合并及重启恢复集成测试</td><td>BGREWRITEAOF 云端门禁待执行；RDB 快照和长日志启动时间仍需评估</td></tr>
       <tr><td>管理面</td><td>独立 HTTP listener、原子指标、游标 key 浏览、Console、带客户端上下文的 Slowlog、命令计数与平均耗时</td><td>已有 hosted runner A/B 初测，差异不稳定，仍需固定云主机复测</td></tr>
       <tr><td>分布式</td><td>尚未交付</td><td>复制、一致性、故障切换与节点协议仍待设计</td></tr>
     </tbody></table>
@@ -123,7 +123,7 @@
       <li>用户已授权合并、tag 与部署。发布仍须等待 main 的 CI、benchmark-smoke 和 Linux 产物门禁全部成功，并先验证生产 AOF 副本重放。</li>
       <li>固定硬件上的主线前后对照及长时间内存稳定性仍待验证，hosted runner 数值仅作 smoke 观测。</li>
       <li>大集合释放可能形成尾延迟尖峰，尚未记录 P99/P99.9 变化曲线。</li>
-      <li>AOF 不完整 EOF 尾帧已有自动修复；长日志冷启动时间、快照与 rewrite 边界仍待测量和设计。</li>
+      <li>AOF 不完整 EOF 尾帧已有自动修复；当前功能分支实现 AOF rewrite 和并发重启恢复用例，待云端 CI 验证后再更新验收状态。RDB 快照与长日志冷启动时间仍待评估。</li>
       <li>Admin 开销已有初步 A/B 数据。需要固定云主机重复测量并观察 P99/P99.9，当前不能据此判断稳定损耗。</li>
       <li>全量 Redis 兼容与跨节点高可用是后续阶段目标。复制语义、数据一致性和故障恢复方案需先明确。</li>
       <li><code>benches/</code> 由用户维护。Agent 不在此目录新增、编辑或删除压测代码。</li>
@@ -133,7 +133,7 @@
     <h2 id="sec-5">05 · 阶段路线</h2>
     <h3>阶段 A · 工程基线与维护版本</h3><p><span class="status">原始基线 tag <code>1.0</code>，维护基线 <code>1.0.1</code>，当前 package <code>2.0.0</code></span></p>
     <h3>阶段 B · Rust 热路径与尾延迟</h3><p><span class="status planned">进行中</span> 已实现多键 DEL 锁外析构、异常大请求后 buffer 容量回收、分片 TTL 索引及每分片每轮最多 64 项的过期清理。管理面已有初测。大 key、P99/P99.9 曲线及固定硬件对照仍待验证。</p>
-    <h3>阶段 C · AOF 恢复与冷启动</h3><p><span class="status planned">进行中</span> AOF 启动时截断 EOF 不完整帧，协议损坏时保留原文件并报错；覆盖截断边界与恢复后追加测试。长日志重放时间、校验、快照和 rewrite 仍待评估。</p>
+    <h3>阶段 C · AOF 恢复与冷启动</h3><p><span class="status planned">云端验收中</span> AOF 启动时截断 EOF 不完整帧，协议损坏时保留原文件并报错。当前功能分支新增异步 BGREWRITEAOF、并发写增量合并、原子替换及全状态重启恢复测试。长日志重放时间与 RDB 快照仍待评估。</p>
     <h3>阶段 D · Redis 兼容与分布式</h3><p><span class="status planned">计划中</span> 建立命令兼容矩阵，再设计复制、故障切换和节点拓扑。重大架构或依赖变更进入用户拍板流程。</p>
     <h3>阶段 E · go-redis/v9 与轻量 Stream</h3><p><span class="status">2.0.0 发布里程碑</span> 完成 RESP2 握手与 KV 命令、XADD/XREAD/XLEN/XRANGE、阻塞通知、确定性 AOF ID 和 Go 真实客户端验证。接入边界见 <code>docs/contracts/distillflow-event-bus.md</code>，产物、部署与回滚契约见 <a href="releases/2.0.0.md">2.0.0 发布文档</a>。</p>
 
