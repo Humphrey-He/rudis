@@ -322,6 +322,7 @@ impl Drop for StreamSubscription<'_> {
 }
 
 impl Shard {
+    #[cfg(test)]
     fn new(hash_builder: RandomState, memory_limit: Option<usize>) -> Self {
         Self::with_aof_eviction_tracking(
             hash_builder,
