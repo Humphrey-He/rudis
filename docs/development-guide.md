@@ -73,7 +73,9 @@ cargo test --all-targets
 - 开发分支从 2026-12-03 已同步的 `origin/main`（提交 `5343ac3`，tag `1.0.1`）创建，分支名为 `feat/stream-event-bus-and-goredis-compat`。
 - 目标包括 go-redis/v9 RESP2 握手、缓存/锁/TTL 常用命令、带有界裁剪的轻量 Stream、异步 `XREAD BLOCK`、确定性 AOF Entry ID 回放和接入契约文档。
 - Go 兼容测试使用官方 `github.com/redis/go-redis/v9`，通过 GitHub Actions 编译 Release 二进制并启动本地回环实例。Stream 并发与 KV 性能验证只在云端 CI 或云测试机运行。
-- 当前分支尚未完成 CI、Go 真实客户端冒烟和云端 KV/Stream benchmark。未通过门禁前不得将其写成已交付版本，不合并、不创建发布 tag、不操作线上服务。
+- 提交 `95debe5` 于 2026-12-03 通过 GitHub Actions run `47023207690` 的 `ci` 与 `benchmark-smoke`。前端构建、fmt、Clippy、121 项 Rust 测试、Release 构建与 5 项官方 go-redis/v9 客户端测试通过。交付 PR 为 `https://github.com/Humphrey-He/rudis/pull/1`，当前等待审查。
+- 同一 hosted runner 交替测量三轮。管理面开启时，`-P 1` SET/GET 中位吞吐为 69,881.20/69,832.40 ops/s，p50 均为 0.391 ms、p99 均为 0.455 ms；`-P 16` 为 1,089,324.62/1,149,425.25 ops/s，p50 为 0.391/0.359 ms、p99 为 0.687/0.495 ms。管理面关闭时，对应吞吐为 70,372.98/71,942.45 与 1,091,703.00/1,136,363.62 ops/s。P1 SET/GET 开启相对关闭变化为 -0.70%/-2.93%，P16 为 -0.22%/+1.15%。
+- Go 并发 Stream 基准的 XADD 为 62,271 ns/op、880 B/op、13 allocs/op，历史单条 XREAD 为 16,378 ns/op、1,080 B/op、20 allocs/op。分配数包含 Go 客户端开销。并发阻塞读取、超时和断连用例通过。固定硬件上的主线前后对照与长时间内存稳定性测试仍待后续验证。
 - 契约和限制见 `docs/contracts/distillflow-event-bus.md`。消费者组、Lua、事务、RESP3、复制和 Cluster 不属于本阶段范围。
 
 ## 管理端口迁移记录
