@@ -179,3 +179,25 @@ jobs:
             rudis-linux-amd64.sha256
           if-no-files-found: error
           retention-days: 14
+
+  rustfmt-patch:
+    name: rustfmt-patch
+    if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'fix/rustfmt-all')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Install stable Rust with rustfmt
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Generate formatting patch
+        run: |
+          cargo fmt --all
+          git diff --binary > rustfmt-fix.patch
+      - name: Upload formatting patch
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustfmt-fix
+          path: rustfmt-fix.patch
+          if-no-files-found: error
