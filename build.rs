@@ -100,7 +100,10 @@ fn main() {
     println!("cargo:rustc-env=RUDIS_GIT_SHA={short}");
     println!("cargo:rustc-env=RUDIS_GIT_SHA_FULL={full}");
     println!("cargo:rustc-env=RUDIS_GIT_DIRTY={dirty}");
-    println!("cargo:rustc-env=RUDIS_BUILD_TIMESTAMP={}", utc_timestamp(seconds));
+    println!(
+        "cargo:rustc-env=RUDIS_BUILD_TIMESTAMP={}",
+        utc_timestamp(seconds)
+    );
     println!("cargo:rustc-env=RUDIS_BUILD_PROFILE={profile}");
     println!("cargo:rustc-env=RUDIS_BUILD_TARGET={target}");
 }

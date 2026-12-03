@@ -597,20 +597,29 @@ mod tests {
         command_frame(&[b"PING"]).encode(&mut requests);
         client.write_all(&requests).await.unwrap();
 
-        let error = timeout(Duration::from_secs(1), read_frame(&mut client, &mut decoder))
-            .await
-            .unwrap()
-            .unwrap();
+        let error = timeout(
+            Duration::from_secs(1),
+            read_frame(&mut client, &mut decoder),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert!(matches!(error, Frame::Error(_)));
-        let empty = timeout(Duration::from_secs(1), read_frame(&mut client, &mut decoder))
-            .await
-            .unwrap()
-            .unwrap();
+        let empty = timeout(
+            Duration::from_secs(1),
+            read_frame(&mut client, &mut decoder),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(empty, Frame::BulkString(Some(Bytes::new())));
-        let pong = timeout(Duration::from_secs(1), read_frame(&mut client, &mut decoder))
-            .await
-            .unwrap()
-            .unwrap();
+        let pong = timeout(
+            Duration::from_secs(1),
+            read_frame(&mut client, &mut decoder),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(pong, Frame::SimpleString(Bytes::from_static(b"PONG")));
 
         shutdown_tx.send(true).unwrap();
