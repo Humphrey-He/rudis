@@ -1,6 +1,6 @@
 # Rudis Go 接入契约
 
-本文定义 `feat/stream-event-bus-and-goredis-compat` 阶段面向 Go `github.com/redis/go-redis/v9` 的 RESP2、缓存和轻量 Stream 接入边界。功能分支的契约以合并前通过的云端 CI 与 Go 集成测试为准。
+本文定义 Rudis `2.0.0` 面向 Go `github.com/redis/go-redis/v9` 的 RESP2、缓存和轻量 Stream 接入边界。交付通过云端 CI 与真实 Go 客户端集成测试验证；部署产物与回滚约束见 `../releases/2.0.0.md`。
 
 ## 客户端连接
 

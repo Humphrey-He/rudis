@@ -2,7 +2,7 @@
 
 Rudis is a Rust in-memory data server with a Redis-compatible RESP2 protocol. It currently focuses on a measured single-node baseline with sharded storage, pipelined TCP I/O, AOF persistence, and an embedded administration UI.
 
-The `1.0` tag records the original engineering baseline, and `1.0.1` is the current maintenance release. The `feat/stream-event-bus-and-goredis-compat` branch begins the planned 2.0 Go-client and lightweight Stream milestone. Its package version remains `1.0.1` until that milestone is reviewed, validated, and released. Rudis supports a documented RESP2 subset and does not claim complete Redis command, RESP3, replication, or cluster compatibility.
+The `1.0` tag records the original engineering baseline, and `1.0.1` records the maintenance baseline. Version `2.0.0` is the Go-client and lightweight Stream milestone delivered through PR #1. Rudis supports a documented RESP2 subset and does not claim complete Redis command, RESP3, replication, or cluster compatibility.
 
 ## Current capabilities
 
@@ -10,7 +10,7 @@ The `1.0` tag records the original engineering baseline, and `1.0.1` is the curr
 - Tokio multi-threaded TCP server with one response flush per batch of complete requests. Empty per-connection buffers release retained capacity above 64 KiB.
 - Hash-sharded in-memory keyspace with configurable power-of-two shard count, TTL cleanup, approximate max-memory eviction, and String, Hash, List, and Set values. Multi-key deletion releases shard locks before destroying removed entries.
 - Core commands: `PING`, `ECHO`, `GET`, `SET` (`EX`, `PX`, `NX`, `XX`, and internal absolute-deadline options), `DEL`, `EXISTS`, `EXPIRE`, `TTL`, `INCR`, `DECR`, `MGET`, `MSET`, `HSET`, `HGET`, `HDEL`, `HGETALL`, `LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LRANGE`, `SADD`, `SREM`, `SMEMBERS`, and `SISMEMBER`.
-- The 2.0 development branch adds RESP2 Go-client handshake commands, `PTTL`, `INCRBY`, `TYPE`, and a bounded Streams subset (`XADD`, `XREAD`, `XLEN`, and `XRANGE`). Cloud CI and official go-redis/v9 client tests passed for this milestone in PR #1, which is awaiting review.
+- Version 2.0.0 adds RESP2 Go-client handshake commands, `PTTL`, `INCRBY`, `TYPE`, and a bounded Streams subset (`XADD`, `XREAD`, `XLEN`, and `XRANGE`). Cloud CI and official go-redis/v9 client tests cover this milestone.
 - Asynchronous AOF writer with `always`, `everysec`, and `no` fsync policies, plus startup replay of complete RESP frames.
 - Optional embedded web administration UI with metrics, cursor-based key browsing, command console, and slowlog. The admin listener defaults to loopback and only accepts loopback addresses.
 - GitHub Actions CI for frontend build, formatting, Clippy, tests, and `redis-benchmark` smoke runs.
@@ -54,11 +54,12 @@ Commit `4628ce5` passed GitHub Actions run `46926980181`, including frontend bui
 
 The Go and Stream milestone at commit `95debe5` passed GitHub Actions run `47023207690` on December 3, 2026. Both `ci` and `benchmark-smoke` succeeded, including 121 Rust tests and five official go-redis/v9 integration tests. The same runner measured three alternating admin-listener enabled/disabled rounds. Median SET/GET throughput with the listener enabled was 69,881/69,832 ops/s at `-P 1` and 1,089,325/1,149,425 ops/s at `-P 16`. With the listener disabled, the corresponding values were 70,373/71,942 and 1,091,703/1,136,364 ops/s. Concurrent Go-client Stream benchmarks measured XADD at 62.271 microseconds/op and historical XREAD at 16.378 microseconds/op. Client-side allocations were 880 B/13 allocations per XADD and 1,080 B/20 allocations per XREAD. Hosted-runner measurements provide smoke evidence only. A fixed-host comparison against main and a long-duration memory test remain open. PR #1 is the delivery boundary for this milestone.
 
-All project tests and validation runs belong on cloud CI or a dedicated cloud test host. The local workstation is reserved for editing, read-only inspection, and Git operations. The online Rudis service is reported separately in `docs/progress.html` because its binary does not expose a source commit identifier, so repository synchronization alone cannot establish deployment parity.
+All project tests and validation runs belong on cloud CI or a dedicated cloud test host. The local workstation is reserved for editing, read-only inspection, and Git operations. Linux deployment artifacts are built on Ubuntu 22.04 for the production host's glibc 2.35 baseline and include a source commit and binary SHA-256 in `build-info.json`. Release assets and the deployment receipt, rather than repository synchronization alone, establish deployment provenance. See `docs/releases/2.0.0.md` for the deployment and rollback contract.
 
 ## Project documents
 
 - `docs/architecture.md` describes module boundaries and shared contracts.
-- `docs/contracts/distillflow-event-bus.md` describes the Go RESP2, KV and lightweight Stream integration contract being developed for 2.0.
+- `docs/contracts/distillflow-event-bus.md` describes the Go RESP2, KV and lightweight Stream integration contract delivered in 2.0.0.
+- `docs/releases/2.0.0.md` describes the Linux release artifact, deployment verification, and rollback procedure.
 - `docs/development-guide.md` records contribution rules, quality gates, and release workflow.
 - `docs/progress.html` tracks completed milestones, verified measurements, open engineering work, and the next phase.

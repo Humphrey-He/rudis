@@ -4,7 +4,7 @@
 
 Rudis 使用 Rust 构建面向单机的内存数据服务，当前重点是分片并行、RESP2 零拷贝解析、Pipeline 批量 I/O、低开销指标和单二进制管理面板。版本 1.0 标记当前工程基线，不代表完整复刻 Redis。
 
-当前 `main` 对应 1.0.1 维护版本，包含 RESP2、TCP Pipeline、按 key 哈希分片的内存存储、String/Hash/List/Set、TTL 与近似 maxmemory 淘汰、AOF append/fsync、嵌入式管理 API/UI、命令指标和 slowlog。`feat/stream-event-bus-and-goredis-compat` 是规划中的 2.0 接入开发分支，目标为 go-redis/v9 RESP2 兼容、KV/限流命令补齐和轻量 Stream 事件总线。该分支通过云端门禁并发布前，不作为已验证能力。尚未实现 RESP3、Redis Cluster、跨节点复制、快照与 AOF rewrite/compaction 等能力。能力状态与验证结果以 `docs/progress.html` 为准。
+当前 package 版本为 `2.0.0`，在 1.0.1 维护基线上新增 go-redis/v9 RESP2 握手兼容、KV/TTL 原子操作和轻量 Stream 事件总线，包含 `XADD`、`XREAD`、`XLEN`、`XRANGE`、阻塞读取消和确定性 AOF ID 回放。原有 TCP Pipeline、分片 String/Hash/List/Set、TTL、近似 maxmemory、嵌入式管理 API/UI、命令指标和 slowlog 保持支持。尚未实现 RESP3、Redis Cluster、跨节点复制、消费者组、Lua、事务、快照与 AOF rewrite/compaction 等能力。能力状态与验证结果以 `docs/progress.html` 为准，发布与回滚契约见 `docs/releases/2.0.0.md`。
 
 ## 架构入口
 
@@ -102,6 +102,8 @@ cargo test --all-targets
 - 后续阶段按版本递增，为每个 tag 在 README、开发手册和进度页留下范围、提交、CI 和性能数据。
 - 测量需要注明硬件/runner、操作系统、build profile、命令行参数、pipeline 深度、样本规模和至少一个延迟分位数。
 - 本机不得运行项目测试或压测；所有质量门禁和性能验证都通过云端 CI 或专用云测试主机完成。
+- 2.0.0 起，部署产物由 Ubuntu 22.04 云端 job 构建并附带 `build-info.json`，记录源提交、版本和二进制 SHA-256。合并后等待 main 的全部门禁成功，再为同一提交打 tag、发布产物并部署。
+- 生产部署只替换 Rudis 二进制，保留既有 loopback 地址、内存限额和 AOF 策略。先对 AOF 副本验证新版本启动；SIGINT 优雅停止后保存旧二进制及最终 AOF，再原子切换。回滚限制与检查项见发布文档。
 
 ## 路线图
 
