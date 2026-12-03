@@ -120,7 +120,7 @@
     <p>Go 并发 XADD 为 62,271 ns/op、880 B/op、13 allocs/op；历史单条 XREAD 为 16,378 ns/op、1,080 B/op、20 allocs/op。分配指标包含 Go 客户端开销，阻塞读取的唤醒、超时和断连由独立集成测试覆盖。</p>
     <h2 id="sec-4">04 · 风险与待验证项</h2>
     <ul>
-      <li>2.1.0 发布使用 package 版本更新后的 main commit，必须等待对应 CI、benchmark-smoke 和 Linux 产物门禁全绿，再打同名 tag。</li>
+      <li>2.1.0 已以 clean commit <code>61086116f969253e28e0432cb388882c0a3efacc</code> 发布并部署。后续固定硬件 P99/P99.9、生产长 AOF 冷启动和大 key 延迟仍待测量。</li>
       <li>固定硬件上的主线前后对照及长时间内存稳定性仍待验证，hosted runner 数值仅作 smoke 观测。</li>
       <li>大集合释放可能形成尾延迟尖峰，尚未记录 P99/P99.9 变化曲线。</li>
       <li>AOF 不完整 EOF 尾帧修复、BGREWRITEAOF 和并发重启恢复用例已通过云端 CI。生产长日志冷启动数据和 RDB 快照仍待评估。</li>
@@ -138,6 +138,10 @@
     <h3>阶段 E · go-redis/v9 与轻量 Stream</h3><p><span class="status">2.0.0 发布里程碑</span> 完成 RESP2 握手与 KV 命令、XADD/XREAD/XLEN/XRANGE、阻塞通知、确定性 AOF ID 和 Go 真实客户端验证。接入边界见 <code>docs/contracts/distillflow-event-bus.md</code>，产物、部署与回滚契约见 <a href="releases/2.0.0.md">2.0.0 发布文档</a>。</p>
 
     <h2 id="sec-6">06 · 部署快照</h2>
+    <h3>Rudis 2.1.0 生产部署</h3>
+    <p>2026-12-04 01:48 CST，clean commit <code>61086116f969253e28e0432cb388882c0a3efacc</code> 部署完成。GitHub Actions run <code>47162088282</code> 的 <code>ci</code>、<code>linux-release</code>、<code>benchmark-smoke</code> 全绿。运行二进制 SHA-256 为 <code>df6c65c3d59be2b469e6265ab48e7aede3686e8fba07714238a5458f6c37d4f2</code>，与清单一致；版本验真、RESP PING、管理首页、<code>/api/overview</code> 与 <code>/api/metrics</code> 均通过。RESP 6379 与管理 18084 只绑定 loopback，8080 已释放。</p>
+    <p>按用户授权清空 Rudis 全部键和三份 AOF（合计 4,938,777,073 bytes）。部署后 64 个分片均为零键，AOF 文件为 0 bytes，磁盘可用空间由约 6.8G 增至 12G。VanX Server/Worker PID 分别仍为 <code>1568005</code>/<code>1568002</code>，18082/18083 listener 未改变，<code>18082/readyz</code> 返回 200。<a href="releases/2.1.0.md">发布、压测和回滚记录</a></p>
+    <p>GitHub hosted Ubuntu 26.04 三轮交替 smoke 中位数，P1 SET/GET 为 168,350/171,527 QPS（p50 0.151/0.151 ms，p99 0.239/0.231 ms）；P16 为 1,524,390/2,155,173 QPS（p50 0.519/0.239 ms，p99 0.943/0.559 ms）。</p>
     <h3>构建与发布可追溯性</h3>
     <p>编译期记录 Git 短/完整 SHA、dirty、UTC 构建时间、profile 和 target；四个入口共用只读常量。INFO 通过静态 Bytes 响应，普通 KV/Stream 路径不增加元数据操作。CI 从实际运行产物生成 <code>build-manifest.json</code> 和 <code>rudis-linux-amd64.sha256</code>，只读部署验真脚本在提交、清单或状态不一致时非零退出。来源契约见 <a href="contracts/build-provenance.md">构建来源契约</a>，操作说明见 <a href="deployment-verification.md">部署验真</a>。已有 2.0.0 不包含新入口，仍采用历史 manifest/文件哈希验真。</p>
     <p>2026-12-03 发布前只读核验：Rudis 旧版本 <code>1.0.0</code> 正常运行，AOF 约 1.65 GB，磁盘余量约 11 GB；VanX 18082/18083 均处于监听。2.0.0 发布先在独立 loopback 端口验证生产 AOF 副本，保留现有 6379/18084 地址与服务配置，仅切换 Rudis 二进制。发布后的精确提交、哈希、冷启动与健康结果记录在 GitHub Release 和 <code>/opt/rudis/releases/2.0.0/</code> 的部署回执中。以下为历史快照。</p>
@@ -146,7 +150,7 @@
   </article>
   <aside class="side">
     <section><h2>本期状态</h2><p><span class="status">Rudis 2.1.0</span></p><p>单机兼容 · AOF 重写 · 构建追溯</p></section>
-    <section><h2>质量门禁</h2><p>合并提交 run 47129485040 全绿<br>版本化构建 CI 待完成</p></section>
+    <section><h2>质量门禁</h2><p>2.1.0 commit 6108611<br>CI、Linux release 与 benchmark-smoke 全绿</p></section>
     <section><h2>数据缺口</h2><p>固定硬件 P99/P99.9<br>生产长 AOF 冷启动<br>大 key 延迟</p></section>
     <section><h2>约束</h2><p>benches/ 由用户维护<br>CI runner 数值只作 smoke 参考</p></section>
     <section><h2>项目文件</h2><p><a href="../README.md">README</a><br><a href="development-guide.md">开发手册</a><br><a href="architecture.md">架构契约</a></p></section>

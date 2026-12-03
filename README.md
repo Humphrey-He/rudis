@@ -4,6 +4,8 @@ Rudis is a Rust in-memory data server with a Redis-compatible RESP2 protocol. It
 
 The `1.0` tag records the original engineering baseline, and `1.0.1` records the maintenance baseline. Version `2.0.0` introduced the Go-client and lightweight Stream milestone. Version `2.1.0` adds asynchronous AOF rewriting, compatibility acceptance coverage, and build provenance. Rudis supports a documented RESP2 subset and does not claim complete Redis command, RESP3, replication, or cluster compatibility.
 
+Version 2.1.0 was deployed on 2026-12-04. Its source commit, CI results, artifact hash, and deployment checks are recorded in [the release receipt](docs/releases/2.1.0.md).
+
 ## Current capabilities
 
 - RESP2 request parsing with `bytes::Bytes` payload slices and buffered pipelining.
