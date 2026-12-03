@@ -32,4 +32,4 @@
 
 所有构建、前端安装、fmt、Clippy、测试和既有压测均在云端执行；本机只编辑、只读检查、Git及必要产物传输。benches/不改。新增字段是编译期常量，RESP普通命令路径不得增加锁、Git查询、时间查询或动态分配。管理HTTP序列化和CLI输出不属于RESP数据热路径。
 
-本轮交付：推送独立分支、创建PR并等待云端 ci、linux-release 和 benchmark-smoke 全绿；不自动合并、打发布tag或重启线上服务。现有线上2.0.0的部署授权不扩展为本轮新版本的自动发布授权。
+该交付已通过 PR #2、后续集成 PR #5 合入 main。合并提交 `f063874` 的 `ci`、`linux-release` 和 `benchmark-smoke` 全绿。2.1.0 的版本化发布与部署结果记录在 `docs/releases/2.1.0.md`。

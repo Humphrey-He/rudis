@@ -4,7 +4,7 @@
 
 Rudis 使用 Rust 构建面向单机的内存数据服务，当前重点是分片并行、RESP2 零拷贝解析、Pipeline 批量 I/O、低开销指标和单二进制管理面板。版本 1.0 标记当前工程基线，不代表完整复刻 Redis。
 
-当前 package 版本为 `2.0.0`，已发布能力包括 go-redis/v9 RESP2 握手兼容、KV/TTL 原子操作和轻量 Stream 事件总线，包含 `XADD`、`XREAD`、`XLEN`、`XRANGE`、阻塞读取消和确定性 AOF ID 回放。当前开发线新增异步 `BGREWRITEAOF`，按分片导出有效状态并合并并发增量，待云端门禁验证后再作为已验收能力记录；历史 2.0.0 产物不包含此功能。原有 TCP Pipeline、分片 String/Hash/List/Set、TTL、近似 maxmemory、嵌入式管理 API/UI、命令指标和 slowlog 保持支持。尚未实现 RESP3、Redis Cluster、跨节点复制、消费者组、Lua、事务和 RDB 快照。能力状态与验证结果以 `docs/progress.html` 为准，发布与回滚契约见 `docs/releases/2.0.0.md`。
+当前 package 版本为 `2.1.0`。在 2.0.0 的 go-redis/v9 RESP2 握手、KV/TTL 原子操作和轻量 Stream（`XADD`、`XREAD`、`XLEN`、`XRANGE`）基础上，本版本加入异步 `BGREWRITEAOF`、单机命令兼容验收矩阵和可追溯构建元数据。AOF rewrite 并发恢复、Rust 质量门禁、真实 Go 客户端与云端 smoke 已通过 GitHub Actions。历史 2.0.0 产物不包含这些新增功能。原有 TCP Pipeline、分片 String/Hash/List/Set、TTL、近似 maxmemory、嵌入式管理 API/UI、命令指标和 slowlog 保持支持。尚未实现 RESP3、Redis Cluster、跨节点复制、消费者组、Lua、事务和 RDB 快照。能力状态与验证结果以 `docs/progress.html` 为准，发布与回滚契约见 `docs/releases/2.1.0.md`。
 
 ## 架构入口
 
@@ -79,6 +79,13 @@ cargo test --all-targets
 - Go 并发 Stream 基准的 XADD 为 62,271 ns/op、880 B/op、13 allocs/op，历史单条 XREAD 为 16,378 ns/op、1,080 B/op、20 allocs/op。分配数包含 Go 客户端开销。并发阻塞读取、超时和断连用例通过。固定硬件上的主线前后对照与长时间内存稳定性测试仍待后续验证。
 - 契约和限制见 `docs/contracts/distillflow-event-bus.md`。消费者组、Lua、事务、RESP3、复制和 Cluster 不属于本阶段范围。
 
+## 2.1 AOF 重写与构建来源追溯
+
+- PR #5 将兼容性验收、异步 `BGREWRITEAOF` 和来源元数据集成到 main。其合并提交 `f063874` 的 GitHub Actions run `47129485040` 中 `ci`、`linux-release`、`benchmark-smoke` 均通过。
+- 云端覆盖 Rust 全目标测试、fmt/Clippy、官方 go-redis/v9、真实客户端兼容矩阵、并发 Stream smoke 与 Linux 发布产物验真。BGREWRITEAOF 并发写入、重写替换和 AOF 恢复集成测试通过。
+- 同一 hosted runner 的 admin-enabled median QPS 为 `-P 1` SET/GET 53,418.80/52,192.07、`-P 16` 856,164.38/884,955.75；Stream XADD/XREAD 分别为 89,558/26,996 ns/op。runner 不固定，数据只作 smoke 观察。
+- 版本化发布将 Cargo package、README 和 tag 一致设为 `2.1.0`，并在 tag 对应的 Actions artifact 中核对完整 commit、dirty 状态及 SHA-256。发布与部署记录见 `docs/releases/2.1.0.md`。
+
 ## 管理端口迁移记录
 
 - 提交 `a86c4d4` 将默认管理 listener、README、WebUI 代理、负载工具和探测测试统一到 `127.0.0.1:18084`，RESP 继续使用 `127.0.0.1:6379`。远端先确认 `18084` 空闲，随后只修改 Rudis systemd unit 并重启 Rudis，未更换线上二进制。
@@ -112,14 +119,14 @@ cargo test --all-targets
 - 后续阶段按版本递增，为每个 tag 在 README、开发手册和进度页留下范围、提交、CI 和性能数据。
 - 测量需要注明硬件/runner、操作系统、build profile、命令行参数、pipeline 深度、样本规模和至少一个延迟分位数。
 - 本机不得运行项目测试或压测；所有质量门禁和性能验证都通过云端 CI 或专用云测试主机完成。
-- 2.0.0 起，部署产物由 Ubuntu 22.04 云端 job 构建并附带 `build-info.json`，记录源提交、版本和二进制 SHA-256。合并后等待 main 的全部门禁成功，再为同一提交打 tag、发布产物并部署。
+- 2.0.0 起，部署产物由 Ubuntu 22.04 云端 job 构建并附带 `build-info.json`，记录源提交、版本和二进制 SHA-256。每次版本更新后等待对应 main 提交的全部门禁成功，再为同一提交打 tag、发布产物并部署。
 - 生产部署只替换 Rudis 二进制，保留既有 loopback 地址、内存限额和 AOF 策略。先对 AOF 副本验证新版本启动；SIGINT 优雅停止后保存旧二进制及最终 AOF，再原子切换。回滚限制与检查项见发布文档。
 
 ## 路线图
 
 - 基线与可观测性：稳定 CI、记录 P1/P16 数据、补齐管理面板开销对比。
 - 低尾延迟存储：已实现过期索引、每分片每轮最多 64 项的渐进清理和锁外析构；继续测量大 key 操作 P99/P99.9 并评估分批删除。
-- AOF 与启动恢复：已实现启动时修复不完整尾帧并保留完整前缀，协议损坏时拒绝启动且保留日志。当前开发线加入 `BGREWRITEAOF` 与并发重启恢复集成门禁，云端验证尚待完成；RDB 快照与长日志冷启动数据仍待评估。
+- AOF 与启动恢复：已实现启动时修复不完整尾帧并保留完整前缀，协议损坏时拒绝启动且保留日志。`BGREWRITEAOF` 与并发重启恢复集成门禁已通过云端 CI；RDB 快照与长日志冷启动数据仍待评估。
 - Redis 兼容性：按公开命令语义逐步增加命令与 RESP3，维护兼容性测试矩阵。
 - 分布式可用性：先定义复制、故障检测、一致性和运维契约，再实现节点间协议与恢复流程。
 

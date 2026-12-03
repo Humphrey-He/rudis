@@ -3,7 +3,7 @@
 ## 产品与交付边界
 单机、明确RESP2命令子集、AOF恢复、Admin可观测。明确不实现RESP3/Cluster/Replication/Lua/MULTI-EXEC。保留现有轻量Stream子集，不借矩阵扩展消费者组等功能。
 
-本分支从已通过门禁的 feat/build-release-provenance@5ce40a9 继续，前序PR#2尚未合并。新矩阵单独PR，以前序分支为base注明依赖；不合并、不打tag或部署。所有build/fmt/clippy/tests/benchmarks仅云端；benches/不得修改。
+执行时本分支从 feat/build-release-provenance@5ce40a9 继续，并以单独 PR 标注依赖。该矩阵、客户端门禁与 BGREWRITEAOF 后续由 PR #5 集成进 main，合并提交 `f063874` 的云端 CI 全绿。所有 build/fmt/clippy/tests/benchmarks 仅在云端执行；`benches/` 不得修改。
 
 当前交付还包含异步 `BGREWRITEAOF`。它必须验证旧 AOF 在重写窗口持续接收写入、临时文件原子切换、文件缩小和重启后内容/类型/绝对 TTL 一致；这一高负载集成用例仅在云端运行。Admin overview 需同时暴露 AOF 开关、文件大小、重写状态和耗时。
 

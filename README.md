@@ -2,7 +2,7 @@
 
 Rudis is a Rust in-memory data server with a Redis-compatible RESP2 protocol. It currently focuses on a measured single-node baseline with sharded storage, pipelined TCP I/O, AOF persistence, and an embedded administration UI.
 
-The `1.0` tag records the original engineering baseline, and `1.0.1` records the maintenance baseline. Version `2.0.0` is the Go-client and lightweight Stream milestone delivered through PR #1. Rudis supports a documented RESP2 subset and does not claim complete Redis command, RESP3, replication, or cluster compatibility.
+The `1.0` tag records the original engineering baseline, and `1.0.1` records the maintenance baseline. Version `2.0.0` introduced the Go-client and lightweight Stream milestone. Version `2.1.0` adds asynchronous AOF rewriting, compatibility acceptance coverage, and build provenance. Rudis supports a documented RESP2 subset and does not claim complete Redis command, RESP3, replication, or cluster compatibility.
 
 ## Current capabilities
 
@@ -11,14 +11,15 @@ The `1.0` tag records the original engineering baseline, and `1.0.1` records the
 - Hash-sharded in-memory keyspace with configurable power-of-two shard count, TTL cleanup, approximate max-memory eviction, and String, Hash, List, and Set values. Multi-key deletion releases shard locks before destroying removed entries.
 - Core commands: `PING`, `ECHO`, `GET`, `SET` (`EX`, `PX`, `NX`, `XX`, and internal absolute-deadline options), `DEL`, `EXISTS`, `EXPIRE`, `TTL`, `INCR`, `DECR`, `MGET`, `MSET`, `HSET`, `HGET`, `HDEL`, `HGETALL`, `LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LRANGE`, `SADD`, `SREM`, `SMEMBERS`, and `SISMEMBER`.
 - Version 2.0.0 adds RESP2 Go-client handshake commands, `PTTL`, `INCRBY`, `TYPE`, and a bounded Streams subset (`XADD`, `XREAD`, `XLEN`, and `XRANGE`). Cloud CI and official go-redis/v9 client tests cover this milestone.
+- Version 2.1.0 adds the single-node compatibility matrix, real-client acceptance checks, and build provenance.
 - Asynchronous AOF writer with `always`, `everysec`, and `no` fsync policies, plus startup replay of complete RESP frames.
-- The current development line adds asynchronous `BGREWRITEAOF`, restoring the live keyspace and concurrent writes through a temporary RESP command stream. Its concurrent recovery test is awaiting cloud CI verification. Historical 2.0.0 artifacts do not include this feature.
+- Version 2.1.0 adds asynchronous `BGREWRITEAOF`, restoring the live keyspace and concurrent writes through a temporary RESP command stream. Recovery and concurrent-write coverage passed cloud CI. Historical 2.0.0 artifacts do not include this feature.
 - Optional embedded web administration UI with metrics, cursor-based key browsing, command console, and slowlog. The admin listener defaults to loopback and only accepts loopback addresses.
 - GitHub Actions CI for frontend build, formatting, Clippy, tests, and `redis-benchmark` smoke runs.
 
 ## Compatibility boundary
 
-Rudis is not a drop-in implementation of Redis. RESP3, replication, Redis Cluster, transactions, Pub/Sub, Stream consumer groups, Lua scripting, RDB snapshots, and many Redis commands are not implemented. AOF rewrite is being added in the current development line and remains subject to cloud verification. Persistence recovery replays complete valid RESP frames. Check command behavior and failure semantics against your workload before migration.
+Rudis is not a drop-in implementation of Redis. RESP3, replication, Redis Cluster, transactions, Pub/Sub, Stream consumer groups, Lua scripting, RDB snapshots, and many Redis commands are not implemented. Persistence recovery replays complete valid RESP frames. Check command behavior and failure semantics against your workload before migration.
 
 ## Build and run
 
@@ -60,6 +61,8 @@ Unknown commits, dirty or non-release builds, inconsistent metadata and failed r
 
 Run frontend builds, Rust quality gates, tests, and benchmark smoke checks through GitHub Actions or another cloud test host. Do not run project tests, load/stress tests, bulk data operations, or I/O tests on the local workstation.
 
+The 2.1.0 feature baseline at `f063874` passed GitHub Actions run `47129485040` across `ci`, `linux-release`, and `benchmark-smoke`. Admin-enabled median throughput was 53,418.80/52,192.07 SET/GET ops/s at `-P 1` and 856,164.38/884,955.75 at `-P 16`. Concurrent Stream smoke measured XADD/XREAD at 89,558/26,996 ns/op. The hosted runner is not fixed, so these values are smoke observations, not a controlled comparison.
+
 The current CI benchmark smoke job runs SET and GET with `redis-benchmark`, using `-P 1` and `-P 16`. On the `1.0` tag commit, GitHub Actions run `46846484430` (commit `1884f92`, December 2, 2026) observed `-P 1` SET 53,163 / GET 52,882 ops/s with p50 0.503 / 0.511 ms, and `-P 16` SET 857,633 / GET 857,633 ops/s with p50 0.503 / 0.495 ms. Hosted runner hardware is not fixed, so these are smoke observations and do not establish a performance gain over an earlier run. The user maintains `benches/`. Agents may review existing benchmarks and run them only in a cloud environment, but should not edit that directory.
 
 The first storage and persistence hardening milestone is recorded at commit `18ce9a1`. AOF startup now repairs an incomplete final RESP frame while preserving complete frames and refusing protocol corruption. Expiry cleanup uses a deadline index, processes at most 64 expired entries per shard per pass, and drops reclaimed entries after releasing the shard lock. The administration metrics now include per-command counts and average duration, plus client address and shard context in slowlog entries. Cloud verification passed with 61 library unit tests, 25 integration/example tests, six Criterion smoke cases, and 14 Python workload-helper tests. GitHub Actions run `46860575406` passed frontend build, formatting, Clippy, all-target tests, Release build, and benchmark smoke. Its Azure-hosted Ubuntu 26.04 smoke run observed `-P 1` SET 53,219.80 / GET 52,603.89 ops/s with p50 0.503 / 0.503 ms, and `-P 16` SET 856,164.38 / GET 877,193.00 ops/s with p50 0.511 / 0.479 ms. Runner hardware is not fixed, so these measurements are smoke observations rather than a controlled before/after comparison.
@@ -70,13 +73,14 @@ Commit `4628ce5` passed GitHub Actions run `46926980181`, including frontend bui
 
 The Go and Stream milestone at commit `95debe5` passed GitHub Actions run `47023207690` on December 3, 2026. Both `ci` and `benchmark-smoke` succeeded, including 121 Rust tests and five official go-redis/v9 integration tests. The same runner measured three alternating admin-listener enabled/disabled rounds. Median SET/GET throughput with the listener enabled was 69,881/69,832 ops/s at `-P 1` and 1,089,325/1,149,425 ops/s at `-P 16`. With the listener disabled, the corresponding values were 70,373/71,942 and 1,091,703/1,136,364 ops/s. Concurrent Go-client Stream benchmarks measured XADD at 62.271 microseconds/op and historical XREAD at 16.378 microseconds/op. Client-side allocations were 880 B/13 allocations per XADD and 1,080 B/20 allocations per XREAD. Hosted-runner measurements provide smoke evidence only. A fixed-host comparison against main and a long-duration memory test remain open. PR #1 is the delivery boundary for this milestone.
 
-All project tests and validation runs belong on cloud CI or a dedicated cloud test host. The local workstation is reserved for editing, read-only inspection, and Git operations. Linux deployment artifacts are built on Ubuntu 22.04 for the production host's glibc 2.35 baseline and include a source commit and binary SHA-256 in `build-info.json`. Release assets and the deployment receipt, rather than repository synchronization alone, establish deployment provenance. See `docs/releases/2.0.0.md` for the deployment and rollback contract.
+All project tests and validation runs belong on cloud CI or a dedicated cloud test host. The local workstation is reserved for editing, read-only inspection, and Git operations. Linux deployment artifacts are built on Ubuntu 22.04 for the production host's glibc 2.35 baseline and include a source commit and binary SHA-256 in `build-info.json`. Release assets and the deployment receipt, rather than repository synchronization alone, establish deployment provenance. See `docs/releases/2.1.0.md` for the current deployment and rollback contract and `docs/releases/2.0.0.md` for the earlier release.
 
 ## Project documents
 
 - `docs/architecture.md` describes module boundaries and shared contracts.
 - `docs/COMPATIBILITY.md` lists the supported single-node RESP2 command subset and tested boundaries.
 - `docs/contracts/distillflow-event-bus.md` describes the Go RESP2, KV and lightweight Stream integration contract delivered in 2.0.0.
+- `docs/releases/2.1.0.md` records AOF rewriting, compatibility acceptance, build provenance, and the current deployment and rollback contract.
 - `docs/releases/2.0.0.md` describes the Linux release artifact, deployment verification, and rollback procedure.
 - `docs/development-guide.md` records contribution rules, quality gates, and release workflow.
 - `docs/progress.html` tracks completed milestones, verified measurements, open engineering work, and the next phase.
