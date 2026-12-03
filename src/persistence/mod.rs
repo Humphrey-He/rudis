@@ -18,8 +18,8 @@ use thiserror::Error;
 use tokio::{
     fs::{File, OpenOptions},
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter},
-    sync::{mpsc, oneshot, Mutex},
-    task::{JoinHandle, OwnedMutexGuard},
+    sync::{mpsc, oneshot, Mutex, OwnedMutexGuard},
+    task::JoinHandle,
     time::{self, MissedTickBehavior},
 };
 
@@ -475,7 +475,7 @@ async fn run_writer(
                 match write_result {
                     Ok(()) => {
                         let batch_size = u64::try_from(batch.len()).unwrap_or(u64::MAX);
-                        let _ = shared.file_size_bytes.fetch_update(
+                        let _ = shared.file_size_bytes.try_update(
                             Ordering::Relaxed,
                             Ordering::Relaxed,
                             |size| Some(size.saturating_add(batch_size)),
