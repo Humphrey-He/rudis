@@ -4,7 +4,7 @@
 
 Rudis 使用 Rust 构建面向单机的内存数据服务，当前重点是分片并行、RESP2 零拷贝解析、Pipeline 批量 I/O、低开销指标和单二进制管理面板。版本 1.0 标记当前工程基线，不代表完整复刻 Redis。
 
-当前主线包含 RESP2、TCP Pipeline、按 key 哈希分片的内存存储、String/Hash/List/Set、TTL 与近似 maxmemory 淘汰、AOF append/fsync、嵌入式管理 API/UI、命令指标和 slowlog。尚未实现 RESP3、Redis Cluster、跨节点复制、快照与 AOF rewrite/compaction 等能力。能力状态与验证结果以 `docs/progress.html` 为准。
+当前 package 版本为 `2.0.0`，在 1.0.1 维护基线上新增 go-redis/v9 RESP2 握手兼容、KV/TTL 原子操作和轻量 Stream 事件总线，包含 `XADD`、`XREAD`、`XLEN`、`XRANGE`、阻塞读取消和确定性 AOF ID 回放。原有 TCP Pipeline、分片 String/Hash/List/Set、TTL、近似 maxmemory、嵌入式管理 API/UI、命令指标和 slowlog 保持支持。尚未实现 RESP3、Redis Cluster、跨节点复制、消费者组、Lua、事务、快照与 AOF rewrite/compaction 等能力。能力状态与验证结果以 `docs/progress.html` 为准，发布与回滚契约见 `docs/releases/2.0.0.md`。
 
 ## 架构入口
 
@@ -16,6 +16,7 @@ Rudis 使用 Rust 构建面向单机的内存数据服务，当前重点是分�
 - `src/metrics/` 管理原子统计与定长 slowlog。
 - `src/admin/` 和 `web/` 提供独立管理端口 `127.0.0.1:18084` 的 API 和静态 UI。
 - `tests/` 是集成与边界测试目录。
+- `tests/compat_goredis/` 是独立的 Go `go-redis/v9` 跨语言兼容测试模块，验证真实 RESP2 客户端握手和 Stream 读写。
 - `benches/` 由用户维护，Agent 不得创建、编辑、删除或格式化其中内容。Agent 可以查看既有基准，在云端运行并报告结果。
 
 跨模块改动先确认 `src/lib.rs`、`protocol::Frame`、`CommandExecutor`、存储 API 或 metrics 类型的公共契约。子 Agent 只修改 `AGENTS.md` 分配的目录。
@@ -67,6 +68,16 @@ cargo test --all-targets
 - 主线代码基线 `16ac54c` 与云端验证规则提交 `183a563` 的 GitHub Actions run `46901104357` 全绿，包含前端构建、fmt、Clippy、全目标测试、Release 构建和 benchmark-smoke。该轮 `-P 1` SET/GET 为 53,879.31 / 52,603.89 ops/s（p50 0.503 / 0.503 ms），`-P 16` 为 863,557.88 / 884,955.75 ops/s（p50 0.511 / 0.479 ms）。
 - 2026-12-02 线上只读核验显示 `rudis.service` 正常运行，RESP PING 返回 PONG。线上二进制版本为 `1.0.0`，SHA-256 为 `a865def620aa219ae7c141ce1bea934b91755133109196797d1d8a2429d91d76`，未嵌入 Git 提交号；本地 `main` 与 `origin/main` 同步，但部署提交一致性无法确认。
 
+## 2.0 Go 接入与轻量事件总线开发
+
+- 开发分支从 2026-12-03 已同步的 `origin/main`（提交 `5343ac3`，tag `1.0.1`）创建，分支名为 `feat/stream-event-bus-and-goredis-compat`。
+- 目标包括 go-redis/v9 RESP2 握手、缓存/锁/TTL 常用命令、带有界裁剪的轻量 Stream、异步 `XREAD BLOCK`、确定性 AOF Entry ID 回放和接入契约文档。
+- Go 兼容测试使用官方 `github.com/redis/go-redis/v9`，通过 GitHub Actions 编译 Release 二进制并启动本地回环实例。Stream 并发与 KV 性能验证只在云端 CI 或云测试机运行。
+- 提交 `95debe5` 于 2026-12-03 通过 GitHub Actions run `47023207690` 的 `ci` 与 `benchmark-smoke`。前端构建、fmt、Clippy、121 项 Rust 测试、Release 构建与 5 项官方 go-redis/v9 客户端测试通过。交付 PR 为 `https://github.com/Humphrey-He/rudis/pull/1`，当前等待审查。
+- 同一 hosted runner 交替测量三轮。管理面开启时，`-P 1` SET/GET 中位吞吐为 69,881.20/69,832.40 ops/s，p50 均为 0.391 ms、p99 均为 0.455 ms；`-P 16` 为 1,089,324.62/1,149,425.25 ops/s，p50 为 0.391/0.359 ms、p99 为 0.687/0.495 ms。管理面关闭时，对应吞吐为 70,372.98/71,942.45 与 1,091,703.00/1,136,363.62 ops/s。P1 SET/GET 开启相对关闭变化为 -0.70%/-2.93%，P16 为 -0.22%/+1.15%。
+- Go 并发 Stream 基准的 XADD 为 62,271 ns/op、880 B/op、13 allocs/op，历史单条 XREAD 为 16,378 ns/op、1,080 B/op、20 allocs/op。分配数包含 Go 客户端开销。并发阻塞读取、超时和断连用例通过。固定硬件上的主线前后对照与长时间内存稳定性测试仍待后续验证。
+- 契约和限制见 `docs/contracts/distillflow-event-bus.md`。消费者组、Lua、事务、RESP3、复制和 Cluster 不属于本阶段范围。
+
 ## 管理端口迁移记录
 
 - 提交 `a86c4d4` 将默认管理 listener、README、WebUI 代理、负载工具和探测测试统一到 `127.0.0.1:18084`，RESP 继续使用 `127.0.0.1:6379`。远端先确认 `18084` 空闲，随后只修改 Rudis systemd unit 并重启 Rudis，未更换线上二进制。
@@ -91,6 +102,8 @@ cargo test --all-targets
 - 后续阶段按版本递增，为每个 tag 在 README、开发手册和进度页留下范围、提交、CI 和性能数据。
 - 测量需要注明硬件/runner、操作系统、build profile、命令行参数、pipeline 深度、样本规模和至少一个延迟分位数。
 - 本机不得运行项目测试或压测；所有质量门禁和性能验证都通过云端 CI 或专用云测试主机完成。
+- 2.0.0 起，部署产物由 Ubuntu 22.04 云端 job 构建并附带 `build-info.json`，记录源提交、版本和二进制 SHA-256。合并后等待 main 的全部门禁成功，再为同一提交打 tag、发布产物并部署。
+- 生产部署只替换 Rudis 二进制，保留既有 loopback 地址、内存限额和 AOF 策略。先对 AOF 副本验证新版本启动；SIGINT 优雅停止后保存旧二进制及最终 AOF，再原子切换。回滚限制与检查项见发布文档。
 
 ## 路线图
 

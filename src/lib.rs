@@ -14,11 +14,14 @@ pub use protocol::Frame;
 /// The result of starting one command execution.
 ///
 /// The ready variant keeps the common in-memory command path allocation-free.
-/// Executors that must wait for durable persistence can return a pending
-/// future, which the server awaits before sending the response.
+/// Pending executions are awaited even if the peer disconnects, which keeps
+/// mutations and their persistence acknowledgements consistent. A
+/// disconnect-cancellable execution is reserved for waits whose cancellation
+/// must release resources promptly, such as a blocking stream read.
 pub enum CommandExecution<'a> {
     Ready(Option<Frame>),
     Pending(Pin<Box<dyn Future<Output = Frame> + Send + 'a>>),
+    DisconnectCancellable(Pin<Box<dyn Future<Output = Frame> + Send + 'a>>),
 }
 
 impl<'a> CommandExecution<'a> {
@@ -28,6 +31,10 @@ impl<'a> CommandExecution<'a> {
 
     pub fn pending(future: impl Future<Output = Frame> + Send + 'a) -> Self {
         Self::Pending(Box::pin(future))
+    }
+
+    pub fn disconnect_cancellable(future: impl Future<Output = Frame> + Send + 'a) -> Self {
+        Self::DisconnectCancellable(Box::pin(future))
     }
 }
 
@@ -44,7 +51,9 @@ impl Future for CommandExecution<'_> {
                     .take()
                     .expect("command execution polled after completion"),
             ),
-            Self::Pending(future) => future.as_mut().poll(context),
+            Self::Pending(future) | Self::DisconnectCancellable(future) => {
+                future.as_mut().poll(context)
+            }
         }
     }
 }

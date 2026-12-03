@@ -327,6 +327,34 @@ fn key_record(key: String, snapshot: KeySnapshot) -> KeyRecord {
             members.sort();
             Value::Array(members.into_iter().map(Value::String).collect())
         }
+        DataValue::Stream(stream) => {
+            let entries = stream
+                .entries
+                .into_iter()
+                .map(|(id, fields)| {
+                    let fields = fields
+                        .into_iter()
+                        .map(|(field, value)| {
+                            Value::Array(vec![
+                                Value::String(String::from_utf8_lossy(field.as_ref()).into_owned()),
+                                Value::String(String::from_utf8_lossy(value.as_ref()).into_owned()),
+                            ])
+                        })
+                        .collect();
+                    let mut entry = Map::new();
+                    entry.insert("id".to_owned(), Value::String(id.to_string()));
+                    entry.insert("fields".to_owned(), Value::Array(fields));
+                    Value::Object(entry)
+                })
+                .collect();
+            let mut stream_value = Map::new();
+            stream_value.insert(
+                "last_id".to_owned(),
+                Value::String(stream.last_id.to_string()),
+            );
+            stream_value.insert("entries".to_owned(), Value::Array(entries));
+            Value::Object(stream_value)
+        }
     };
 
     KeyRecord {
@@ -373,7 +401,7 @@ async fn put_key(
         }
     };
     if state.aof_enabled {
-        let commands = admin_edit_commands(key.clone(), value, edit.ttl_ms.filter(|ttl| *ttl > 0));
+        let commands = admin_edit_commands(key.clone(), value, edit.ttl_ms.filter(|ttl| *ttl > 0))?;
         execute_admin_commands(&state.dispatcher, commands)
             .await
             .map_err(|message| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
@@ -451,8 +479,11 @@ fn parse_data_value(value_type: &str, value: Value) -> Result<DataValue, ApiErro
                 Ok(DataValue::Set(values.into_iter().collect()))
             }
         }
+        "stream" => Err(ApiError::unprocessable(
+            "stream values are read-only in the admin key editor",
+        )),
         _ => Err(ApiError::bad_request(
-            "type must be string, hash, list, or set",
+            "type must be string, hash, list, or set; stream values are read-only",
         )),
     }
 }
@@ -483,7 +514,11 @@ async fn delete_key(
     Ok(Json(DeleteResponse { deleted }))
 }
 
-fn admin_edit_commands(key: String, value: DataValue, ttl_ms: Option<i64>) -> Vec<Frame> {
+fn admin_edit_commands(
+    key: String,
+    value: DataValue,
+    ttl_ms: Option<i64>,
+) -> Result<Vec<Frame>, ApiError> {
     let key = Bytes::from(key);
     let mut commands = vec![command_frame(vec![Bytes::from_static(b"DEL"), key.clone()])];
     match value {
@@ -510,6 +545,11 @@ fn admin_edit_commands(key: String, value: DataValue, ttl_ms: Option<i64>) -> Ve
             arguments.extend(members);
             commands.push(command_frame(arguments));
         }
+        DataValue::Stream(_) => {
+            return Err(ApiError::unprocessable(
+                "stream values are read-only in the admin key editor",
+            ));
+        }
     }
 
     if let Some(ttl_ms) = ttl_ms {
@@ -520,7 +560,7 @@ fn admin_edit_commands(key: String, value: DataValue, ttl_ms: Option<i64>) -> Ve
             Bytes::from(expires_at.to_string()),
         ]));
     }
-    commands
+    Ok(commands)
 }
 
 fn command_frame(arguments: Vec<Bytes>) -> Frame {
@@ -782,13 +822,14 @@ impl IntoResponse for ApiError {
 #[cfg(test)]
 mod tests {
     use super::{
-        collect_key_page, format_frame, parse_data_value, tokenize_command, validate_admin_addr,
+        admin_edit_commands, collect_key_page, format_frame, key_record, parse_data_value,
+        tokenize_command, validate_admin_addr, StatusCode,
     };
     use crate::protocol::Frame;
-    use crate::storage::{DataValue, KeyScanPage, ShardedDb};
+    use crate::storage::{DataValue, KeyScanPage, KeySnapshot, ShardedDb, StreamData, StreamId};
     use bytes::Bytes;
     use serde_json::json;
-    use std::collections::HashSet;
+    use std::collections::{BTreeMap, HashSet};
     use std::net::SocketAddr;
 
     #[test]
@@ -825,6 +866,57 @@ mod tests {
             crate::storage::DataValue::String(Bytes::from_static(b"value"))
         );
         assert!(parse_data_value("hash", json!({"field": 1})).is_err());
+    }
+
+    #[test]
+    fn stream_key_record_displays_entry_ids_and_preserved_last_id() {
+        let id = StreamId { ms: 12, seq: 3 };
+        let last_id = StreamId { ms: 99, seq: 0 };
+        let stream = StreamData {
+            last_id,
+            entries: BTreeMap::from([(
+                id,
+                vec![(Bytes::from_static(b"field"), Bytes::from_static(b"value"))],
+            )]),
+        };
+
+        let record = key_record(
+            "events".to_owned(),
+            KeySnapshot {
+                value: DataValue::Stream(stream),
+                ttl_ms: -1,
+                size_bytes: 42,
+            },
+        );
+
+        assert_eq!(record.value_type, "stream");
+        assert_eq!(
+            record.value,
+            json!({
+                "last_id": "99-0",
+                "entries": [{
+                    "id": "12-3",
+                    "fields": [["field", "value"]]
+                }]
+            })
+        );
+    }
+
+    #[test]
+    fn stream_keys_are_read_only_in_admin_edit_paths() {
+        let stream = DataValue::Stream(StreamData {
+            last_id: StreamId { ms: 99, seq: 0 },
+            entries: BTreeMap::new(),
+        });
+
+        let error = admin_edit_commands("events".to_owned(), stream, None)
+            .expect_err("editing a stream must not delete or recreate it");
+        assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            error.message,
+            "stream values are read-only in the admin key editor"
+        );
+        assert!(parse_data_value("stream", json!({"entries": []})).is_err());
     }
 
     #[test]
