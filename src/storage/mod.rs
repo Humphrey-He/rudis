@@ -322,6 +322,7 @@ impl Drop for StreamSubscription<'_> {
 }
 
 impl Shard {
+    #[cfg(test)]
     fn new(hash_builder: RandomState, memory_limit: Option<usize>) -> Self {
         Self::with_aof_eviction_tracking(
             hash_builder,
@@ -2771,10 +2772,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(
-            db.take_aof_evicted_keys(),
-            vec![Bytes::from_static(b"a")]
-        );
+        assert_eq!(db.take_aof_evicted_keys(), vec![Bytes::from_static(b"a")]);
         assert_eq!(db.get(&Bytes::from_static(b"a")).unwrap(), None);
         assert_eq!(
             db.get(&Bytes::from_static(b"b")).unwrap(),

@@ -621,7 +621,9 @@ impl Dispatcher {
         let page = self.database.scan_keys(cursor, pattern, type_filter, count);
         Frame::Array(Some(vec![
             bulk(Bytes::from(page.next_cursor.to_string())),
-            Frame::Array(Some(page.keys.into_iter().map(|key| bulk(key.key)).collect())),
+            Frame::Array(Some(
+                page.keys.into_iter().map(|key| bulk(key.key)).collect(),
+            )),
         ]))
     }
 
@@ -1256,9 +1258,11 @@ impl Dispatcher {
             .persistence_record(&original, &response)
             .into_iter()
             .collect::<Vec<_>>();
-        records.extend(evicted_keys.into_iter().map(|key| {
-            array_of_bulk(vec![Bytes::from_static(b"DEL"), key])
-        }));
+        records.extend(
+            evicted_keys
+                .into_iter()
+                .map(|key| array_of_bulk(vec![Bytes::from_static(b"DEL"), key])),
+        );
         if records.is_empty() {
             self.record_execution(
                 command.as_deref(),
