@@ -526,8 +526,19 @@ async fn relative_expiry_and_persist_replay_with_absolute_deadlines_and_noop_fil
         restored.expire_at_unix_ms(&Bytes::from_static(b"deadline")),
         Some(original_deadline)
     );
-    assert_eq!(number(run(&replay_dispatcher, &[b"PTTL", b"persisted"])), -1);
-    assert_eq!(bulk(run(&replay_dispatcher, &[b"GET", b"persisted"])).as_ref(), b"value");
-    assert_eq!(run(&replay_dispatcher, &[b"GET", b"deleted"]), Frame::BulkString(None));
-    tokio::fs::remove_file(path).await.expect("remove isolated AOF");
+    assert_eq!(
+        number(run(&replay_dispatcher, &[b"PTTL", b"persisted"])),
+        -1
+    );
+    assert_eq!(
+        bulk(run(&replay_dispatcher, &[b"GET", b"persisted"])).as_ref(),
+        b"value"
+    );
+    assert_eq!(
+        run(&replay_dispatcher, &[b"GET", b"deleted"]),
+        Frame::BulkString(None)
+    );
+    tokio::fs::remove_file(path)
+        .await
+        .expect("remove isolated AOF");
 }
