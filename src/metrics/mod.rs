@@ -120,7 +120,11 @@ impl NamespaceCounters {
             writes: self.requests.iter().fold(0_u64, |total, stripe| {
                 total.saturating_add(stripe.writes.load(Ordering::Relaxed))
             }),
-            keys: gauge_total(self.gauges.iter().map(|stripe| stripe.keys.load(Ordering::Relaxed))),
+            keys: gauge_total(
+                self.gauges
+                    .iter()
+                    .map(|stripe| stripe.keys.load(Ordering::Relaxed)),
+            ),
             memory_bytes: gauge_total(
                 self.gauges
                     .iter()
@@ -149,7 +153,9 @@ impl NamespaceCounters {
             gauges.keys.fetch_add(key_delta, Ordering::Relaxed);
         }
         if memory_delta != 0 {
-            gauges.memory_bytes.fetch_add(memory_delta, Ordering::Relaxed);
+            gauges
+                .memory_bytes
+                .fetch_add(memory_delta, Ordering::Relaxed);
         }
     }
 }
@@ -286,7 +292,11 @@ impl NamespaceMetrics {
             .unwrap_or(0.0);
         let mut result = Vec::with_capacity(NAMESPACE_CAPACITY.min(16));
         let mut current = [NamespaceCounterValues::default(); NAMESPACE_CAPACITY];
-        for index in self.index.iter().map(|bucket| bucket.load(Ordering::Acquire)) {
+        for index in self
+            .index
+            .iter()
+            .map(|bucket| bucket.load(Ordering::Acquire))
+        {
             if index == NO_NAMESPACE_SLOT {
                 continue;
             }
