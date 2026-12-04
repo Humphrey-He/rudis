@@ -10,7 +10,7 @@ use axum::{
     extract::{OriginalUri, Path, Query, State},
     http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
     Json, Router,
 };
 use bytes::Bytes;
@@ -22,7 +22,7 @@ use tokio::{net::TcpListener, sync::watch};
 
 use crate::{
     cmd::Dispatcher,
-    metrics::{MetricsRegistry, ShardSnapshot},
+    metrics::{MetricsRegistry, NamespaceSnapshot, ShardSnapshot},
     protocol::Frame,
     storage::{DataValue, KeyScanPage, KeySnapshot, ShardedDb},
     CommandExecutor,
@@ -99,7 +99,12 @@ fn router(state: AdminState) -> Router {
             get(get_key).put(put_key).delete(delete_key),
         )
         .route("/api/exec", post(execute_command))
-        .route("/api/slowlog", get(get_slowlog))
+        .route("/api/namespaces", get(get_namespaces))
+        .route(
+            "/api/slowlog",
+            get(get_slowlog).delete(clear_slowlog),
+        )
+        .route("/api/slowlog/config", put(configure_slowlog))
         .fallback(get(serve_asset))
         .with_state(state)
 }
@@ -219,6 +224,75 @@ async fn get_metrics(State(state): State<AdminState>) -> Json<MetricsResponse> {
         },
         shards,
     })
+}
+
+#[derive(Serialize)]
+struct NamespaceListResponse {
+    namespaces: Vec<NamespaceMetricsResponse>,
+}
+
+#[derive(Serialize)]
+struct NamespaceMetricsResponse {
+    namespace: String,
+    namespace_hex: String,
+    read_qps: f64,
+    write_qps: f64,
+    qps: f64,
+    qps_share: f64,
+    reads: u64,
+    writes: u64,
+    keys: u64,
+    memory_bytes: u64,
+    overflow: bool,
+}
+
+async fn get_namespaces(State(state): State<AdminState>) -> Json<NamespaceListResponse> {
+    let snapshots = state.metrics.namespace_metrics().snapshot();
+    let total_qps = snapshots
+        .iter()
+        .map(|snapshot| snapshot.read_qps + snapshot.write_qps)
+        .sum::<f64>();
+    let namespaces = snapshots
+        .into_iter()
+        .map(namespace_response)
+        .map(|mut namespace| {
+            namespace.qps_share = if total_qps > 0.0 {
+                namespace.qps * 100.0 / total_qps
+            } else {
+                0.0
+            };
+            namespace
+        })
+        .collect();
+    Json(NamespaceListResponse { namespaces })
+}
+
+fn namespace_response(snapshot: NamespaceSnapshot) -> NamespaceMetricsResponse {
+    let namespace = String::from_utf8_lossy(&snapshot.namespace).into_owned();
+    let namespace_hex = encode_hex(&snapshot.namespace);
+    NamespaceMetricsResponse {
+        namespace,
+        namespace_hex,
+        read_qps: snapshot.read_qps,
+        write_qps: snapshot.write_qps,
+        qps: snapshot.read_qps + snapshot.write_qps,
+        qps_share: 0.0,
+        reads: snapshot.reads,
+        writes: snapshot.writes,
+        keys: snapshot.key_count,
+        memory_bytes: snapshot.estimated_memory_bytes,
+        overflow: snapshot.overflowed,
+    }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+        encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    encoded
 }
 
 #[derive(Deserialize)]
@@ -724,6 +798,22 @@ struct SlowlogResponse {
     threshold_micros: u64,
 }
 
+#[derive(Deserialize)]
+struct SlowlogConfigRequest {
+    threshold_micros: u64,
+}
+
+#[derive(Serialize)]
+struct SlowlogConfigResponse {
+    threshold_micros: u64,
+}
+
+#[derive(Serialize)]
+struct SlowlogClearResponse {
+    cleared: bool,
+    threshold_micros: u64,
+}
+
 #[derive(Serialize)]
 struct SlowlogEntryResponse {
     id: u64,
@@ -745,7 +835,33 @@ async fn get_slowlog(State(state): State<AdminState>) -> Json<SlowlogResponse> {
                 command: entry.command,
             })
             .collect(),
-        threshold_micros: 10_000,
+        threshold_micros: state.metrics.slowlog_threshold_micros(),
+    })
+}
+
+async fn configure_slowlog(
+    State(state): State<AdminState>,
+    Json(configuration): Json<SlowlogConfigRequest>,
+) -> Result<Json<SlowlogConfigResponse>, ApiError> {
+    if !(1..=60_000_000).contains(&configuration.threshold_micros) {
+        return Err(ApiError::bad_request(
+            "threshold_micros must be between 1 and 60000000",
+        ));
+    }
+
+    state
+        .metrics
+        .set_slowlog_threshold(Duration::from_micros(configuration.threshold_micros));
+    Ok(Json(SlowlogConfigResponse {
+        threshold_micros: state.metrics.slowlog_threshold_micros(),
+    }))
+}
+
+async fn clear_slowlog(State(state): State<AdminState>) -> Json<SlowlogClearResponse> {
+    state.metrics.clear_slowlog();
+    Json(SlowlogClearResponse {
+        cleared: true,
+        threshold_micros: state.metrics.slowlog_threshold_micros(),
     })
 }
 

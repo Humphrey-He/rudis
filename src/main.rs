@@ -8,7 +8,7 @@ use std::{
 use clap::{Parser, ValueEnum};
 use rudis::{
     cmd::Dispatcher,
-    metrics::MetricsRegistry,
+    metrics::{MetricsRegistry, NamespaceMetrics},
     persistence::{self, AofWriter, AppendFsync},
     server,
     storage::ShardedDb,
@@ -90,7 +90,12 @@ fn parse_shard_count(value: &str) -> Result<usize, String> {
 async fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
     let addr = SocketAddr::new(args.host, args.port);
-    let db = Arc::new(ShardedDb::with_maxmemory(args.shards, args.maxmemory)?);
+    let namespace_metrics = Arc::new(NamespaceMetrics::new());
+    let db = Arc::new(ShardedDb::with_maxmemory_and_namespace_metrics(
+        args.shards,
+        args.maxmemory,
+        Arc::clone(&namespace_metrics),
+    )?);
 
     let (aof_handle, aof_task) = if let Some(path) = args.aof {
         let replay_dispatcher = Dispatcher::new(Arc::clone(&db));
@@ -102,7 +107,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         (None, None)
     };
 
-    let metrics = Arc::new(MetricsRegistry::new(args.shards));
+    let metrics = Arc::new(MetricsRegistry::with_namespace_metrics(
+        args.shards,
+        namespace_metrics,
+    ));
     let aof_enabled = aof_handle.is_some();
     let dispatcher = Arc::new(match aof_handle {
         Some(aof) => Dispatcher::with_aof_and_metrics(Arc::clone(&db), aof, Arc::clone(&metrics)),

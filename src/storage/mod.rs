@@ -1,3 +1,4 @@
+use crate::metrics::NamespaceMetrics;
 use ahash::RandomState;
 use bytes::Bytes;
 use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -282,6 +283,7 @@ struct Shard {
     memory_usage: usize,
     memory_limit: Option<usize>,
     evicted_keys: u64,
+    namespace_metrics: Arc<NamespaceMetrics>,
     aof_eviction_tracking: Arc<AtomicBool>,
     aof_eviction_events: Arc<Mutex<Vec<Bytes>>>,
 }
@@ -327,6 +329,7 @@ impl Shard {
         Self::with_aof_eviction_tracking(
             hash_builder,
             memory_limit,
+            Arc::new(NamespaceMetrics::new()),
             Arc::new(AtomicBool::new(false)),
             Arc::new(Mutex::new(Vec::new())),
         )
@@ -335,6 +338,7 @@ impl Shard {
     fn with_aof_eviction_tracking(
         hash_builder: RandomState,
         memory_limit: Option<usize>,
+        namespace_metrics: Arc<NamespaceMetrics>,
         aof_eviction_tracking: Arc<AtomicBool>,
         aof_eviction_events: Arc<Mutex<Vec<Bytes>>>,
     ) -> Self {
@@ -344,6 +348,7 @@ impl Shard {
             memory_usage: 0,
             memory_limit,
             evicted_keys: 0,
+            namespace_metrics,
             aof_eviction_tracking,
             aof_eviction_events,
         }
@@ -353,6 +358,29 @@ impl Shard {
         if self.aof_eviction_tracking.load(Ordering::Acquire) {
             self.aof_eviction_events.lock().push(key.clone());
         }
+    }
+
+    fn record_entry_size_change(
+        &mut self,
+        key: &Bytes,
+        previous_bytes: usize,
+        current_bytes: usize,
+        retired_entries: &mut Vec<RetiredEntry>,
+    ) {
+        self.memory_usage = self
+            .memory_usage
+            .saturating_sub(previous_bytes)
+            .saturating_add(current_bytes);
+        self.enforce_limit(retired_entries, Some(key));
+        let live_bytes = self
+            .entries
+            .get(key)
+            .map(|entry| entry.estimated_bytes);
+        self.namespace_metrics.record_entry_delta(
+            key.as_ref(),
+            if live_bytes.is_some() { 0 } else { -1 },
+            signed_size_delta(live_bytes.unwrap_or_default(), previous_bytes),
+        );
     }
 
     fn take_if_expired(&mut self, key: &Bytes, now: Instant) -> Option<RetiredEntry> {
@@ -369,6 +397,16 @@ impl Shard {
     }
 
     fn remove_entry(&mut self, key: &Bytes) -> Option<RetiredEntry> {
+        let removed = self.take_entry(key)?;
+        self.namespace_metrics.record_entry_delta(
+            removed._key.as_ref(),
+            -1,
+            negative_bytes(removed._entry.estimated_bytes),
+        );
+        Some(removed)
+    }
+
+    fn take_entry(&mut self, key: &Bytes) -> Option<RetiredEntry> {
         let (key, entry) = self.entries.remove_entry(key)?;
         if let Some(expires_at) = entry.expires_at {
             self.expiration_index.remove(&(expires_at, key.clone()));
@@ -381,16 +419,39 @@ impl Shard {
     }
 
     fn insert_entry(&mut self, key: Bytes, entry: Entry, retired_entries: &mut Vec<RetiredEntry>) {
-        if let Some(retired_entry) = self.remove_entry(&key) {
+        let previous_bytes = if let Some(retired_entry) = self.take_entry(&key) {
+            let previous_bytes = retired_entry._entry.estimated_bytes;
             retired_entries.push(retired_entry);
-        }
-        self.make_room(entry.estimated_bytes, retired_entries);
-        self.memory_usage = self.memory_usage.saturating_add(entry.estimated_bytes);
+            Some(previous_bytes)
+        } else {
+            None
+        };
+        let entry_bytes = entry.estimated_bytes;
+        let metric_key = key.clone();
+        self.make_room(entry_bytes, retired_entries);
+        self.memory_usage = self.memory_usage.saturating_add(entry_bytes);
         if let Some(expires_at) = entry.expires_at {
             self.expiration_index.insert((expires_at, key.clone()));
         }
         self.entries.insert(key, entry);
-        self.enforce_limit(retired_entries);
+        self.enforce_limit(retired_entries, Some(&metric_key));
+        let current_bytes = self
+            .entries
+            .get(&metric_key)
+            .map(|entry| entry.estimated_bytes);
+        let previous_exists = previous_bytes.is_some();
+        let previous_bytes = previous_bytes.unwrap_or_default();
+        let current_bytes_value = current_bytes.unwrap_or_default();
+        let key_delta = match (previous_exists, current_bytes.is_some()) {
+            (false, true) => 1,
+            (true, false) => -1,
+            _ => 0,
+        };
+        self.namespace_metrics.record_entry_delta(
+            metric_key.as_ref(),
+            key_delta,
+            signed_size_delta(current_bytes_value, previous_bytes),
+        );
     }
 
     fn update_expiration(
@@ -430,24 +491,32 @@ impl Shard {
         };
 
         while self.memory_usage.saturating_add(additional_bytes) > memory_limit {
-            if !self.evict_lru_sample(retired_entries) {
+            if !self.evict_lru_sample(retired_entries, None) {
                 break;
             }
         }
     }
 
-    fn enforce_limit(&mut self, retired_entries: &mut Vec<RetiredEntry>) {
+    fn enforce_limit(
+        &mut self,
+        retired_entries: &mut Vec<RetiredEntry>,
+        untracked_key: Option<&Bytes>,
+    ) {
         let Some(memory_limit) = self.memory_limit else {
             return;
         };
         while self.memory_usage > memory_limit {
-            if !self.evict_lru_sample(retired_entries) {
+            if !self.evict_lru_sample(retired_entries, untracked_key) {
                 break;
             }
         }
     }
 
-    fn evict_lru_sample(&mut self, retired_entries: &mut Vec<RetiredEntry>) -> bool {
+    fn evict_lru_sample(
+        &mut self,
+        retired_entries: &mut Vec<RetiredEntry>,
+        untracked_key: Option<&Bytes>,
+    ) -> bool {
         let oldest_key = self
             .entries
             .iter()
@@ -455,7 +524,13 @@ impl Shard {
             .min_by_key(|(_, entry)| entry.last_access.load(Ordering::Relaxed))
             .map(|(key, _)| key.clone());
 
-        if let Some(evicted) = oldest_key.and_then(|key| self.remove_entry(&key)) {
+        if let Some(evicted) = oldest_key.and_then(|key| {
+            if untracked_key.is_some_and(|untracked_key| *untracked_key == key) {
+                self.take_entry(&key)
+            } else {
+                self.remove_entry(&key)
+            }
+        }) {
             self.evicted_keys = self.evicted_keys.saturating_add(1);
             self.record_aof_eviction(&evicted._key);
             retired_entries.push(evicted);
@@ -546,6 +621,7 @@ pub struct ShardedDb {
     shards: Vec<RwLock<Shard>>,
     stream_waiters: Vec<Mutex<StreamWaiterMap>>,
     hash_builder: RandomState,
+    namespace_metrics: Arc<NamespaceMetrics>,
     cleanup_sequence: AtomicU64,
     access_sequence: AtomicU64,
     max_memory_bytes: AtomicUsize,
@@ -563,6 +639,18 @@ impl ShardedDb {
         shard_count: usize,
         max_memory_bytes: Option<usize>,
     ) -> Result<Self, DbError> {
+        Self::with_maxmemory_and_namespace_metrics(
+            shard_count,
+            max_memory_bytes,
+            Arc::new(NamespaceMetrics::new()),
+        )
+    }
+
+    pub fn with_maxmemory_and_namespace_metrics(
+        shard_count: usize,
+        max_memory_bytes: Option<usize>,
+        namespace_metrics: Arc<NamespaceMetrics>,
+    ) -> Result<Self, DbError> {
         if shard_count == 0 || !shard_count.is_power_of_two() {
             return Err(DbError::InvalidShardCount(shard_count));
         }
@@ -577,6 +665,7 @@ impl ShardedDb {
                 RwLock::new(Shard::with_aof_eviction_tracking(
                     hash_builder.clone(),
                     memory_limit,
+                    Arc::clone(&namespace_metrics),
                     Arc::clone(&aof_eviction_tracking),
                     Arc::clone(&aof_eviction_events),
                 ))
@@ -590,6 +679,7 @@ impl ShardedDb {
             shards,
             stream_waiters,
             hash_builder,
+            namespace_metrics,
             cleanup_sequence: AtomicU64::new(0),
             access_sequence: AtomicU64::new(0),
             max_memory_bytes: AtomicUsize::new(max_memory_bytes.unwrap_or_default()),
@@ -597,6 +687,10 @@ impl ShardedDb {
             aof_eviction_tracking,
             aof_eviction_events,
         })
+    }
+
+    pub fn namespace_metrics(&self) -> &Arc<NamespaceMetrics> {
+        &self.namespace_metrics
     }
 
     /// Enables recording of keys evicted by later writes so AOF can persist them.
@@ -1156,61 +1250,78 @@ impl ShardedDb {
     }
 
     pub fn hset(&self, key: Bytes, fields: Vec<(Bytes, Bytes)>) -> Result<usize, StorageError> {
-        let mut retired_keys = Vec::new();
         let mut retired_values = Vec::new();
         let mut retired_entries = Vec::new();
         let mut shard = self.write_shard_expiring(&key);
 
-        if let Some(entry) = shard.entries.get(&key) {
+        let previous_bytes = shard.entries.get(&key).map(|entry| entry.estimated_bytes);
+        let added = if let Some(previous_bytes) = previous_bytes {
+            if !matches!(
+                shard.entries.get(&key).map(|entry| &entry.value),
+                Some(DataValue::Hash(_))
+            ) {
+                return Err(StorageError::WrongType);
+            }
+            if fields.is_empty() {
+                return Ok(0);
+            }
+            let entry = shard
+                .entries
+                .get_mut(&key)
+                .expect("the existing hash entry remains present");
             entry
                 .last_access
                 .store(self.next_access(), Ordering::Relaxed);
-            if !matches!(&entry.value, DataValue::Hash(_)) {
+            let DataValue::Hash(hash) = &mut entry.value else {
                 return Err(StorageError::WrongType);
+            };
+            let mut added = 0;
+            for (field, value) in fields {
+                if let Some(current_value) = hash.get_mut(&field) {
+                    retired_values.push(std::mem::replace(current_value, value));
+                } else {
+                    hash.insert(field, value);
+                    added += 1;
+                }
             }
-        }
-        if fields.is_empty() {
-            return Ok(0);
-        }
-
-        let mut entry = match shard.remove_entry(&key) {
-            Some(RetiredEntry {
-                _key: removed_key,
-                _entry: entry,
-            }) => {
-                retired_keys.push(removed_key);
-                entry
-            }
-            None => Entry::new(
+            entry
+                .last_access
+                .store(self.next_access(), Ordering::Relaxed);
+            entry.recalculate_bytes(&key);
+            let current_bytes = entry.estimated_bytes;
+            shard.record_entry_size_change(
                 &key,
-                DataValue::Hash(HashMap::new()),
+                previous_bytes,
+                current_bytes,
+                &mut retired_entries,
+            );
+            added
+        } else {
+            if fields.is_empty() {
+                return Ok(0);
+            }
+            let mut hash = HashMap::new();
+            let mut added = 0;
+            for (field, value) in fields {
+                if let Some(current_value) = hash.get_mut(&field) {
+                    retired_values.push(std::mem::replace(current_value, value));
+                } else {
+                    hash.insert(field, value);
+                    added += 1;
+                }
+            }
+            let entry = Entry::new(
+                &key,
+                DataValue::Hash(hash),
                 None,
                 None,
                 self.next_access(),
-            ),
+            );
+            shard.insert_entry(key, entry, &mut retired_entries);
+            added
         };
-        let DataValue::Hash(hash) = &mut entry.value else {
-            unreachable!("the entry type was checked before removal")
-        };
-        let mut added = 0;
-        for (field, value) in fields {
-            if let Some(current_value) = hash.get_mut(&field) {
-                let previous_value = std::mem::replace(current_value, value);
-                retired_keys.push(field);
-                retired_values.push(previous_value);
-            } else {
-                hash.insert(field, value);
-                added += 1;
-            }
-        }
-        entry
-            .last_access
-            .store(self.next_access(), Ordering::Relaxed);
-        entry.recalculate_bytes(&key);
-        shard.insert_entry(key, entry, &mut retired_entries);
         drop(shard);
         drop(retired_entries);
-        drop(retired_keys);
         drop(retired_values);
         Ok(added)
     }
@@ -1224,7 +1335,6 @@ impl ShardedDb {
     }
 
     pub fn hdel(&self, key: &Bytes, fields: &[Bytes]) -> Result<usize, StorageError> {
-        let mut retired_keys = Vec::new();
         let mut retired_fields = Vec::new();
         let mut retired_entries = Vec::new();
         let mut shard = self.write_shard_expiring(key);
@@ -1242,38 +1352,46 @@ impl ShardedDb {
             return Ok(0);
         }
 
-        let RetiredEntry {
-            _key: removed_key,
-            _entry: mut entry,
-        } = shard
-            .remove_entry(key)
-            .expect("the checked hash entry remains present");
-        let DataValue::Hash(hash) = &mut entry.value else {
-            unreachable!("the entry type was checked before removal")
-        };
-        let mut removed = 0;
-        for field in fields {
-            if let Some(removed_field) = hash.remove_entry(field) {
-                retired_fields.push(removed_field);
-                removed += 1;
+        let previous_bytes = existing.estimated_bytes;
+        let (removed, is_empty, current_bytes) = {
+            let entry = shard
+                .entries
+                .get_mut(key)
+                .expect("the checked hash entry remains present");
+            let DataValue::Hash(hash) = &mut entry.value else {
+                unreachable!("the entry type was checked before mutation")
+            };
+            let mut removed = 0;
+            for field in fields {
+                if let Some((removed_field, _)) = hash.remove_entry(field) {
+                    retired_fields.push(removed_field);
+                    removed += 1;
+                }
             }
-        }
-        if !hash.is_empty() {
-            entry
-                .last_access
-                .store(self.next_access(), Ordering::Relaxed);
-            entry.recalculate_bytes(key);
-            retired_keys.push(removed_key);
-            shard.insert_entry(key.clone(), entry, &mut retired_entries);
+            let is_empty = hash.is_empty();
+            if !is_empty {
+                entry
+                    .last_access
+                    .store(self.next_access(), Ordering::Relaxed);
+                entry.recalculate_bytes(key);
+            }
+            (removed, is_empty, entry.estimated_bytes)
+        };
+        if is_empty {
+            let removed_entry = shard
+                .remove_entry(key)
+                .expect("the emptied hash entry remains present");
+            drop(removed_entry);
         } else {
-            retired_entries.push(RetiredEntry {
-                _key: removed_key,
-                _entry: entry,
-            });
+            shard.record_entry_size_change(
+                key,
+                previous_bytes,
+                current_bytes,
+                &mut retired_entries,
+            );
         }
         drop(shard);
         drop(retired_entries);
-        drop(retired_keys);
         drop(retired_fields);
         Ok(removed)
     }
@@ -1303,7 +1421,6 @@ impl ShardedDb {
         values: Vec<Bytes>,
         push_front: bool,
     ) -> Result<usize, StorageError> {
-        let mut retired_keys = Vec::new();
         let mut retired_entries = Vec::new();
         let mut shard = self.write_shard_expiring(&key);
 
@@ -1326,41 +1443,60 @@ impl ShardedDb {
                 .unwrap_or(0));
         }
 
-        let mut entry = match shard.remove_entry(&key) {
-            Some(RetiredEntry {
-                _key: removed_key,
-                _entry: entry,
-            }) => {
-                retired_keys.push(removed_key);
-                entry
+        let length = if let Some(previous_bytes) = shard
+            .entries
+            .get(&key)
+            .map(|entry| entry.estimated_bytes)
+        {
+            let entry = shard
+                .entries
+                .get_mut(&key)
+                .expect("the checked list entry remains present");
+            let DataValue::List(list) = &mut entry.value else {
+                unreachable!("the entry type was checked before mutation")
+            };
+            for value in values {
+                if push_front {
+                    list.push_front(value);
+                } else {
+                    list.push_back(value);
+                }
             }
-            None => Entry::new(
+            let length = list.len();
+            entry
+                .last_access
+                .store(self.next_access(), Ordering::Relaxed);
+            entry.recalculate_bytes(&key);
+            let current_bytes = entry.estimated_bytes;
+            shard.record_entry_size_change(
                 &key,
-                DataValue::List(VecDeque::new()),
+                previous_bytes,
+                current_bytes,
+                &mut retired_entries,
+            );
+            length
+        } else {
+            let mut list = VecDeque::new();
+            for value in values {
+                if push_front {
+                    list.push_front(value);
+                } else {
+                    list.push_back(value);
+                }
+            }
+            let length = list.len();
+            let entry = Entry::new(
+                &key,
+                DataValue::List(list),
                 None,
                 None,
                 self.next_access(),
-            ),
+            );
+            shard.insert_entry(key, entry, &mut retired_entries);
+            length
         };
-        let DataValue::List(list) = &mut entry.value else {
-            unreachable!("the entry type was checked before removal")
-        };
-        for value in values {
-            if push_front {
-                list.push_front(value);
-            } else {
-                list.push_back(value);
-            }
-        }
-        let length = list.len();
-        entry
-            .last_access
-            .store(self.next_access(), Ordering::Relaxed);
-        entry.recalculate_bytes(&key);
-        shard.insert_entry(key, entry, &mut retired_entries);
         drop(shard);
         drop(retired_entries);
-        drop(retired_keys);
         Ok(length)
     }
 
@@ -1373,7 +1509,6 @@ impl ShardedDb {
     }
 
     fn pop_list(&self, key: &Bytes, pop_front: bool) -> Result<Option<Bytes>, StorageError> {
-        let mut retired_keys = Vec::new();
         let mut retired_entries = Vec::new();
         let mut shard = self.write_shard_expiring(key);
 
@@ -1387,36 +1522,44 @@ impl ShardedDb {
             return Err(StorageError::WrongType);
         }
 
-        let RetiredEntry {
-            _key: removed_key,
-            _entry: mut entry,
-        } = shard
-            .remove_entry(key)
-            .expect("the checked list entry remains present");
-        let DataValue::List(list) = &mut entry.value else {
-            unreachable!("the entry type was checked before removal")
+        let previous_bytes = existing.estimated_bytes;
+        let (popped, is_empty, current_bytes) = {
+            let entry = shard
+                .entries
+                .get_mut(key)
+                .expect("the checked list entry remains present");
+            let DataValue::List(list) = &mut entry.value else {
+                unreachable!("the entry type was checked before mutation")
+            };
+            let popped = if pop_front {
+                list.pop_front()
+            } else {
+                list.pop_back()
+            };
+            let is_empty = list.is_empty();
+            if !is_empty {
+                entry
+                    .last_access
+                    .store(self.next_access(), Ordering::Relaxed);
+                entry.recalculate_bytes(key);
+            }
+            (popped, is_empty, entry.estimated_bytes)
         };
-        let popped = if pop_front {
-            list.pop_front()
+        if is_empty {
+            let removed_entry = shard
+                .remove_entry(key)
+                .expect("the emptied list entry remains present");
+            drop(removed_entry);
         } else {
-            list.pop_back()
-        };
-        if !list.is_empty() {
-            entry
-                .last_access
-                .store(self.next_access(), Ordering::Relaxed);
-            entry.recalculate_bytes(key);
-            retired_keys.push(removed_key);
-            shard.insert_entry(key.clone(), entry, &mut retired_entries);
-        } else {
-            retired_entries.push(RetiredEntry {
-                _key: removed_key,
-                _entry: entry,
-            });
+            shard.record_entry_size_change(
+                key,
+                previous_bytes,
+                current_bytes,
+                &mut retired_entries,
+            );
         }
         drop(shard);
         drop(retired_entries);
-        drop(retired_keys);
         Ok(popped)
     }
 
@@ -1439,7 +1582,6 @@ impl ShardedDb {
     }
 
     pub fn sadd(&self, key: Bytes, members: Vec<Bytes>) -> Result<usize, StorageError> {
-        let mut retired_keys = Vec::new();
         let mut retired_members = Vec::new();
         let mut retired_entries = Vec::new();
         let mut shard = self.write_shard_expiring(&key);
@@ -1456,47 +1598,65 @@ impl ShardedDb {
             return Ok(0);
         }
 
-        let mut entry = match shard.remove_entry(&key) {
-            Some(RetiredEntry {
-                _key: removed_key,
-                _entry: entry,
-            }) => {
-                retired_keys.push(removed_key);
-                entry
+        let added = if let Some(previous_bytes) = shard
+            .entries
+            .get(&key)
+            .map(|entry| entry.estimated_bytes)
+        {
+            let entry = shard
+                .entries
+                .get_mut(&key)
+                .expect("the checked set entry remains present");
+            let DataValue::Set(set) = &mut entry.value else {
+                unreachable!("the entry type was checked before mutation")
+            };
+            let mut added = 0;
+            for member in members {
+                if let Some(previous_member) = set.replace(member) {
+                    retired_members.push(previous_member);
+                } else {
+                    added += 1;
+                }
             }
-            None => Entry::new(
+            entry
+                .last_access
+                .store(self.next_access(), Ordering::Relaxed);
+            entry.recalculate_bytes(&key);
+            let current_bytes = entry.estimated_bytes;
+            shard.record_entry_size_change(
                 &key,
-                DataValue::Set(HashSet::new()),
+                previous_bytes,
+                current_bytes,
+                &mut retired_entries,
+            );
+            added
+        } else {
+            let mut set = HashSet::new();
+            let mut added = 0;
+            for member in members {
+                if let Some(previous_member) = set.replace(member) {
+                    retired_members.push(previous_member);
+                } else {
+                    added += 1;
+                }
+            }
+            let entry = Entry::new(
+                &key,
+                DataValue::Set(set),
                 None,
                 None,
                 self.next_access(),
-            ),
+            );
+            shard.insert_entry(key, entry, &mut retired_entries);
+            added
         };
-        let DataValue::Set(set) = &mut entry.value else {
-            unreachable!("the entry type was checked before removal")
-        };
-        let mut added = 0;
-        for member in members {
-            if let Some(previous_member) = set.replace(member) {
-                retired_members.push(previous_member);
-            } else {
-                added += 1;
-            }
-        }
-        entry
-            .last_access
-            .store(self.next_access(), Ordering::Relaxed);
-        entry.recalculate_bytes(&key);
-        shard.insert_entry(key, entry, &mut retired_entries);
         drop(shard);
         drop(retired_entries);
-        drop(retired_keys);
         drop(retired_members);
         Ok(added)
     }
 
     pub fn srem(&self, key: &Bytes, members: &[Bytes]) -> Result<usize, StorageError> {
-        let mut retired_keys = Vec::new();
         let mut retired_members = Vec::new();
         let mut retired_entries = Vec::new();
         let mut shard = self.write_shard_expiring(key);
@@ -1514,38 +1674,46 @@ impl ShardedDb {
             return Ok(0);
         }
 
-        let RetiredEntry {
-            _key: removed_key,
-            _entry: mut entry,
-        } = shard
-            .remove_entry(key)
-            .expect("the checked set entry remains present");
-        let DataValue::Set(set) = &mut entry.value else {
-            unreachable!("the entry type was checked before removal")
-        };
-        let mut removed = 0;
-        for member in members {
-            if let Some(removed_member) = set.take(member) {
-                retired_members.push(removed_member);
-                removed += 1;
+        let previous_bytes = existing.estimated_bytes;
+        let (removed, is_empty, current_bytes) = {
+            let entry = shard
+                .entries
+                .get_mut(key)
+                .expect("the checked set entry remains present");
+            let DataValue::Set(set) = &mut entry.value else {
+                unreachable!("the entry type was checked before mutation")
+            };
+            let mut removed = 0;
+            for member in members {
+                if let Some(removed_member) = set.take(member) {
+                    retired_members.push(removed_member);
+                    removed += 1;
+                }
             }
-        }
-        if !set.is_empty() {
-            entry
-                .last_access
-                .store(self.next_access(), Ordering::Relaxed);
-            entry.recalculate_bytes(key);
-            retired_keys.push(removed_key);
-            shard.insert_entry(key.clone(), entry, &mut retired_entries);
+            let is_empty = set.is_empty();
+            if !is_empty {
+                entry
+                    .last_access
+                    .store(self.next_access(), Ordering::Relaxed);
+                entry.recalculate_bytes(key);
+            }
+            (removed, is_empty, entry.estimated_bytes)
+        };
+        if is_empty {
+            let removed_entry = shard
+                .remove_entry(key)
+                .expect("the emptied set entry remains present");
+            drop(removed_entry);
         } else {
-            retired_entries.push(RetiredEntry {
-                _key: removed_key,
-                _entry: entry,
-            });
+            shard.record_entry_size_change(
+                key,
+                previous_bytes,
+                current_bytes,
+                &mut retired_entries,
+            );
         }
         drop(shard);
         drop(retired_entries);
-        drop(retired_keys);
         drop(retired_members);
         Ok(removed)
     }
@@ -1573,11 +1741,11 @@ impl ShardedDb {
         fields: Vec<(Bytes, Bytes)>,
         trim: Option<StreamTrim>,
     ) -> Result<StreamId, StorageError> {
-        let mut retired_keys = Vec::new();
         let mut retired_entries = Vec::new();
         let mut retired_fields = Vec::new();
         let mut shard = self.write_shard_expiring(key);
 
+        let previous_entry_bytes = shard.entries.get(key).map(|entry| entry.estimated_bytes);
         let previous_id = match shard.entries.get(key) {
             Some(entry) => {
                 entry
@@ -1616,39 +1784,46 @@ impl ShardedDb {
             }
         };
 
-        let mut entry = match shard.remove_entry(key) {
-            Some(RetiredEntry {
-                _key: removed_key,
-                _entry: entry,
-            }) => {
-                retired_keys.push(removed_key);
-                entry
-            }
-            None => Entry::new(
+        if let Some(previous_bytes) = previous_entry_bytes {
+            let entry = shard
+                .entries
+                .get_mut(key)
+                .expect("the checked stream entry remains present");
+            let DataValue::Stream(stream) = &mut entry.value else {
+                unreachable!("the entry type was checked before mutation")
+            };
+            stream.last_id = id;
+            stream.entries.insert(id, fields);
+            trim_stream_entries(stream, trim, &mut retired_fields);
+            entry
+                .last_access
+                .store(self.next_access(), Ordering::Relaxed);
+            entry.recalculate_bytes(key);
+            let current_bytes = entry.estimated_bytes;
+            shard.record_entry_size_change(
                 key,
-                DataValue::Stream(StreamData {
-                    last_id: zero_id,
-                    entries: BTreeMap::new(),
-                }),
+                previous_bytes,
+                current_bytes,
+                &mut retired_entries,
+            );
+        } else {
+            let mut stream = StreamData {
+                last_id: id,
+                entries: BTreeMap::new(),
+            };
+            stream.entries.insert(id, fields);
+            trim_stream_entries(&mut stream, trim, &mut retired_fields);
+            let entry = Entry::new(
+                key,
+                DataValue::Stream(stream),
                 None,
                 None,
                 self.next_access(),
-            ),
-        };
-        let DataValue::Stream(stream) = &mut entry.value else {
-            unreachable!("the entry type was checked before removal")
-        };
-        stream.last_id = id;
-        stream.entries.insert(id, fields);
-        trim_stream_entries(stream, trim, &mut retired_fields);
-        entry
-            .last_access
-            .store(self.next_access(), Ordering::Relaxed);
-        entry.recalculate_bytes(key);
-        shard.insert_entry(key.clone(), entry, &mut retired_entries);
+            );
+            shard.insert_entry(key.clone(), entry, &mut retired_entries);
+        }
         drop(shard);
         drop(retired_entries);
-        drop(retired_keys);
         drop(retired_fields);
         self.notify_stream_waiters(key);
         Ok(id)
@@ -2020,6 +2195,18 @@ fn remaining_ttl_millis(expires_at: Option<Instant>) -> i64 {
             .as_millis(),
     )
     .unwrap_or(i64::MAX)
+}
+
+fn signed_size_delta(current_bytes: usize, previous_bytes: usize) -> i64 {
+    if current_bytes >= previous_bytes {
+        i64::try_from(current_bytes - previous_bytes).unwrap_or(i64::MAX)
+    } else {
+        -i64::try_from(previous_bytes - current_bytes).unwrap_or(i64::MAX)
+    }
+}
+
+fn negative_bytes(bytes: usize) -> i64 {
+    signed_size_delta(0, bytes)
 }
 
 fn scan_cursor_after(

@@ -1,14 +1,23 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{
     net::SocketAddr,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering},
+        Arc,
+    },
 };
+
+use parking_lot::Mutex;
 
 const SLOWLOG_CAPACITY: usize = 128;
 const SLOWLOG_COMMAND_BYTES: usize = 32;
 const SLOWLOG_CLIENT_ADDR_BYTES: usize = 48;
 const DEFAULT_SLOWLOG_THRESHOLD_MICROS: u64 = 10_000;
 const COUNTER_STRIPES: usize = 64;
+const NAMESPACE_CAPACITY: usize = 128;
+const NAMESPACE_BYTES: usize = 64;
+const NAMESPACE_WORDS: usize = NAMESPACE_CAPACITY / u64::BITS as usize;
+const NO_NAMESPACE_SLOT: usize = usize::MAX;
 const COMMAND_NAMES: [&str; 27] = [
     "PING",
     "ECHO",
@@ -40,6 +49,349 @@ const COMMAND_NAMES: [&str; 27] = [
 ];
 
 static NEXT_COUNTER_STRIPE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NamespaceAccess {
+    Read,
+    Write,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NamespaceSnapshot {
+    pub namespace: Vec<u8>,
+    pub reads: u64,
+    pub writes: u64,
+    pub read_qps: f64,
+    pub write_qps: f64,
+    pub key_count: u64,
+    pub estimated_memory_bytes: u64,
+    pub overflowed: bool,
+}
+
+struct NamespaceCounters {
+    reads: AtomicU64,
+    writes: AtomicU64,
+    keys: AtomicU64,
+    memory_bytes: AtomicU64,
+}
+
+impl NamespaceCounters {
+    fn new() -> Self {
+        Self {
+            reads: AtomicU64::new(0),
+            writes: AtomicU64::new(0),
+            keys: AtomicU64::new(0),
+            memory_bytes: AtomicU64::new(0),
+        }
+    }
+
+    fn snapshot(&self) -> NamespaceCounterValues {
+        NamespaceCounterValues {
+            reads: self.reads.load(Ordering::Relaxed),
+            writes: self.writes.load(Ordering::Relaxed),
+            keys: self.keys.load(Ordering::Relaxed),
+            memory_bytes: self.memory_bytes.load(Ordering::Relaxed),
+        }
+    }
+
+    fn record_access(&self, access: NamespaceAccess) {
+        match access {
+            NamespaceAccess::Read => {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+            }
+            NamespaceAccess::Write => {
+                self.writes.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn record_entry_delta(&self, key_delta: i64, memory_delta: i64) {
+        update_gauge(&self.keys, key_delta);
+        update_gauge(&self.memory_bytes, memory_delta);
+    }
+
+}
+
+#[derive(Clone, Copy, Default)]
+struct NamespaceCounterValues {
+    reads: u64,
+    writes: u64,
+    keys: u64,
+    memory_bytes: u64,
+}
+
+struct NamespaceSlot {
+    next: AtomicUsize,
+    label_hash: AtomicU64,
+    label_len: AtomicUsize,
+    label: [AtomicU8; NAMESPACE_BYTES],
+    counters: NamespaceCounters,
+}
+
+impl NamespaceSlot {
+    fn new() -> Self {
+        Self {
+            next: AtomicUsize::new(NO_NAMESPACE_SLOT),
+            label_hash: AtomicU64::new(0),
+            label_len: AtomicUsize::new(0),
+            label: std::array::from_fn(|_| AtomicU8::new(0)),
+            counters: NamespaceCounters::new(),
+        }
+    }
+
+    fn matches(&self, label: &[u8], hash: u64) -> bool {
+        if self.label_hash.load(Ordering::Relaxed) != hash {
+            return false;
+        }
+        if self.label_len.load(Ordering::Relaxed) != label.len() {
+            return false;
+        }
+        label
+            .iter()
+            .zip(&self.label)
+            .all(|(expected, actual)| actual.load(Ordering::Relaxed) == *expected)
+    }
+
+    fn initialize_label(&self, label: &[u8]) {
+        for (actual, expected) in self.label.iter().zip(label) {
+            actual.store(*expected, Ordering::Relaxed);
+        }
+        self.label_len.store(label.len(), Ordering::Relaxed);
+        self.label_hash.store(namespace_hash(label), Ordering::Relaxed);
+    }
+
+    fn copy_label(&self) -> Vec<u8> {
+        let length = self.label_len.load(Ordering::Relaxed);
+        self.label
+            .iter()
+            .take(length)
+            .map(|byte| byte.load(Ordering::Relaxed))
+            .collect()
+    }
+}
+
+#[derive(Default)]
+struct NamespaceSampleState {
+    sampled_at: Option<std::time::Instant>,
+    previous: [NamespaceCounterValues; NAMESPACE_CAPACITY],
+    previous_other: NamespaceCounterValues,
+}
+
+/// Fixed-capacity namespace accounting. Request and storage hooks use only
+/// atomic operations and do not allocate or take a lock.
+pub struct NamespaceMetrics {
+    slots: [NamespaceSlot; NAMESPACE_CAPACITY],
+    allocated: [AtomicU64; NAMESPACE_WORDS],
+    head: AtomicUsize,
+    other: NamespaceCounters,
+    samples: Mutex<NamespaceSampleState>,
+}
+
+impl NamespaceMetrics {
+    pub fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| NamespaceSlot::new()),
+            allocated: std::array::from_fn(|_| AtomicU64::new(0)),
+            head: AtomicUsize::new(NO_NAMESPACE_SLOT),
+            other: NamespaceCounters::new(),
+            samples: Mutex::new(NamespaceSampleState::default()),
+        }
+    }
+
+    pub fn record_access(&self, key: &[u8], access: NamespaceAccess) {
+        let namespace = namespace_for_key(key);
+        if namespace.len() > NAMESPACE_BYTES {
+            self.other.record_access(access);
+            return;
+        }
+
+        if let Some(slot) = self.find_or_register(namespace) {
+            slot.counters.record_access(access);
+        } else {
+            self.other.record_access(access);
+        }
+    }
+
+    pub fn record_entry_delta(&self, key: &[u8], key_delta: i64, memory_delta: i64) {
+        let namespace = namespace_for_key(key);
+        if namespace.len() > NAMESPACE_BYTES {
+            self.other.record_entry_delta(key_delta, memory_delta);
+            return;
+        }
+
+        if let Some(slot) = self.find_or_register(namespace) {
+            slot.counters.record_entry_delta(key_delta, memory_delta);
+        } else {
+            self.other.record_entry_delta(key_delta, memory_delta);
+        }
+    }
+
+    /// Creates an Admin-side snapshot and derives QPS from the previous call.
+    pub fn snapshot(&self) -> Vec<NamespaceSnapshot> {
+        let mut samples = self.samples.lock();
+        let now = std::time::Instant::now();
+        let elapsed = samples
+            .sampled_at
+            .map(|sampled_at| now.duration_since(sampled_at).as_secs_f64())
+            .unwrap_or(0.0);
+        let mut result = Vec::with_capacity(NAMESPACE_CAPACITY.min(16));
+        let mut current = [NamespaceCounterValues::default(); NAMESPACE_CAPACITY];
+        let mut index = self.head.load(Ordering::Acquire);
+
+        while index != NO_NAMESPACE_SLOT {
+            let slot = &self.slots[index];
+            let values = slot.counters.snapshot();
+            current[index] = values;
+            let previous = samples.previous[index];
+            result.push(NamespaceSnapshot {
+                namespace: slot.copy_label(),
+                reads: values.reads,
+                writes: values.writes,
+                read_qps: rate(values.reads.saturating_sub(previous.reads), elapsed),
+                write_qps: rate(values.writes.saturating_sub(previous.writes), elapsed),
+                key_count: values.keys,
+                estimated_memory_bytes: values.memory_bytes,
+                overflowed: false,
+            });
+            index = slot.next.load(Ordering::Acquire);
+        }
+
+        let other = self.other.snapshot();
+        if other.reads > 0 || other.writes > 0 || other.keys > 0 || other.memory_bytes > 0 {
+            result.push(NamespaceSnapshot {
+                namespace: b"other".to_vec(),
+                reads: other.reads,
+                writes: other.writes,
+                read_qps: rate(
+                    other.reads.saturating_sub(samples.previous_other.reads),
+                    elapsed,
+                ),
+                write_qps: rate(
+                    other.writes.saturating_sub(samples.previous_other.writes),
+                    elapsed,
+                ),
+                key_count: other.keys,
+                estimated_memory_bytes: other.memory_bytes,
+                overflowed: true,
+            });
+        }
+
+        samples.sampled_at = Some(now);
+        samples.previous = current;
+        samples.previous_other = other;
+        result
+    }
+
+    fn find_or_register(&self, namespace: &[u8]) -> Option<&NamespaceSlot> {
+        let hash = namespace_hash(namespace);
+        if let Some(existing) = self.find_from(self.head.load(Ordering::Acquire), namespace, hash) {
+            return Some(existing);
+        }
+        let Some(index) = self.allocate_slot() else {
+            return self.find_from(self.head.load(Ordering::Acquire), namespace, hash);
+        };
+        let slot = &self.slots[index];
+        slot.initialize_label(namespace);
+
+        loop {
+            let head = self.head.load(Ordering::Acquire);
+            if let Some(existing) = self.find_from(head, namespace, hash) {
+                self.release_slot(index);
+                return Some(existing);
+            }
+            slot.next.store(head, Ordering::Relaxed);
+            match self.head.compare_exchange_weak(
+                head,
+                index,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(slot),
+                Err(_) => continue,
+            }
+        }
+    }
+
+    fn find_from(
+        &self,
+        mut index: usize,
+        namespace: &[u8],
+        hash: u64,
+    ) -> Option<&NamespaceSlot> {
+        while index != NO_NAMESPACE_SLOT {
+            let slot = &self.slots[index];
+            if slot.matches(namespace, hash) {
+                return Some(slot);
+            }
+            index = slot.next.load(Ordering::Acquire);
+        }
+        None
+    }
+
+    fn allocate_slot(&self) -> Option<usize> {
+        for (word_index, word) in self.allocated.iter().enumerate() {
+            let mut current = word.load(Ordering::Relaxed);
+            while current != u64::MAX {
+                let bit = (!current).trailing_zeros() as usize;
+                let replacement = current | (1_u64 << bit);
+                match word.compare_exchange_weak(
+                    current,
+                    replacement,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return Some(word_index * u64::BITS as usize + bit),
+                    Err(actual) => current = actual,
+                }
+            }
+        }
+        None
+    }
+
+    fn release_slot(&self, index: usize) {
+        let word_index = index / u64::BITS as usize;
+        let bit = index % u64::BITS as usize;
+        self.allocated[word_index].fetch_and(!(1_u64 << bit), Ordering::Relaxed);
+    }
+}
+
+impl Default for NamespaceMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn namespace_for_key(key: &[u8]) -> &[u8] {
+    key.iter()
+        .position(|byte| *byte == b':')
+        .map(|separator| &key[..separator])
+        .unwrap_or(b"default")
+}
+
+fn namespace_hash(namespace: &[u8]) -> u64 {
+    namespace.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+fn update_gauge(gauge: &AtomicU64, delta: i64) {
+    let magnitude = delta.unsigned_abs();
+    let _ = gauge.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        Some(if delta >= 0 {
+            current.saturating_add(magnitude)
+        } else {
+            current.saturating_sub(magnitude)
+        })
+    });
+}
+
+fn rate(delta: u64, elapsed_seconds: f64) -> f64 {
+    if elapsed_seconds > 0.0 {
+        delta as f64 / elapsed_seconds
+    } else {
+        0.0
+    }
+}
 
 thread_local! {
     static COUNTER_STRIPE_INDEX: usize =
@@ -145,6 +497,7 @@ pub struct ShardSnapshot {
 /// Low-overhead counters shared by command execution, the TCP server, and the admin API.
 pub struct MetricsRegistry {
     counters: [CounterStripe; COUNTER_STRIPES],
+    namespace_metrics: Arc<NamespaceMetrics>,
     active_connections: AtomicU64,
     slowlog_sequence: AtomicU64,
     slowlog_clear_sequence: AtomicU64,
@@ -155,8 +508,16 @@ pub struct MetricsRegistry {
 
 impl MetricsRegistry {
     pub fn new(shard_count: usize) -> Self {
+        Self::with_namespace_metrics(shard_count, Arc::new(NamespaceMetrics::new()))
+    }
+
+    pub fn with_namespace_metrics(
+        shard_count: usize,
+        namespace_metrics: Arc<NamespaceMetrics>,
+    ) -> Self {
         Self {
             counters: std::array::from_fn(|_| CounterStripe::new()),
+            namespace_metrics,
             active_connections: AtomicU64::new(0),
             slowlog_sequence: AtomicU64::new(0),
             slowlog_clear_sequence: AtomicU64::new(0),
@@ -164,6 +525,10 @@ impl MetricsRegistry {
             slowlog: std::array::from_fn(|_| SlowlogSlot::new()),
             shards: (0..shard_count).map(|_| ShardMetrics::new()).collect(),
         }
+    }
+
+    pub fn namespace_metrics(&self) -> &Arc<NamespaceMetrics> {
+        &self.namespace_metrics
     }
 
     pub fn total_commands(&self) -> u64 {
