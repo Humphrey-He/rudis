@@ -1821,11 +1821,7 @@ impl ShardedDb {
             }
         }
 
-        let result = if options.ch {
-            added + updated
-        } else {
-            added
-        };
+        let result = if options.ch { added + updated } else { added };
         if zset.scores.is_empty() {
             let removed_entry = RetiredEntry {
                 _key: key.clone(),

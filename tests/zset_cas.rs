@@ -168,7 +168,14 @@ fn zset_options_order_ranges_ttl_and_wrongtype_follow_contract() {
     assert_eq!(
         integer(run(
             &dispatcher,
-            &[b"ZADD", b"infinity-scores", b"+inf", b"positive", b"-inf", b"negative"]
+            &[
+                b"ZADD",
+                b"infinity-scores",
+                b"+inf",
+                b"positive",
+                b"-inf",
+                b"negative"
+            ]
         )),
         2
     );
@@ -203,16 +210,14 @@ fn zset_options_order_ranges_ttl_and_wrongtype_follow_contract() {
     assert_eq!(
         integer(run(
             &dispatcher,
-            &[
-                b"ZREMRANGEBYSCORE",
-                b"infinity-scores",
-                b"+inf",
-                b"+inf",
-            ]
+            &[b"ZREMRANGEBYSCORE", b"infinity-scores", b"+inf", b"+inf",]
         )),
         1
     );
-    assert_eq!(integer(run(&dispatcher, &[b"ZCARD", b"infinity-scores"])), 1);
+    assert_eq!(
+        integer(run(&dispatcher, &[b"ZCARD", b"infinity-scores"])),
+        1
+    );
     assert!(array_bytes(run(
         &dispatcher,
         &[b"ZRANGEBYSCORE", b"infinity-scores", b"+inf", b"+inf"]
@@ -228,19 +233,20 @@ fn zset_options_order_ranges_ttl_and_wrongtype_follow_contract() {
     assert_eq!(
         integer(run(
             &dispatcher,
-            &[
-                b"ZREMRANGEBYSCORE",
-                b"infinity-scores",
-                b"-inf",
-                b"-inf",
-            ]
+            &[b"ZREMRANGEBYSCORE", b"infinity-scores", b"-inf", b"-inf",]
         )),
         1
     );
-    assert_eq!(integer(run(&dispatcher, &[b"ZCARD", b"infinity-scores"])), 0);
+    assert_eq!(
+        integer(run(&dispatcher, &[b"ZCARD", b"infinity-scores"])),
+        0
+    );
 
     assert_eq!(
-        integer(run(&dispatcher, &[b"ZADD", b"duplicate-pairs", b"1", b"member"])),
+        integer(run(
+            &dispatcher,
+            &[b"ZADD", b"duplicate-pairs", b"1", b"member"]
+        )),
         1
     );
     assert_eq!(
@@ -259,7 +265,10 @@ fn zset_options_order_ranges_ttl_and_wrongtype_follow_contract() {
         2
     );
     assert_eq!(
-        bulk(run(&dispatcher, &[b"ZSCORE", b"duplicate-pairs", b"member"])),
+        bulk(run(
+            &dispatcher,
+            &[b"ZSCORE", b"duplicate-pairs", b"member"]
+        )),
         Some(Bytes::from_static(b"3"))
     );
 
