@@ -1,8 +1,8 @@
 """Compare namespace-accounting overhead against the PR base on one CI runner.
 
 This script is run only by the cloud benchmark-smoke workflow. It alternates
-the base and candidate binaries, uses a fresh server for each sample, and
-compares median P=16 SET/GET throughput.
+the base and candidate binaries across three rounds, uses a fresh server for
+each sample, and compares median P=16 SET/GET throughput.
 """
 
 from __future__ import annotations
@@ -62,6 +62,34 @@ def benchmark_command() -> list[str]:
     ]
 
 
+def wait_for_resp_ping(
+    process: subprocess.Popen[bytes],
+    log_path: Path,
+) -> None:
+    deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
+    ping = b"*1\r\n$4\r\nPING\r\n"
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError(
+                f"Rudis exited before RESP PING readiness.\n"
+                f"{log_path.read_text(errors='replace')}"
+            )
+        try:
+            with socket.create_connection((RESP_HOST, RESP_PORT), timeout=0.5) as connection:
+                connection.settimeout(0.5)
+                connection.sendall(ping)
+                with connection.makefile("rb") as response:
+                    if response.readline() == b"+PONG\r\n":
+                        return
+        except OSError:
+            pass
+        time.sleep(0.2)
+    raise RuntimeError(
+        f"Timed out waiting for a valid RESP PING response.\n"
+        f"{log_path.read_text(errors='replace')}"
+    )
+
+
 def run_sample(
     binary: Path,
     log_path: Path,
@@ -93,15 +121,7 @@ def run_sample(
             stderr=subprocess.STDOUT,
         )
         try:
-            wait_for_port(
-                RESP_HOST,
-                RESP_PORT,
-                should_be_open=True,
-                process=process,
-                log_path=log_path,
-                description="RESP listener",
-                timeout_seconds=STARTUP_TIMEOUT_SECONDS,
-            )
+            wait_for_resp_ping(process, log_path)
             try:
                 result = subprocess.run(
                     benchmark_command(),
@@ -188,7 +208,7 @@ def run_comparison(
         "",
         f"Base commit: `{baseline_commit}`. Candidate commit: `{candidate_commit}`.",
         "",
-        "Same hosted runner, same redis-benchmark arguments, fresh Rudis process per sample, three alternating rounds.",
+        "Same hosted runner and redis-benchmark arguments. Every sample starts a fresh Rudis process across three alternating rounds.",
         "",
         "| Command | Base median QPS | Candidate median QPS | Change | Result |",
         "| --- | ---: | ---: | ---: | --- |",

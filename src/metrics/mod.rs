@@ -2,7 +2,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{
     net::SocketAddr,
     sync::{
-        atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering},
         Arc,
     },
 };
@@ -17,6 +17,7 @@ const COUNTER_STRIPES: usize = 64;
 const NAMESPACE_CAPACITY: usize = 128;
 const NAMESPACE_BYTES: usize = 64;
 const NAMESPACE_WORDS: usize = NAMESPACE_CAPACITY / u64::BITS as usize;
+const NAMESPACE_INDEX_CAPACITY: usize = NAMESPACE_CAPACITY * 2;
 const NO_NAMESPACE_SLOT: usize = usize::MAX;
 const COMMAND_NAMES: [&str; 27] = [
     "PING",
@@ -69,45 +70,87 @@ pub struct NamespaceSnapshot {
 }
 
 struct NamespaceCounters {
+    requests: [NamespaceRequestStripe; COUNTER_STRIPES],
+    gauges: [NamespaceGaugeStripe; COUNTER_STRIPES],
+}
+
+#[repr(align(64))]
+struct NamespaceRequestStripe {
     reads: AtomicU64,
     writes: AtomicU64,
-    keys: AtomicU64,
-    memory_bytes: AtomicU64,
+}
+
+impl NamespaceRequestStripe {
+    fn new() -> Self {
+        Self {
+            reads: AtomicU64::new(0),
+            writes: AtomicU64::new(0),
+        }
+    }
+}
+
+#[repr(align(64))]
+struct NamespaceGaugeStripe {
+    keys: AtomicI64,
+    memory_bytes: AtomicI64,
+}
+
+impl NamespaceGaugeStripe {
+    fn new() -> Self {
+        Self {
+            keys: AtomicI64::new(0),
+            memory_bytes: AtomicI64::new(0),
+        }
+    }
 }
 
 impl NamespaceCounters {
     fn new() -> Self {
         Self {
-            reads: AtomicU64::new(0),
-            writes: AtomicU64::new(0),
-            keys: AtomicU64::new(0),
-            memory_bytes: AtomicU64::new(0),
+            requests: std::array::from_fn(|_| NamespaceRequestStripe::new()),
+            gauges: std::array::from_fn(|_| NamespaceGaugeStripe::new()),
         }
     }
 
     fn snapshot(&self) -> NamespaceCounterValues {
         NamespaceCounterValues {
-            reads: self.reads.load(Ordering::Relaxed),
-            writes: self.writes.load(Ordering::Relaxed),
-            keys: self.keys.load(Ordering::Relaxed),
-            memory_bytes: self.memory_bytes.load(Ordering::Relaxed),
+            reads: self.requests.iter().fold(0_u64, |total, stripe| {
+                total.saturating_add(stripe.reads.load(Ordering::Relaxed))
+            }),
+            writes: self.requests.iter().fold(0_u64, |total, stripe| {
+                total.saturating_add(stripe.writes.load(Ordering::Relaxed))
+            }),
+            keys: gauge_total(self.gauges.iter().map(|stripe| stripe.keys.load(Ordering::Relaxed))),
+            memory_bytes: gauge_total(
+                self.gauges
+                    .iter()
+                    .map(|stripe| stripe.memory_bytes.load(Ordering::Relaxed)),
+            ),
         }
     }
 
     fn record_access(&self, access: NamespaceAccess) {
+        let stripe = COUNTER_STRIPE_INDEX.with(|index| *index);
+        let requests = &self.requests[stripe];
         match access {
             NamespaceAccess::Read => {
-                self.reads.fetch_add(1, Ordering::Relaxed);
+                requests.reads.fetch_add(1, Ordering::Relaxed);
             }
             NamespaceAccess::Write => {
-                self.writes.fetch_add(1, Ordering::Relaxed);
+                requests.writes.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
 
     fn record_entry_delta(&self, key_delta: i64, memory_delta: i64) {
-        update_gauge(&self.keys, key_delta);
-        update_gauge(&self.memory_bytes, memory_delta);
+        let stripe = COUNTER_STRIPE_INDEX.with(|index| *index);
+        let gauges = &self.gauges[stripe];
+        if key_delta != 0 {
+            gauges.keys.fetch_add(key_delta, Ordering::Relaxed);
+        }
+        if memory_delta != 0 {
+            gauges.memory_bytes.fetch_add(memory_delta, Ordering::Relaxed);
+        }
     }
 }
 
@@ -120,7 +163,6 @@ struct NamespaceCounterValues {
 }
 
 struct NamespaceSlot {
-    next: AtomicUsize,
     label_hash: AtomicU64,
     label_len: AtomicUsize,
     label: [AtomicU8; NAMESPACE_BYTES],
@@ -130,7 +172,6 @@ struct NamespaceSlot {
 impl NamespaceSlot {
     fn new() -> Self {
         Self {
-            next: AtomicUsize::new(NO_NAMESPACE_SLOT),
             label_hash: AtomicU64::new(0),
             label_len: AtomicUsize::new(0),
             label: std::array::from_fn(|_| AtomicU8::new(0)),
@@ -191,7 +232,7 @@ impl Default for NamespaceSampleState {
 pub struct NamespaceMetrics {
     slots: [NamespaceSlot; NAMESPACE_CAPACITY],
     allocated: [AtomicU64; NAMESPACE_WORDS],
-    head: AtomicUsize,
+    index: [AtomicUsize; NAMESPACE_INDEX_CAPACITY],
     other: NamespaceCounters,
     samples: Mutex<NamespaceSampleState>,
 }
@@ -201,7 +242,7 @@ impl NamespaceMetrics {
         Self {
             slots: std::array::from_fn(|_| NamespaceSlot::new()),
             allocated: std::array::from_fn(|_| AtomicU64::new(0)),
-            head: AtomicUsize::new(NO_NAMESPACE_SLOT),
+            index: std::array::from_fn(|_| AtomicUsize::new(NO_NAMESPACE_SLOT)),
             other: NamespaceCounters::new(),
             samples: Mutex::new(NamespaceSampleState::default()),
         }
@@ -245,9 +286,10 @@ impl NamespaceMetrics {
             .unwrap_or(0.0);
         let mut result = Vec::with_capacity(NAMESPACE_CAPACITY.min(16));
         let mut current = [NamespaceCounterValues::default(); NAMESPACE_CAPACITY];
-        let mut index = self.head.load(Ordering::Acquire);
-
-        while index != NO_NAMESPACE_SLOT {
+        for index in self.index.iter().map(|bucket| bucket.load(Ordering::Acquire)) {
+            if index == NO_NAMESPACE_SLOT {
+                continue;
+            }
             let slot = &self.slots[index];
             let values = slot.counters.snapshot();
             current[index] = values;
@@ -262,7 +304,6 @@ impl NamespaceMetrics {
                 estimated_memory_bytes: values.memory_bytes,
                 overflowed: false,
             });
-            index = slot.next.load(Ordering::Acquire);
         }
 
         let other = self.other.snapshot();
@@ -293,39 +334,39 @@ impl NamespaceMetrics {
 
     fn find_or_register(&self, namespace: &[u8]) -> Option<&NamespaceSlot> {
         let hash = namespace_hash(namespace);
-        if let Some(existing) = self.find_from(self.head.load(Ordering::Acquire), namespace, hash) {
-            return Some(existing);
-        }
-        let Some(index) = self.allocate_slot() else {
-            return self.find_from(self.head.load(Ordering::Acquire), namespace, hash);
-        };
-        let slot = &self.slots[index];
-        slot.initialize_label(namespace);
+        let first_bucket = hash as usize & (NAMESPACE_INDEX_CAPACITY - 1);
 
-        loop {
-            let head = self.head.load(Ordering::Acquire);
-            if let Some(existing) = self.find_from(head, namespace, hash) {
-                self.release_slot(index);
-                return Some(existing);
+        for probe in 0..NAMESPACE_INDEX_CAPACITY {
+            let bucket = &self.index[(first_bucket + probe) & (NAMESPACE_INDEX_CAPACITY - 1)];
+            let indexed_slot = bucket.load(Ordering::Acquire);
+            if indexed_slot != NO_NAMESPACE_SLOT {
+                let slot = &self.slots[indexed_slot];
+                if slot.matches(namespace, hash) {
+                    return Some(slot);
+                }
+                continue;
             }
-            slot.next.store(head, Ordering::Relaxed);
-            match self
-                .head
-                .compare_exchange_weak(head, index, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => return Some(slot),
-                Err(_) => continue,
-            }
-        }
-    }
 
-    fn find_from(&self, mut index: usize, namespace: &[u8], hash: u64) -> Option<&NamespaceSlot> {
-        while index != NO_NAMESPACE_SLOT {
+            let index = self.allocate_slot()?;
             let slot = &self.slots[index];
-            if slot.matches(namespace, hash) {
-                return Some(slot);
+            slot.initialize_label(namespace);
+            match bucket.compare_exchange(
+                NO_NAMESPACE_SLOT,
+                index,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(slot),
+                Err(existing) => {
+                    self.release_slot(index);
+                    if existing != NO_NAMESPACE_SLOT {
+                        let existing_slot = &self.slots[existing];
+                        if existing_slot.matches(namespace, hash) {
+                            return Some(existing_slot);
+                        }
+                    }
+                }
             }
-            index = slot.next.load(Ordering::Acquire);
         }
         None
     }
@@ -376,20 +417,9 @@ fn namespace_hash(namespace: &[u8]) -> u64 {
     })
 }
 
-fn update_gauge(gauge: &AtomicU64, delta: i64) {
-    let magnitude = delta.unsigned_abs();
-    let mut current = gauge.load(Ordering::Relaxed);
-    loop {
-        let updated = if delta >= 0 {
-            current.saturating_add(magnitude)
-        } else {
-            current.saturating_sub(magnitude)
-        };
-        match gauge.compare_exchange_weak(current, updated, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return,
-            Err(observed) => current = observed,
-        }
-    }
+fn gauge_total(deltas: impl Iterator<Item = i64>) -> u64 {
+    let total = deltas.fold(0_i128, |total, delta| total + i128::from(delta));
+    u64::try_from(total.max(0)).unwrap_or(u64::MAX)
 }
 
 fn rate(delta: u64, elapsed_seconds: f64) -> f64 {

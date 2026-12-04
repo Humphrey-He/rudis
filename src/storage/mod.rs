@@ -367,6 +367,10 @@ impl Shard {
         current_bytes: usize,
         retired_entries: &mut Vec<RetiredEntry>,
     ) {
+        if previous_bytes == current_bytes {
+            return;
+        }
+
         self.memory_usage = self
             .memory_usage
             .saturating_sub(previous_bytes)
@@ -444,11 +448,11 @@ impl Shard {
             (true, false) => -1,
             _ => 0,
         };
-        self.namespace_metrics.record_entry_delta(
-            metric_key.as_ref(),
-            key_delta,
-            signed_size_delta(current_bytes_value, previous_bytes),
-        );
+        let memory_delta = signed_size_delta(current_bytes_value, previous_bytes);
+        if key_delta != 0 || memory_delta != 0 {
+            self.namespace_metrics
+                .record_entry_delta(metric_key.as_ref(), key_delta, memory_delta);
+        }
     }
 
     fn update_expiration(
