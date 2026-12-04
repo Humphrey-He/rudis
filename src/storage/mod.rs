@@ -305,16 +305,16 @@ impl DataValue {
                     .saturating_add(size_of::<Bytes>())
                     .saturating_add(16)
             }),
-            Self::ZSet(zset) => zset.by_score.iter().fold(
-                ENTRY_OVERHEAD_BYTES,
-                |total, entry| {
+            Self::ZSet(zset) => zset
+                .by_score
+                .iter()
+                .fold(ENTRY_OVERHEAD_BYTES, |total, entry| {
                     total
                         .saturating_add(entry.member.len())
                         .saturating_add(size_of::<Bytes>())
                         .saturating_add(size_of::<f64>())
                         .saturating_add(32)
-                },
-            ),
+                }),
             Self::Stream(stream) => stream.entries.iter().fold(
                 ENTRY_OVERHEAD_BYTES.saturating_add(size_of::<StreamId>()),
                 |total, (_id, fields)| {
@@ -1949,11 +1949,16 @@ impl ShardedDb {
         maximum: Option<f64>,
         limit: Option<(usize, usize)>,
     ) -> Result<Vec<(Bytes, f64)>, StorageError> {
-        if minimum.zip(maximum).is_some_and(|(minimum, maximum)| minimum > maximum) {
-            return self.read_live(key, |value| match value {
-                DataValue::ZSet(_) => Ok(Vec::new()),
-                _ => Err(StorageError::WrongType),
-            }).map(Option::unwrap_or_default);
+        if minimum
+            .zip(maximum)
+            .is_some_and(|(minimum, maximum)| minimum > maximum)
+        {
+            return self
+                .read_live(key, |value| match value {
+                    DataValue::ZSet(_) => Ok(Vec::new()),
+                    _ => Err(StorageError::WrongType),
+                })
+                .map(Option::unwrap_or_default);
         }
         self.read_live(key, |value| match value {
             DataValue::ZSet(zset) => {
@@ -3668,7 +3673,10 @@ mod tests {
             ])
         );
         assert_eq!(db.zrank(&key, &Bytes::from_static(b"b")), Ok(Some(1)));
-        assert_eq!(db.zrange_by_score(&key, Some(3.0), Some(2.0), None), Ok(vec![]));
+        assert_eq!(
+            db.zrange_by_score(&key, Some(3.0), Some(2.0), None),
+            Ok(vec![])
+        );
         assert_eq!(
             db.zadd(
                 Bytes::from_static(b"absent"),

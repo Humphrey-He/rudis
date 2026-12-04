@@ -101,7 +101,10 @@ fn zset_options_order_ranges_ttl_and_wrongtype_follow_contract() {
         &dispatcher,
         &[b"ZRANGE", b"scores", b"0", b"1", b"WITHSCORES"],
     ));
-    assert_eq!(with_scores, [b"a".as_slice(), b"1", b"c", b"1"].map(Bytes::from_static));
+    assert_eq!(
+        with_scores,
+        [b"a".as_slice(), b"1", b"c", b"1"].map(Bytes::from_static)
+    );
     let score_page = array_bytes(run(
         &dispatcher,
         &[
@@ -163,8 +166,17 @@ fn zset_options_order_ranges_ttl_and_wrongtype_follow_contract() {
         Frame::Error(_)
     ));
 
-    assert_eq!(integer(run(&dispatcher, &[b"ZREMRANGEBYSCORE", b"scores", b"-inf", b"1"])), 2);
-    assert_eq!(integer(run(&dispatcher, &[b"ZREM", b"scores", b"b", b"missing"])), 1);
+    assert_eq!(
+        integer(run(
+            &dispatcher,
+            &[b"ZREMRANGEBYSCORE", b"scores", b"-inf", b"1"]
+        )),
+        2
+    );
+    assert_eq!(
+        integer(run(&dispatcher, &[b"ZREM", b"scores", b"b", b"missing"])),
+        1
+    );
     assert_eq!(integer(run(&dispatcher, &[b"ZCARD", b"scores"])), 0);
     assert_eq!(
         array_bytes(run(
@@ -182,8 +194,14 @@ fn zset_options_order_ranges_ttl_and_wrongtype_follow_contract() {
         Vec::<Bytes>::new()
     );
 
-    assert_eq!(integer(run(&dispatcher, &[b"ZADD", b"expiring", b"1", b"member"])), 1);
-    assert_eq!(integer(run(&dispatcher, &[b"PEXPIRE", b"expiring", b"100"])), 1);
+    assert_eq!(
+        integer(run(&dispatcher, &[b"ZADD", b"expiring", b"1", b"member"])),
+        1
+    );
+    assert_eq!(
+        integer(run(&dispatcher, &[b"PEXPIRE", b"expiring", b"100"])),
+        1
+    );
     assert!(integer(run(&dispatcher, &[b"PTTL", b"expiring"])) > 0);
     thread::sleep(Duration::from_millis(120));
     assert_eq!(integer(run(&dispatcher, &[b"ZCARD", b"expiring"])), 0);
@@ -238,8 +256,14 @@ fn cas_is_binary_safe_ttl_aware_and_atomic_under_contention() {
         1
     );
     assert_eq!(integer(run(&dispatcher, &[b"PTTL", b"clear-ttl"])), -1);
-    assert_eq!(integer(run(&dispatcher, &[b"DELIFEQ", b"clear-ttl", b"after"])), 1);
-    assert_eq!(integer(run(&dispatcher, &[b"DELIFEQ", b"clear-ttl", b"after"])), 0);
+    assert_eq!(
+        integer(run(&dispatcher, &[b"DELIFEQ", b"clear-ttl", b"after"])),
+        1
+    );
+    assert_eq!(
+        integer(run(&dispatcher, &[b"DELIFEQ", b"clear-ttl", b"after"])),
+        0
+    );
 
     assert_eq!(
         run(&dispatcher, &[b"SET", b"binary", b"a\0b\r\nc"]),
@@ -317,9 +341,21 @@ fn cas_is_binary_safe_ttl_aware_and_atomic_under_contention() {
         Frame::SimpleString(Bytes::from_static(b"OK"))
     );
     thread::sleep(Duration::from_millis(20));
-    assert_eq!(integer(run(&dispatcher, &[b"SETIFEQ", b"expire-cas", b"new", b"old"])), 0);
-    assert_eq!(integer(run(&dispatcher, &[b"DELIFEQ", b"expire-cas", b"old"])), 0);
-    assert_eq!(integer(run(&dispatcher, &[b"HSET", b"hash", b"field", b"value"])), 1);
+    assert_eq!(
+        integer(run(
+            &dispatcher,
+            &[b"SETIFEQ", b"expire-cas", b"new", b"old"]
+        )),
+        0
+    );
+    assert_eq!(
+        integer(run(&dispatcher, &[b"DELIFEQ", b"expire-cas", b"old"])),
+        0
+    );
+    assert_eq!(
+        integer(run(&dispatcher, &[b"HSET", b"hash", b"field", b"value"])),
+        1
+    );
     assert!(matches!(
         run(&dispatcher, &[b"DELIFEQ", b"hash", b"value"]),
         Frame::Error(error) if error.as_ref().starts_with(b"WRONGTYPE")
@@ -395,7 +431,10 @@ async fn cas_and_zset_survive_aof_append_replay_and_background_rewrite() {
     );
 
     let rewrite = dispatcher.execute(command(&[b"BGREWRITEAOF"])).await;
-    assert!(matches!(rewrite, Frame::SimpleString(_)), "rewrite start: {rewrite:?}");
+    assert!(
+        matches!(rewrite, Frame::SimpleString(_)),
+        "rewrite start: {rewrite:?}"
+    );
     timeout(Duration::from_secs(20), async {
         while dispatcher.aof_rewrite_status().rewriting {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -420,13 +459,13 @@ async fn cas_and_zset_survive_aof_append_replay_and_background_rewrite() {
         Some(Bytes::from_static(b"new"))
     );
     assert!(integer(run(&replay_dispatcher, &[b"PTTL", b"cas"])) > 0);
-    assert_eq!(integer(run(&replay_dispatcher, &[b"EXISTS", b"remove-me"])), 0);
+    assert_eq!(
+        integer(run(&replay_dispatcher, &[b"EXISTS", b"remove-me"])),
+        0
+    );
     assert_eq!(integer(run(&replay_dispatcher, &[b"ZCARD", b"queue"])), 2);
     assert_eq!(
-        array_bytes(run(
-            &replay_dispatcher,
-            &[b"ZRANGE", b"queue", b"0", b"-1"]
-        )),
+        array_bytes(run(&replay_dispatcher, &[b"ZRANGE", b"queue", b"0", b"-1"])),
         [b"job-b".as_slice(), b"job-a"].map(Bytes::from_static)
     );
     assert!(integer(run(&replay_dispatcher, &[b"PTTL", b"queue"])) > 0);

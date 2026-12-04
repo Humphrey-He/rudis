@@ -2,9 +2,8 @@ use crate::metrics::MetricsRegistry;
 use crate::persistence::{AofRewriteStatus, AofWriterHandle};
 use crate::protocol::Frame;
 use crate::storage::{
-    ExpirationError, IncrementError, SetCondition, ShardedDb, StorageError, StreamAddId,
-    SetIfEqualError, StreamBound, StreamEntry, StreamId, StreamSubscription, StreamTrim,
-    ZAddOptions,
+    ExpirationError, IncrementError, SetCondition, SetIfEqualError, ShardedDb, StorageError,
+    StreamAddId, StreamBound, StreamEntry, StreamId, StreamSubscription, StreamTrim, ZAddOptions,
 };
 use crate::{CommandExecution, CommandExecutor};
 use bytes::Bytes;
@@ -1209,8 +1208,7 @@ impl Dispatcher {
                 let (Ok(offset), Ok(count)) = (parse_integer(offset), parse_integer(count)) else {
                     return error("ERR value is not an integer or out of range");
                 };
-                let (Ok(offset), Ok(count)) = (usize::try_from(offset), usize::try_from(count))
-                else {
+                let (Ok(offset), Ok(count)) = (usize::try_from(offset), usize::try_from(count)) else {
                     return error("ERR value is not an integer or out of range");
                 };
                 limit = Some((offset, count));
@@ -1237,10 +1235,7 @@ impl Dispatcher {
             ZSetRangeBound::Finite(score) => Some(score),
             ZSetRangeBound::NegativeInfinity => unreachable!(),
         };
-        match self
-            .database
-            .zrange_by_score(key, minimum, maximum, limit)
-        {
+        match self.database.zrange_by_score(key, minimum, maximum, limit) {
             Ok(values) => zset_values_frame(values, with_scores),
             Err(error) => storage_error(error),
         }
@@ -1869,7 +1864,8 @@ fn format_score(score: f64) -> Bytes {
 }
 
 fn zset_values_frame(values: Vec<(Bytes, f64)>, with_scores: bool) -> Frame {
-    let mut frames = Vec::with_capacity(values.len().saturating_mul(if with_scores { 2 } else { 1 }));
+    let mut frames =
+        Vec::with_capacity(values.len().saturating_mul(if with_scores { 2 } else { 1 }));
     for (member, score) in values {
         frames.push(bulk(member));
         if with_scores {
