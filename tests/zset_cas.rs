@@ -131,14 +131,14 @@ fn zset_options_order_ranges_ttl_and_wrongtype_follow_contract() {
     assert_eq!(
         integer(run(
             &dispatcher,
-            &[b"ZADD", b"scores", b"XX", b"GT", b"3", b"b"]
+            &[b"ZADD", b"scores", b"XX", b"GT", b"CH", b"3", b"b"]
         )),
         1
     );
     assert_eq!(
         integer(run(
             &dispatcher,
-            &[b"ZADD", b"scores", b"XX", b"GT", b"3", b"b"]
+            &[b"ZADD", b"scores", b"XX", b"GT", b"CH", b"3", b"b"]
         )),
         0
     );

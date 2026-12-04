@@ -201,7 +201,7 @@ func TestZSetCommandsAndSingleKeyCAS(t *testing.T) {
 	if err != nil || changed != 0 {
 		t.Fatalf("ZADD NX existing member = (%d, %v), want (0, nil)", changed, err)
 	}
-	changed, err = client.Do(ctx, "ZADD", zset, "XX", "GT", "4", "job-b").Int64()
+	changed, err = client.Do(ctx, "ZADD", zset, "XX", "GT", "CH", "4", "job-b").Int64()
 	if err != nil || changed != 1 {
 		t.Fatalf("ZADD XX GT higher score = (%d, %v), want (1, nil)", changed, err)
 	}
