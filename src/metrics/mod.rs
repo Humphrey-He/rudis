@@ -236,7 +236,7 @@ impl Default for NamespaceSampleState {
 /// Fixed-capacity namespace accounting. Request and storage hooks use only
 /// atomic operations and do not allocate or take a lock.
 pub struct NamespaceMetrics {
-    slots: [NamespaceSlot; NAMESPACE_CAPACITY],
+    slots: Box<[NamespaceSlot]>,
     allocated: [AtomicU64; NAMESPACE_WORDS],
     index: [AtomicUsize; NAMESPACE_INDEX_CAPACITY],
     other: NamespaceCounters,
@@ -245,8 +245,13 @@ pub struct NamespaceMetrics {
 
 impl NamespaceMetrics {
     pub fn new() -> Self {
+        let mut slots = Vec::with_capacity(NAMESPACE_CAPACITY);
+        for _ in 0..NAMESPACE_CAPACITY {
+            slots.push(NamespaceSlot::new());
+        }
+
         Self {
-            slots: std::array::from_fn(|_| NamespaceSlot::new()),
+            slots: slots.into_boxed_slice(),
             allocated: std::array::from_fn(|_| AtomicU64::new(0)),
             index: std::array::from_fn(|_| AtomicUsize::new(NO_NAMESPACE_SLOT)),
             other: NamespaceCounters::new(),
