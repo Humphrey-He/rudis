@@ -151,7 +151,11 @@ fn zset_options_order_ranges_ttl_and_wrongtype_follow_contract() {
             &dispatcher,
             &[b"ZADD", b"scores", b"XX", b"LT", b"0", b"c"]
         )),
-        1
+        0
+    );
+    assert_eq!(
+        bulk(run(&dispatcher, &[b"ZSCORE", b"scores", b"c"])),
+        Some(Bytes::from_static(b"0"))
     );
     assert!(matches!(
         run(&dispatcher, &[b"ZADD", b"scores", b"NX", b"GT", b"5", b"c"]),
