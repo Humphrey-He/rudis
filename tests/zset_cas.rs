@@ -165,10 +165,103 @@ fn zset_options_order_ranges_ttl_and_wrongtype_follow_contract() {
         run(&dispatcher, &[b"ZADD", b"scores", b"NaN", b"bad"]),
         Frame::Error(_)
     ));
-    assert!(matches!(
-        run(&dispatcher, &[b"ZADD", b"scores", b"+inf", b"bad"]),
-        Frame::Error(_)
-    ));
+    assert_eq!(
+        integer(run(
+            &dispatcher,
+            &[b"ZADD", b"infinity-scores", b"+inf", b"positive", b"-inf", b"negative"]
+        )),
+        2
+    );
+    assert_eq!(
+        bulk(run(
+            &dispatcher,
+            &[b"ZSCORE", b"infinity-scores", b"positive"]
+        )),
+        Some(Bytes::from_static(b"inf"))
+    );
+    assert_eq!(
+        bulk(run(
+            &dispatcher,
+            &[b"ZSCORE", b"infinity-scores", b"negative"]
+        )),
+        Some(Bytes::from_static(b"-inf"))
+    );
+    assert_eq!(
+        array_bytes(run(
+            &dispatcher,
+            &[b"ZRANGEBYSCORE", b"infinity-scores", b"+inf", b"+inf"]
+        )),
+        [b"positive".as_slice()].map(Bytes::from_static)
+    );
+    assert_eq!(
+        array_bytes(run(
+            &dispatcher,
+            &[b"ZRANGEBYSCORE", b"infinity-scores", b"-inf", b"-inf"]
+        )),
+        [b"negative".as_slice()].map(Bytes::from_static)
+    );
+    assert_eq!(
+        integer(run(
+            &dispatcher,
+            &[
+                b"ZREMRANGEBYSCORE",
+                b"infinity-scores",
+                b"+inf",
+                b"+inf",
+            ]
+        )),
+        1
+    );
+    assert_eq!(integer(run(&dispatcher, &[b"ZCARD", b"infinity-scores"])), 1);
+    assert!(array_bytes(run(
+        &dispatcher,
+        &[b"ZRANGEBYSCORE", b"infinity-scores", b"+inf", b"+inf"]
+    ))
+    .is_empty());
+    assert_eq!(
+        array_bytes(run(
+            &dispatcher,
+            &[b"ZRANGEBYSCORE", b"infinity-scores", b"-inf", b"-inf"]
+        )),
+        [b"negative".as_slice()].map(Bytes::from_static)
+    );
+    assert_eq!(
+        integer(run(
+            &dispatcher,
+            &[
+                b"ZREMRANGEBYSCORE",
+                b"infinity-scores",
+                b"-inf",
+                b"-inf",
+            ]
+        )),
+        1
+    );
+    assert_eq!(integer(run(&dispatcher, &[b"ZCARD", b"infinity-scores"])), 0);
+
+    assert_eq!(
+        integer(run(&dispatcher, &[b"ZADD", b"duplicate-pairs", b"1", b"member"])),
+        1
+    );
+    assert_eq!(
+        integer(run(
+            &dispatcher,
+            &[
+                b"ZADD",
+                b"duplicate-pairs",
+                b"CH",
+                b"2",
+                b"member",
+                b"3",
+                b"member",
+            ]
+        )),
+        2
+    );
+    assert_eq!(
+        bulk(run(&dispatcher, &[b"ZSCORE", b"duplicate-pairs", b"member"])),
+        Some(Bytes::from_static(b"3"))
+    );
 
     assert_eq!(
         integer(run(
@@ -420,6 +513,21 @@ async fn cas_and_zset_survive_aof_append_replay_and_background_rewrite() {
     assert_eq!(
         integer(
             dispatcher
+                .execute(command(&[
+                    b"ZADD",
+                    b"queue-inf",
+                    b"+inf",
+                    b"job-positive",
+                    b"-inf",
+                    b"job-negative",
+                ]))
+                .await
+        ),
+        2
+    );
+    assert_eq!(
+        integer(
+            dispatcher
                 .execute(command(&[b"PEXPIRE", b"queue", b"60000"]))
                 .await
         ),
@@ -473,5 +581,23 @@ async fn cas_and_zset_survive_aof_append_replay_and_background_rewrite() {
         [b"job-b".as_slice(), b"job-a"].map(Bytes::from_static)
     );
     assert!(integer(run(&replay_dispatcher, &[b"PTTL", b"queue"])) > 0);
+    assert_eq!(
+        integer(run(&replay_dispatcher, &[b"ZCARD", b"queue-inf"])),
+        2
+    );
+    assert_eq!(
+        array_bytes(run(
+            &replay_dispatcher,
+            &[b"ZRANGEBYSCORE", b"queue-inf", b"+inf", b"+inf"]
+        )),
+        [b"job-positive".as_slice()].map(Bytes::from_static)
+    );
+    assert_eq!(
+        array_bytes(run(
+            &replay_dispatcher,
+            &[b"ZRANGEBYSCORE", b"queue-inf", b"-inf", b"-inf"]
+        )),
+        [b"job-negative".as_slice()].map(Bytes::from_static)
+    );
     fs::remove_file(path).await.expect("remove AOF test file");
 }

@@ -1075,7 +1075,7 @@ impl Dispatcher {
             let Some(score) = frame_bytes(&arguments[index]) else {
                 return error("ERR value is not a valid float");
             };
-            let Ok(score) = parse_finite_score(score) else {
+            let Ok(score) = parse_zset_score(score) else {
                 return error("ERR value is not a valid float");
             };
             let Some(member) = arguments.get(index + 1).and_then(frame_bytes).cloned() else {
@@ -1218,24 +1218,8 @@ impl Dispatcher {
             }
             return error("ERR syntax error");
         }
-        if minimum == ZSetRangeBound::PositiveInfinity
-            || maximum == ZSetRangeBound::NegativeInfinity
-        {
-            return match self.database.zcard(key) {
-                Ok(_) => Frame::Array(Some(Vec::new())),
-                Err(error) => storage_error(error),
-            };
-        }
-        let minimum = match minimum {
-            ZSetRangeBound::NegativeInfinity => None,
-            ZSetRangeBound::Finite(score) => Some(score),
-            ZSetRangeBound::PositiveInfinity => unreachable!(),
-        };
-        let maximum = match maximum {
-            ZSetRangeBound::PositiveInfinity => None,
-            ZSetRangeBound::Finite(score) => Some(score),
-            ZSetRangeBound::NegativeInfinity => unreachable!(),
-        };
+        let minimum = Some(minimum.as_score());
+        let maximum = Some(maximum.as_score());
         match self.database.zrange_by_score(key, minimum, maximum, limit) {
             Ok(values) => zset_values_frame(values, with_scores),
             Err(error) => storage_error(error),
@@ -1255,25 +1239,12 @@ impl Dispatcher {
         else {
             return error("ERR min or max is not a float");
         };
-        if minimum == ZSetRangeBound::PositiveInfinity
-            || maximum == ZSetRangeBound::NegativeInfinity
+        let minimum = minimum.as_score();
+        let maximum = maximum.as_score();
+        match self
+            .database
+            .zrem_range_by_score(key, Some(minimum), Some(maximum))
         {
-            return match self.database.zcard(key) {
-                Ok(_) => integer(0),
-                Err(error) => storage_error(error),
-            };
-        }
-        let minimum = match minimum {
-            ZSetRangeBound::NegativeInfinity => None,
-            ZSetRangeBound::Finite(score) => Some(score),
-            ZSetRangeBound::PositiveInfinity => unreachable!(),
-        };
-        let maximum = match maximum {
-            ZSetRangeBound::PositiveInfinity => None,
-            ZSetRangeBound::Finite(score) => Some(score),
-            ZSetRangeBound::NegativeInfinity => unreachable!(),
-        };
-        match self.database.zrem_range_by_score(key, minimum, maximum) {
             Ok(removed) => integer(removed),
             Err(error) => storage_error(error),
         }
@@ -1838,12 +1809,22 @@ enum ZSetRangeBound {
     PositiveInfinity,
 }
 
-fn parse_finite_score(bytes: &[u8]) -> Result<f64, ()> {
+impl ZSetRangeBound {
+    fn as_score(self) -> f64 {
+        match self {
+            Self::NegativeInfinity => f64::NEG_INFINITY,
+            Self::Finite(score) => score,
+            Self::PositiveInfinity => f64::INFINITY,
+        }
+    }
+}
+
+fn parse_zset_score(bytes: &[u8]) -> Result<f64, ()> {
     let score = std::str::from_utf8(bytes)
         .map_err(|_| ())?
         .parse::<f64>()
         .map_err(|_| ())?;
-    if !score.is_finite() {
+    if score.is_nan() {
         return Err(());
     }
     Ok(if score == 0.0 { 0.0 } else { score })
@@ -1856,7 +1837,12 @@ fn parse_score_bound(bytes: &[u8]) -> Result<ZSetRangeBound, ()> {
     if bytes.eq_ignore_ascii_case(b"+inf") || bytes.eq_ignore_ascii_case(b"inf") {
         return Ok(ZSetRangeBound::PositiveInfinity);
     }
-    parse_finite_score(bytes).map(ZSetRangeBound::Finite)
+    let score = parse_zset_score(bytes)?;
+    if score.is_finite() {
+        Ok(ZSetRangeBound::Finite(score))
+    } else {
+        Err(())
+    }
 }
 
 fn format_score(score: f64) -> Bytes {

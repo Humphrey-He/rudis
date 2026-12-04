@@ -1784,8 +1784,8 @@ impl ShardedDb {
         let DataValue::ZSet(zset) = &mut entry.value else {
             unreachable!("the entry type was checked before removal")
         };
-        let mut added_members = HashSet::with_hasher(self.hash_builder.clone());
-        let mut changed_members = HashSet::with_hasher(self.hash_builder.clone());
+        let mut added = 0;
+        let mut updated = 0;
         for (score, member) in normalized {
             if let Some(current_score) = zset.scores.get_mut(&member) {
                 if options.nx {
@@ -1809,7 +1809,7 @@ impl ShardedDb {
                         score,
                         member: member.clone(),
                     });
-                    changed_members.insert(member);
+                    updated += 1;
                 }
             } else if !options.xx {
                 zset.scores.insert(member.clone(), score);
@@ -1817,15 +1817,14 @@ impl ShardedDb {
                     score,
                     member: member.clone(),
                 });
-                added_members.insert(member.clone());
-                changed_members.insert(member);
+                added += 1;
             }
         }
 
         let result = if options.ch {
-            changed_members.len()
+            added + updated
         } else {
-            added_members.len()
+            added
         };
         if zset.scores.is_empty() {
             let removed_entry = RetiredEntry {
@@ -2640,7 +2639,7 @@ pub(crate) fn parse_integer(value: &[u8]) -> Result<i64, IncrementError> {
 }
 
 fn normalize_zset_score(score: f64) -> Result<OrderedScore, StorageError> {
-    if !score.is_finite() {
+    if score.is_nan() {
         return Err(StorageError::InvalidFloat);
     }
     Ok(OrderedScore(if score == 0.0 { 0.0 } else { score }))

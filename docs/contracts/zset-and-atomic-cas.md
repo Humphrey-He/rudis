@@ -8,16 +8,18 @@ for the Engine, WebUI, and QA agents.
 
 `DataValue::ZSet` stores each member's score in a hash index and maintains a
 second ordered index by `(score, member bytes)`. A member occurs once in each
-index. Equal scores sort by the member's binary byte order. Scores must be
-finite. NaN and positive or negative infinity are rejected as stored scores,
-and negative zero is normalized to positive zero.
+index. Equal scores sort by the member's binary byte order. Scores accept
+finite values and positive or negative infinity. NaN is rejected, and negative
+zero is normalized to positive zero.
 
 - `ZADD key [NX | XX] [GT | LT] [CH] score member [score member ...]`
   accepts one or more pairs. `NX` and `XX` conflict, as do `GT` and `LT`.
   `NX` cannot be combined with `GT` or `LT`. `XX` never creates a key.
   `GT`/`LT` update existing members only when the score comparison is strict.
-  Without `CH`, return the number of newly added members. With `CH`, return
-  the number of added or score-changed members. A no-op returns integer zero.
+  Without `CH`, return the number of newly added members. With `CH`, return the
+  number of added or score-updated score/member pairs processed by the command.
+  A repeated member can count more than once when successive pairs change its
+  score. A no-op returns integer zero.
 - `ZREM key member [member ...]` returns the number of removed members.
 - `ZSCORE key member` returns a bulk string containing the score, or a null
   bulk string when the member or key does not exist.
