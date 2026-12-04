@@ -92,6 +92,7 @@ fn validate_admin_addr(addr: SocketAddr) -> io::Result<()> {
 fn router(state: AdminState) -> Router {
     Router::new()
         .route("/api/overview", get(get_overview))
+        .route("/api/aof/rewrite", post(trigger_aof_rewrite))
         .route("/api/metrics", get(get_metrics))
         .route("/api/keys", get(list_keys))
         .route(
@@ -112,6 +113,7 @@ struct OverviewResponse {
     aof_file_size_bytes: u64,
     aof_rewriting: bool,
     last_aof_rewrite_duration_ms: Option<u64>,
+    aof_rewrite_status: &'static str,
 }
 
 async fn get_overview(State(state): State<AdminState>) -> Json<OverviewResponse> {
@@ -122,7 +124,87 @@ async fn get_overview(State(state): State<AdminState>) -> Json<OverviewResponse>
         aof_file_size_bytes: aof.file_size_bytes,
         aof_rewriting: aof.rewriting,
         last_aof_rewrite_duration_ms: aof.last_rewrite_duration_ms,
+        aof_rewrite_status: if !aof.enabled {
+            "disabled"
+        } else if aof.rewriting {
+            "running"
+        } else {
+            match aof.last_rewrite_succeeded {
+                Some(true) => "succeeded",
+                Some(false) => "failed",
+                None => "idle",
+            }
+        },
     })
+}
+
+#[derive(Serialize)]
+struct RewriteTriggerResponse {
+    started: bool,
+    aof_rewriting: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'static str>,
+}
+
+async fn trigger_aof_rewrite(
+    State(state): State<AdminState>,
+) -> Result<(StatusCode, Json<RewriteTriggerResponse>), ApiError> {
+    let status = state.dispatcher.aof_rewrite_status();
+    if !status.enabled {
+        return Ok((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(RewriteTriggerResponse {
+                started: false,
+                aof_rewriting: false,
+                error: Some("AOF is disabled"),
+            }),
+        ));
+    }
+    if status.rewriting {
+        return Ok((
+            StatusCode::CONFLICT,
+            Json(RewriteTriggerResponse {
+                started: false,
+                aof_rewriting: true,
+                error: Some("AOF rewrite is already in progress"),
+            }),
+        ));
+    }
+
+    let response = state
+        .dispatcher
+        .execute(Frame::Array(Some(vec![Frame::BulkString(Some(
+            Bytes::from_static(b"BGREWRITEAOF"),
+        ))])))
+        .await;
+    match response {
+        Frame::Error(message)
+            if message.as_ref().eq_ignore_ascii_case(
+                b"ERR Background append only file rewriting already in progress",
+            ) =>
+        {
+            Ok((
+                StatusCode::CONFLICT,
+                Json(RewriteTriggerResponse {
+                    started: false,
+                    aof_rewriting: true,
+                    error: Some("AOF rewrite is already in progress"),
+                }),
+            ))
+        }
+        Frame::Error(message) => Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            String::from_utf8_lossy(message.as_ref()).into_owned(),
+        )),
+        _ => Ok((
+            StatusCode::ACCEPTED,
+            Json(RewriteTriggerResponse {
+                started: true,
+                aof_rewriting: true,
+                error: None,
+            }),
+        )),
+    }
 }
 
 async fn wait_for_shutdown(mut shutdown: watch::Receiver<bool>) {
@@ -881,8 +963,82 @@ mod tests {
                 "aof_file_size_bytes": 0,
                 "aof_rewriting": false,
                 "last_aof_rewrite_duration_ms": null,
+                "aof_rewrite_status": "disabled",
             })
         );
+    }
+
+    #[tokio::test]
+    async fn manual_rewrite_reports_service_unavailable_when_aof_is_disabled() {
+        let database = Arc::new(ShardedDb::new(64).unwrap());
+        let metrics = Arc::new(MetricsRegistry::new(64));
+        let dispatcher = Arc::new(Dispatcher::with_metrics(
+            Arc::clone(&database),
+            Arc::clone(&metrics),
+        ));
+        let state = AdminState::new(database, dispatcher, metrics, false);
+
+        let (status, response) = super::trigger_aof_rewrite(super::State(state))
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            serde_json::to_value(response.0).unwrap(),
+            json!({
+                "started": false,
+                "aof_rewriting": false,
+                "error": "AOF is disabled"
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_rewrite_returns_accepted_when_aof_is_enabled() {
+        let path = std::env::temp_dir().join(format!(
+            "rudis-admin-rewrite-{}-{}.aof",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let (writer, writer_task) = crate::persistence::AofWriter::start(
+            &path,
+            crate::persistence::AppendFsync::No,
+            16,
+        )
+        .await
+        .unwrap();
+        let database = Arc::new(ShardedDb::new(64).unwrap());
+        let metrics = Arc::new(MetricsRegistry::new(64));
+        let dispatcher = Arc::new(Dispatcher::with_aof_and_metrics(
+            Arc::clone(&database),
+            writer.clone(),
+            Arc::clone(&metrics),
+        ));
+        let state = AdminState::new(database, dispatcher.clone(), metrics, true);
+
+        let (status, response) = super::trigger_aof_rewrite(super::State(state.clone()))
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(
+            serde_json::to_value(response.0).unwrap(),
+            json!({"started": true, "aof_rewriting": true})
+        );
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while writer.rewrite_status().rewriting {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("rewrite should complete");
+        drop(state);
+        drop(dispatcher);
+        drop(writer);
+        writer_task.await.unwrap().unwrap();
+        tokio::fs::remove_file(path).await.unwrap();
     }
 
     #[test]

@@ -26,12 +26,35 @@ use tokio::{
 const DEFAULT_BUFFER_CAPACITY: usize = 16 * 1024;
 const REWRITE_IO_BUFFER_CAPACITY: usize = 64 * 1024;
 const SYNC_INTERVAL: Duration = Duration::from_secs(1);
+const DEFAULT_REWRITE_BUFFER_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_AUTO_REWRITE_MIN_SIZE_BYTES: u64 = 64 * 1024 * 1024;
+
+const REWRITE_STATUS_NONE: u8 = 0;
+const REWRITE_STATUS_SUCCEEDED: u8 = 1;
+const REWRITE_STATUS_FAILED: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppendFsync {
     Always,
     EverySecond,
     No,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AofRewriteConfig {
+    pub buffer_limit_bytes: usize,
+    pub auto_growth_multiplier: Option<u32>,
+    pub auto_min_size_bytes: u64,
+}
+
+impl Default for AofRewriteConfig {
+    fn default() -> Self {
+        Self {
+            buffer_limit_bytes: DEFAULT_REWRITE_BUFFER_LIMIT_BYTES,
+            auto_growth_multiplier: None,
+            auto_min_size_bytes: DEFAULT_AUTO_REWRITE_MIN_SIZE_BYTES,
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -42,6 +65,12 @@ pub enum AofError {
     Protocol(#[from] ProtocolError),
     #[error("AOF queue capacity must be greater than zero")]
     InvalidQueueCapacity,
+    #[error("AOF rewrite buffer limit must be greater than zero")]
+    InvalidRewriteBufferLimit,
+    #[error("AOF rewrite auto-growth multiplier must be greater than one")]
+    InvalidAutoGrowthMultiplier,
+    #[error("AOF rewrite auto minimum size must be greater than zero")]
+    InvalidAutoRewriteMinSize,
     #[error("AOF writer channel is closed")]
     WriterClosed,
     #[error("AOF writer stopped before acknowledging an append")]
@@ -64,11 +93,17 @@ pub struct AofRewriteStatus {
     pub file_size_bytes: u64,
     pub rewriting: bool,
     pub last_rewrite_duration_ms: Option<u64>,
+    pub last_rewrite_succeeded: Option<bool>,
 }
 
 struct AofSharedState {
+    config: AofRewriteConfig,
     rewriting: AtomicBool,
     file_size_bytes: AtomicU64,
+    auto_rewrite_baseline_bytes: AtomicU64,
+    auto_rewrite_pending: AtomicBool,
+    rewrite_abort_requested: AtomicBool,
+    rewrite_status: std::sync::atomic::AtomicU8,
     has_last_rewrite: AtomicBool,
     last_rewrite_duration_ms: AtomicU64,
     rewrite_base_keys: ParkingMutex<HashSet<Bytes>>,
@@ -85,13 +120,32 @@ impl AofSharedState {
                 .has_last_rewrite
                 .load(Ordering::Acquire)
                 .then(|| self.last_rewrite_duration_ms.load(Ordering::Relaxed)),
+            last_rewrite_succeeded: match self.rewrite_status.load(Ordering::Acquire) {
+                REWRITE_STATUS_SUCCEEDED => Some(true),
+                REWRITE_STATUS_FAILED => Some(false),
+                _ => None,
+            },
         }
     }
 
-    fn record_rewrite_duration(&self, started: Instant) {
+    fn record_rewrite_result(&self, started: Instant, succeeded: bool) {
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.last_rewrite_duration_ms
             .store(duration_ms, Ordering::Relaxed);
+        self.rewrite_status.store(
+            if succeeded {
+                REWRITE_STATUS_SUCCEEDED
+            } else {
+                REWRITE_STATUS_FAILED
+            },
+            Ordering::Release,
+        );
+        if !succeeded {
+            self.auto_rewrite_baseline_bytes.store(
+                self.file_size_bytes.load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+        }
         self.has_last_rewrite.store(true, Ordering::Release);
     }
 }
@@ -115,23 +169,37 @@ impl RewriteLifecycleGuard {
     }
 
     fn begin(&mut self) {
-        self.shared.rewrite_base_keys.lock().clear();
+        self.clear_rewrite_base_keys();
+        self.shared
+            .rewrite_abort_requested
+            .store(false, Ordering::Release);
         self.started = Some(Instant::now());
         self.shared.rewriting.store(true, Ordering::Release);
     }
 
-    fn finish(&mut self) {
-        self.shared.rewriting.store(false, Ordering::Release);
-        self.shared.rewrite_base_keys.lock().clear();
+    fn finish(&mut self, succeeded: bool) {
+        self.clear_rewrite_base_keys();
         if let Some(started) = self.started.take() {
-            self.shared.record_rewrite_duration(started);
+            self.shared.record_rewrite_result(started, succeeded);
         }
+        self.shared.rewriting.store(false, Ordering::Release);
+    }
+
+    fn clear_rewrite_base_keys(&self) {
+        let captured_keys = {
+            let mut captured_keys = self.shared.rewrite_base_keys.lock();
+            std::mem::take(&mut *captured_keys)
+        };
+        drop(captured_keys);
     }
 }
 
 impl Drop for RewriteLifecycleGuard {
     fn drop(&mut self) {
-        self.finish();
+        self.shared
+            .rewrite_abort_requested
+            .store(true, Ordering::Release);
+        self.finish(false);
     }
 }
 
@@ -143,8 +211,26 @@ impl AofWriter {
         policy: AppendFsync,
         queue_capacity: usize,
     ) -> Result<(AofWriterHandle, JoinHandle<Result<(), AofError>>), AofError> {
+        Self::start_with_config(path, policy, queue_capacity, AofRewriteConfig::default()).await
+    }
+
+    pub async fn start_with_config(
+        path: impl AsRef<Path>,
+        policy: AppendFsync,
+        queue_capacity: usize,
+        config: AofRewriteConfig,
+    ) -> Result<(AofWriterHandle, JoinHandle<Result<(), AofError>>), AofError> {
         if queue_capacity == 0 {
             return Err(AofError::InvalidQueueCapacity);
+        }
+        if config.buffer_limit_bytes == 0 {
+            return Err(AofError::InvalidRewriteBufferLimit);
+        }
+        if config.auto_growth_multiplier.is_some_and(|multiplier| multiplier <= 1) {
+            return Err(AofError::InvalidAutoGrowthMultiplier);
+        }
+        if config.auto_growth_multiplier.is_some() && config.auto_min_size_bytes == 0 {
+            return Err(AofError::InvalidAutoRewriteMinSize);
         }
 
         let path = path.as_ref().to_owned();
@@ -156,9 +242,15 @@ impl AofWriter {
             .open(&path)
             .await?;
         scan_and_repair_tail(&mut file, |_, _| Ok(())).await?;
+        let file_size_bytes = file.metadata().await?.len();
         let shared = Arc::new(AofSharedState {
+            config,
             rewriting: AtomicBool::new(false),
-            file_size_bytes: AtomicU64::new(file.metadata().await?.len()),
+            file_size_bytes: AtomicU64::new(file_size_bytes),
+            auto_rewrite_baseline_bytes: AtomicU64::new(file_size_bytes),
+            auto_rewrite_pending: AtomicBool::new(false),
+            rewrite_abort_requested: AtomicBool::new(false),
+            rewrite_status: std::sync::atomic::AtomicU8::new(REWRITE_STATUS_NONE),
             has_last_rewrite: AtomicBool::new(false),
             last_rewrite_duration_ms: AtomicU64::new(0),
             rewrite_base_keys: ParkingMutex::new(HashSet::new()),
@@ -228,17 +320,38 @@ impl AofWriterHandle {
         }
     }
 
+    pub fn check_auto_rewrite(
+        &self,
+        database: Arc<ShardedDb>,
+        write_order: Arc<Mutex<()>>,
+    ) {
+        if self.shared.config.auto_growth_multiplier.is_none() {
+            return;
+        }
+
+        let _ = self.sender.try_send(WriterRequest::CheckAutoRewrite {
+            database,
+            write_order,
+            writer: self.clone(),
+        });
+    }
+
     pub async fn capture_rewrite_base(
         &self,
         database: &ShardedDb,
         keys: &[Bytes],
     ) -> Result<(), AofError> {
-        if !self.shared.rewriting.load(Ordering::Acquire) || keys.is_empty() {
+        if !self.shared.rewriting.load(Ordering::Acquire)
+            || self.shared.rewrite_abort_requested.load(Ordering::Acquire)
+            || keys.is_empty()
+        {
             return Ok(());
         }
 
         let _capture_guard = self.shared.rewrite_capture_lock.lock().await;
-        if !self.shared.rewriting.load(Ordering::Acquire) {
+        if !self.shared.rewriting.load(Ordering::Acquire)
+            || self.shared.rewrite_abort_requested.load(Ordering::Acquire)
+        {
             return Ok(());
         }
 
@@ -253,29 +366,41 @@ impl AofWriterHandle {
             return Ok(());
         }
 
-        let entries = new_keys
-            .iter()
-            .map(|key| {
-                let frames = match database.aof_snapshot_key(key) {
-                    Some(entry) => {
-                        let mut frames =
-                            vec![command_frame(&[Bytes::from_static(b"DEL"), key.clone()])];
-                        frames.extend(snapshot_commands(entry));
-                        frames
-                    }
-                    None => vec![command_frame(&[Bytes::from_static(b"DEL"), key.clone()])],
+        let mut entries = Vec::new();
+        let mut encoded_size = 0usize;
+        for key in &new_keys {
+            let frames = match database.aof_snapshot_key(key) {
+                Some(entry) => {
+                    let mut frames =
+                        vec![command_frame(&[Bytes::from_static(b"DEL"), key.clone()])];
+                    frames.extend(snapshot_commands(entry));
+                    frames
+                }
+                None => vec![command_frame(&[Bytes::from_static(b"DEL"), key.clone()])],
+            };
+            let mut encoded_frames = Vec::with_capacity(frames.len());
+            for frame in frames {
+                let Some(frame_size) = encoded_command_frame_len(&frame) else {
+                    self.request_rewrite_abort().await?;
+                    return Ok(());
                 };
-                let encoded_frames = frames
-                    .into_iter()
-                    .map(|frame| {
-                        let mut encoded = BytesMut::new();
-                        frame.encode(&mut encoded);
-                        encoded.freeze()
-                    })
-                    .collect();
-                (key.clone(), encoded_frames)
-            })
-            .collect();
+                let Some(new_size) = encoded_size.checked_add(frame_size) else {
+                    self.request_rewrite_abort().await?;
+                    return Ok(());
+                };
+                if new_size > self.shared.config.buffer_limit_bytes {
+                    self.request_rewrite_abort().await?;
+                    return Ok(());
+                }
+
+                let mut encoded = BytesMut::with_capacity(frame_size);
+                frame.encode(&mut encoded);
+                debug_assert_eq!(encoded.len(), frame_size);
+                encoded_size = new_size;
+                encoded_frames.push(encoded.freeze());
+            }
+            entries.push((key.clone(), encoded_frames));
+        }
         let (acknowledgement, acknowledgement_rx) = oneshot::channel();
         self.sender
             .send(WriterRequest::CaptureRewriteBase {
@@ -343,7 +468,7 @@ impl AofWriterHandle {
         database: Arc<ShardedDb>,
         write_order: Arc<Mutex<()>>,
     ) {
-        match write_rewrite_snapshot(&database, &self.path).await {
+        match write_rewrite_snapshot(&database, &self.path, &self.shared).await {
             Ok(temporary_path) => {
                 let _write_barrier: OwnedMutexGuard<()> = write_order.lock_owned().await;
                 if self.finish_rewrite(temporary_path.clone()).await.is_err() {
@@ -385,6 +510,18 @@ impl AofWriterHandle {
             .map_err(|_| AofError::WriterStopped)?
             .map_err(AofError::WriterFailure)
     }
+
+    async fn request_rewrite_abort(&self) -> Result<(), AofError> {
+        let (acknowledgement, acknowledgement_rx) = oneshot::channel();
+        self.sender
+            .send(WriterRequest::RequestRewriteAbort { acknowledgement })
+            .await
+            .map_err(|_| AofError::WriterClosed)?;
+        acknowledgement_rx
+            .await
+            .map_err(|_| AofError::WriterStopped)?
+            .map_err(AofError::WriterFailure)
+    }
 }
 
 struct AppendRequest {
@@ -408,6 +545,14 @@ enum WriterRequest {
     AbortRewrite {
         acknowledgement: oneshot::Sender<Result<(), String>>,
     },
+    RequestRewriteAbort {
+        acknowledgement: oneshot::Sender<Result<(), String>>,
+    },
+    CheckAutoRewrite {
+        database: Arc<ShardedDb>,
+        write_order: Arc<Mutex<()>>,
+        writer: AofWriterHandle,
+    },
 }
 
 async fn run_writer(
@@ -421,6 +566,7 @@ async fn run_writer(
     sync_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut pending = Vec::new();
     let mut rewrite_buffer: Option<Vec<bytes::Bytes>> = None;
+    let mut rewrite_buffer_bytes = 0usize;
     let mut rewrite_lifecycle = RewriteLifecycleGuard::new(Arc::clone(&shared));
     let mut pending_control = None;
 
@@ -480,8 +626,23 @@ async fn run_writer(
                             Ordering::Relaxed,
                             |size| Some(size.saturating_add(batch_size)),
                         );
-                        if let Some(buffer) = &mut rewrite_buffer {
-                            buffer.extend(pending.iter().map(|request| request.bytes.clone()));
+                        if rewrite_buffer.is_some() {
+                            let new_size = rewrite_buffer_bytes.checked_add(batch.len());
+                            if new_size.is_some_and(|size| {
+                                size <= shared.config.buffer_limit_bytes
+                            }) {
+                                rewrite_buffer
+                                    .as_mut()
+                                    .expect("rewrite buffer was checked")
+                                    .extend(pending.iter().map(|request| request.bytes.clone()));
+                                rewrite_buffer_bytes = new_size.unwrap_or(rewrite_buffer_bytes);
+                            } else {
+                                rewrite_buffer = None;
+                                rewrite_buffer_bytes = 0;
+                                shared
+                                    .rewrite_abort_requested
+                                    .store(true, Ordering::Release);
+                            }
                         }
                         for request in pending.drain(..) {
                             if let Some(acknowledgement) = request.acknowledgement {
@@ -501,10 +662,11 @@ async fn run_writer(
                 }
             }
             WriterRequest::BeginRewrite { acknowledgement } => {
-                if rewrite_buffer.is_some() {
+                if shared.rewriting.load(Ordering::Acquire) {
                     let _ = acknowledgement.send(Err("rewrite already in progress".to_owned()));
                 } else {
                     rewrite_buffer = Some(Vec::new());
+                    rewrite_buffer_bytes = 0;
                     rewrite_lifecycle.begin();
                     let _ = acknowledgement.send(Ok(()));
                 }
@@ -513,9 +675,27 @@ async fn run_writer(
                 entries,
                 acknowledgement,
             } => {
-                if let Some(buffer) = &mut rewrite_buffer {
-                    for (_key, frames) in entries {
-                        buffer.extend(frames);
+                if rewrite_buffer.is_some() {
+                    let additional_bytes = entries
+                        .iter()
+                        .flat_map(|(_, frames)| frames)
+                        .try_fold(0usize, |total, frame| total.checked_add(frame.len()));
+                    let new_size = additional_bytes
+                        .and_then(|additional| rewrite_buffer_bytes.checked_add(additional));
+                    if new_size.is_some_and(|size| size <= shared.config.buffer_limit_bytes) {
+                        let buffer = rewrite_buffer
+                            .as_mut()
+                            .expect("rewrite buffer was checked");
+                        for (_key, frames) in entries {
+                            buffer.extend(frames);
+                        }
+                        rewrite_buffer_bytes = new_size.unwrap_or(rewrite_buffer_bytes);
+                    } else {
+                        rewrite_buffer = None;
+                        rewrite_buffer_bytes = 0;
+                        shared
+                            .rewrite_abort_requested
+                            .store(true, Ordering::Release);
                     }
                 }
                 let _ = acknowledgement.send(Ok(()));
@@ -560,24 +740,75 @@ async fn run_writer(
                         // when the parent-directory sync reports an error.
                         file = replacement_file;
                         shared.file_size_bytes.store(file_size, Ordering::Relaxed);
+                        shared
+                            .auto_rewrite_baseline_bytes
+                            .store(file_size, Ordering::Relaxed);
                         rewrite_buffer = None;
-                        rewrite_lifecycle.finish();
+                        rewrite_buffer_bytes = 0;
                         let result = rename_outcome
                             .parent_sync_error
                             .map_or(Ok(()), |error| Err(error.to_string()));
+                        if result.is_ok() {
+                            rewrite_lifecycle.finish(true);
+                        }
                         let _ = acknowledgement.send(result);
                     }
                     Err(error) => {
-                        rewrite_buffer = None;
-                        rewrite_lifecycle.finish();
                         let _ = acknowledgement.send(Err(error.to_string()));
                     }
                 }
             }
             WriterRequest::AbortRewrite { acknowledgement } => {
                 rewrite_buffer = None;
-                rewrite_lifecycle.finish();
+                rewrite_buffer_bytes = 0;
+                if shared.rewriting.load(Ordering::Acquire) {
+                    rewrite_lifecycle.finish(false);
+                }
                 let _ = acknowledgement.send(Ok(()));
+            }
+            WriterRequest::RequestRewriteAbort { acknowledgement } => {
+                rewrite_buffer = None;
+                rewrite_buffer_bytes = 0;
+                shared
+                    .rewrite_abort_requested
+                    .store(true, Ordering::Release);
+                let _ = acknowledgement.send(Ok(()));
+            }
+            WriterRequest::CheckAutoRewrite {
+                database,
+                write_order,
+                writer,
+            } => {
+                let Some(multiplier) = shared.config.auto_growth_multiplier else {
+                    continue;
+                };
+                if shared.rewriting.load(Ordering::Acquire) {
+                    continue;
+                }
+                let current_size = shared.file_size_bytes.load(Ordering::Relaxed);
+                let baseline_size = shared
+                    .auto_rewrite_baseline_bytes
+                    .load(Ordering::Relaxed);
+                let threshold = baseline_size
+                    .saturating_mul(u64::from(multiplier))
+                    .max(shared.config.auto_min_size_bytes);
+                if current_size < threshold
+                    || shared
+                        .auto_rewrite_pending
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                {
+                    continue;
+                }
+
+                shared
+                    .auto_rewrite_baseline_bytes
+                    .store(current_size, Ordering::Relaxed);
+                let shared = Arc::clone(&shared);
+                tokio::spawn(async move {
+                    let _ = writer.start_rewrite(database, write_order).await;
+                    shared.auto_rewrite_pending.store(false, Ordering::Release);
+                });
             }
         }
     }
@@ -612,7 +843,16 @@ fn sync_parent_directory(path: &Path) -> io::Result<()> {
     std::fs::File::open(parent)?.sync_all()
 }
 
-async fn write_rewrite_snapshot(database: &ShardedDb, path: &Path) -> Result<PathBuf, AofError> {
+async fn write_rewrite_snapshot(
+    database: &ShardedDb,
+    path: &Path,
+    shared: &AofSharedState,
+) -> Result<PathBuf, AofError> {
+    if shared.rewrite_abort_requested.load(Ordering::Acquire) {
+        return Err(AofError::RewriteFailed(
+            "rewrite aborted after its buffer limit was reached".to_owned(),
+        ));
+    }
     let temporary_path = rewrite_temp_path(path);
     match tokio::fs::remove_file(&temporary_path).await {
         Ok(()) => {}
@@ -630,11 +870,21 @@ async fn write_rewrite_snapshot(database: &ShardedDb, path: &Path) -> Result<Pat
     let mut encoded = BytesMut::with_capacity(DEFAULT_BUFFER_CAPACITY);
 
     for shard_index in 0..database.shard_count() {
+        if shared.rewrite_abort_requested.load(Ordering::Acquire) {
+            return Err(AofError::RewriteFailed(
+                "rewrite was aborted while exporting the snapshot".to_owned(),
+            ));
+        }
         let Some(entries) = database.aof_snapshot_shard(shard_index) else {
             continue;
         };
         for entry in entries {
             for frame in snapshot_commands(entry) {
+                if shared.rewrite_abort_requested.load(Ordering::Acquire) {
+                    return Err(AofError::RewriteFailed(
+                        "rewrite was aborted while exporting the snapshot".to_owned(),
+                    ));
+                }
                 encoded.clear();
                 frame.encode(&mut encoded);
                 temporary_file.write_all(&encoded).await?;
@@ -759,6 +1009,35 @@ fn command_frame(arguments: &[Bytes]) -> Frame {
             .map(|argument| Frame::BulkString(Some(argument)))
             .collect(),
     ))
+}
+
+fn encoded_command_frame_len(frame: &Frame) -> Option<usize> {
+    let Frame::Array(Some(arguments)) = frame else {
+        return None;
+    };
+
+    let mut encoded_len = 1usize
+        .checked_add(decimal_digits(arguments.len()))?
+        .checked_add(2)?;
+    for argument in arguments {
+        let Frame::BulkString(Some(value)) = argument else {
+            return None;
+        };
+        let argument_len = 5usize
+            .checked_add(decimal_digits(value.len()))?
+            .checked_add(value.len())?;
+        encoded_len = encoded_len.checked_add(argument_len)?;
+    }
+    Some(encoded_len)
+}
+
+fn decimal_digits(mut value: usize) -> usize {
+    let mut digits = 1;
+    while value >= 10 {
+        value /= 10;
+        digits += 1;
+    }
+    digits
 }
 
 pub async fn replay(

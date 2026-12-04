@@ -14,6 +14,8 @@ Rudis 使用 Rust 构建面向单机的内存数据服务，当前重点是分�
 - `src/cmd/` 实现命令解析与分派。命令错误编码为 RESP Error，允许连接继续处理后续帧。
 - `src/persistence/` 管理异步 AOF writer 和启动重放。AOF `always` 在响应前等待同步完成。
 - AOF 重写使用临时 RESP 文件、逐分片快照、首次写入时的 key 基线和有序增量缓冲，最后在写入屏障下 fsync 并原子替换正式文件。磁盘 I/O 和 `.await` 不在分片锁内执行。
+- 重写增量缓冲默认限制为 64 MiB，可用 `--aof-rewrite-buffer-limit-bytes` 调整。达到上限时取消本次重写并清理临时文件，旧 AOF 保持有效，普通写入继续。
+- `--aof-rewrite-auto-growth-multiplier N` 可选启用增长触发，`N` 必须大于 1。默认关闭，最小文件尺寸由 `--aof-rewrite-auto-min-size-bytes` 控制，默认 64 MiB。手动触发入口为 RESP `BGREWRITEAOF` 和 Admin `POST /api/aof/rewrite`。
 - `src/metrics/` 管理原子统计与定长 slowlog。
 - `src/admin/` 和 `web/` 提供独立管理端口 `127.0.0.1:18084` 的 API 和静态 UI。
 - `tests/` 是集成与边界测试目录。
@@ -132,6 +134,7 @@ cargo test --all-targets
 - 基线与可观测性：稳定 CI、记录 P1/P16 数据、补齐管理面板开销对比。
 - 低尾延迟存储：已实现过期索引、每分片每轮最多 64 项的渐进清理和锁外析构；继续测量大 key 操作 P99/P99.9 并评估分批删除。
 - AOF 与启动恢复：已实现启动时修复不完整尾帧并保留完整前缀，协议损坏时拒绝启动且保留日志。`BGREWRITEAOF` 与并发重启恢复集成门禁已通过云端 CI；RDB 快照与长日志冷启动数据仍待评估。
+- AOF 重写加固：`docs/contracts/aof-rewrite-hardening.md` 规定了有界增量、失败状态、自动增长触发和 P16 云端门禁。本分支的实现与 CI 验证状态记录在 `docs/progress.html`。
 - Redis 兼容性：按公开命令语义逐步增加命令与 RESP3，维护兼容性测试矩阵。
 - 分布式可用性：先定义复制、故障检测、一致性和运维契约，再实现节点间协议与恢复流程。
 

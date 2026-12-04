@@ -1,7 +1,7 @@
 use bytes::{Bytes, BytesMut};
 use rudis::{
     cmd::Dispatcher,
-    persistence::{replay, AofWriter, AppendFsync},
+    persistence::{replay, AofRewriteConfig, AofWriter, AppendFsync},
     protocol::{Frame, Parser},
     storage::{DataValue, ShardedDb},
     CommandExecutor,
@@ -568,5 +568,377 @@ async fn rewrite_snapshot_eviction_is_followed_by_aof_delete() {
         Some(Bytes::from_static(b"new"))
     );
 
+    fs::remove_file(&path).await.expect("remove temporary AOF");
+}
+
+#[tokio::test]
+async fn rewrite_buffer_overflow_keeps_old_aof_and_accepts_writes() {
+    let path = temporary_path();
+    let rewrite_path = PathBuf::from(format!("{}.rewrite.tmp", path.display()));
+    let database = Arc::new(ShardedDb::new(1).expect("create database"));
+    let config = AofRewriteConfig {
+        buffer_limit_bytes: 128,
+        ..AofRewriteConfig::default()
+    };
+    let (writer, writer_task) = AofWriter::start_with_config(
+        &path,
+        AppendFsync::No,
+        AOF_QUEUE_CAPACITY,
+        config,
+    )
+    .await
+    .expect("start configured AOF writer");
+    let dispatcher = Dispatcher::with_aof(Arc::clone(&database), writer.clone());
+    let original = Bytes::from(vec![b'o'; 2_048]);
+    assert_success(
+        &dispatcher,
+        owned_command([
+            Bytes::from_static(b"SET"),
+            Bytes::from_static(b"overflow:key"),
+            original.clone(),
+        ]),
+    )
+    .await;
+
+    let finalization_barrier = Arc::new(TokioMutex::new(()));
+    let finalization_guard = Arc::clone(&finalization_barrier).lock_owned().await;
+    writer
+        .start_rewrite(Arc::clone(&database), finalization_barrier)
+        .await
+        .expect("start background rewrite");
+
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if fs::metadata(&rewrite_path)
+                .await
+                .is_ok_and(|metadata| metadata.len() > 0)
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("rewrite snapshot should be present before overflowing the buffer");
+
+    let replacement = Bytes::from(vec![b'n'; 2_048]);
+    assert_success(
+        &dispatcher,
+        owned_command([
+            Bytes::from_static(b"SET"),
+            Bytes::from_static(b"overflow:key"),
+            replacement.clone(),
+        ]),
+    )
+    .await;
+    drop(finalization_guard);
+
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let status = dispatcher.aof_rewrite_status();
+            if !status.rewriting && status.last_rewrite_succeeded == Some(false) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("rewrite should report failure after exceeding its buffer limit");
+    assert_eq!(
+        database
+            .get(&Bytes::from_static(b"overflow:key"))
+            .expect("read updated key"),
+        Some(replacement.clone()),
+        "normal writes must continue after the rewrite is aborted"
+    );
+    assert!(
+        fs::metadata(&rewrite_path).await.is_err(),
+        "failed rewrite should remove its temporary file"
+    );
+
+    drop(dispatcher);
+    drop(writer);
+    writer_task
+        .await
+        .expect("join AOF writer task")
+        .expect("AOF writer should stop cleanly");
+
+    let restored_database = Arc::new(ShardedDb::new(1).expect("create replay database"));
+    let restored_dispatcher = Dispatcher::new(Arc::clone(&restored_database));
+    replay(&path, |frame| restored_dispatcher.execute_sync(frame))
+        .await
+        .expect("the original AOF should remain replayable after rewrite overflow");
+    assert_eq!(
+        restored_database
+            .get(&Bytes::from_static(b"overflow:key"))
+            .expect("read replayed key"),
+        Some(replacement),
+        "replay should preserve writes accepted after rewrite abort"
+    );
+    fs::remove_file(&path).await.expect("remove temporary AOF");
+}
+
+#[tokio::test]
+async fn rewrite_delta_overflow_keeps_old_aof_and_accepts_writes() {
+    let path = temporary_path();
+    let rewrite_path = PathBuf::from(format!("{}.rewrite.tmp", path.display()));
+    let database = Arc::new(ShardedDb::new(1).expect("create database"));
+    let config = AofRewriteConfig {
+        buffer_limit_bytes: 128,
+        ..AofRewriteConfig::default()
+    };
+    let (writer, writer_task) = AofWriter::start_with_config(
+        &path,
+        AppendFsync::No,
+        AOF_QUEUE_CAPACITY,
+        config,
+    )
+    .await
+    .expect("start configured AOF writer");
+    let dispatcher = Dispatcher::with_aof(Arc::clone(&database), writer.clone());
+    let key = Bytes::from_static(b"delta:overflow:key");
+    assert_success(&dispatcher, command(&[b"SET", key.as_ref(), b"o"])).await;
+
+    let finalization_barrier = Arc::new(TokioMutex::new(()));
+    let finalization_guard = Arc::clone(&finalization_barrier).lock_owned().await;
+    writer
+        .start_rewrite(Arc::clone(&database), finalization_barrier)
+        .await
+        .expect("start background rewrite");
+
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if fs::metadata(&rewrite_path)
+                .await
+                .is_ok_and(|metadata| metadata.len() > 0)
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("rewrite snapshot should be present before the delta write");
+
+    let replacement = Bytes::from(vec![b'n'; 2_048]);
+    assert_success(
+        &dispatcher,
+        owned_command([
+            Bytes::from_static(b"SET"),
+            key.clone(),
+            replacement.clone(),
+        ]),
+    )
+    .await;
+    drop(finalization_guard);
+
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let status = dispatcher.aof_rewrite_status();
+            if !status.rewriting && status.last_rewrite_succeeded == Some(false) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("rewrite should abort after its concurrent delta exceeds the limit");
+    assert_eq!(
+        database.get(&key).expect("read updated key"),
+        Some(replacement.clone()),
+        "normal writes must continue after the rewrite is aborted"
+    );
+    assert!(
+        fs::metadata(&rewrite_path).await.is_err(),
+        "failed rewrite should remove its temporary file"
+    );
+
+    drop(dispatcher);
+    drop(writer);
+    writer_task
+        .await
+        .expect("join AOF writer task")
+        .expect("AOF writer should stop cleanly");
+
+    let restored_database = Arc::new(ShardedDb::new(1).expect("create replay database"));
+    let restored_dispatcher = Dispatcher::new(Arc::clone(&restored_database));
+    replay(&path, |frame| restored_dispatcher.execute_sync(frame))
+        .await
+        .expect("the original AOF should remain replayable after delta overflow");
+    assert_eq!(
+        restored_database.get(&key).expect("read replayed key"),
+        Some(replacement),
+        "replay should preserve writes accepted after rewrite abort"
+    );
+    fs::remove_file(&path).await.expect("remove temporary AOF");
+}
+
+#[tokio::test]
+async fn automatic_aof_rewrite_is_disabled_by_default() {
+    let path = temporary_path();
+    let (writer, writer_task) = AofWriter::start(&path, AppendFsync::No, 16)
+        .await
+        .expect("start default AOF writer");
+    let database = Arc::new(ShardedDb::new(1).expect("create database"));
+    let dispatcher = Dispatcher::with_aof(Arc::clone(&database), writer.clone());
+    let value = Bytes::from(vec![b'v'; 2 * 1024 * 1024]);
+    assert_success(
+        &dispatcher,
+        owned_command([
+            Bytes::from_static(b"SET"),
+            Bytes::from_static(b"auto:disabled"),
+            value,
+        ]),
+    )
+    .await;
+
+    timeout(Duration::from_secs(5), async {
+        while dispatcher.aof_rewrite_status().file_size_bytes == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("AOF append should complete");
+    let status = dispatcher.aof_rewrite_status();
+    assert!(!status.rewriting, "auto rewrite is disabled by default");
+    assert_eq!(status.last_rewrite_succeeded, None);
+
+    drop(dispatcher);
+    drop(writer);
+    writer_task
+        .await
+        .expect("join AOF writer task")
+        .expect("AOF writer should stop cleanly");
+    fs::remove_file(&path).await.expect("remove temporary AOF");
+}
+
+#[tokio::test]
+async fn automatic_aof_rewrite_honors_threshold_and_single_flight() {
+    let path = temporary_path();
+    let database = Arc::new(ShardedDb::new(64).expect("create 64-shard database"));
+    for index in 0..LIVE_KEY_COUNT {
+        database
+            .set_value_with_ttl(
+                Bytes::from(format!("auto:seed:{index:06}")),
+                DataValue::String(Bytes::from_static(b"snapshot-value")),
+                None,
+            )
+            .expect("seed automatic rewrite snapshot");
+    }
+
+    let baseline_value = Bytes::from(vec![b'b'; 1_024]);
+    database
+        .set_value_with_ttl(
+            Bytes::from_static(b"auto:baseline"),
+            DataValue::String(baseline_value.clone()),
+            None,
+        )
+        .expect("seed AOF growth baseline");
+    let baseline_record = owned_command([
+        Bytes::from_static(b"SET"),
+        Bytes::from_static(b"auto:baseline"),
+        baseline_value,
+    ]);
+    let mut encoded_baseline = BytesMut::new();
+    baseline_record.encode(&mut encoded_baseline);
+    fs::write(&path, encoded_baseline)
+        .await
+        .expect("create valid starting AOF record");
+
+    let config = AofRewriteConfig {
+        buffer_limit_bytes: 4 * 1024 * 1024,
+        auto_growth_multiplier: Some(2),
+        auto_min_size_bytes: 1,
+    };
+    let (writer, writer_task) = AofWriter::start_with_config(
+        &path,
+        AppendFsync::No,
+        AOF_QUEUE_CAPACITY,
+        config,
+    )
+    .await
+    .expect("start auto-rewrite AOF writer");
+    let baseline_size = writer.rewrite_status().file_size_bytes;
+    let threshold = baseline_size.saturating_mul(2).max(1);
+    let finalization_barrier = Arc::new(TokioMutex::new(()));
+    let finalization_guard = Arc::clone(&finalization_barrier).lock_owned().await;
+    let mut crossed_threshold = false;
+    for index in 0..64 {
+        let previous_size = writer.rewrite_status().file_size_bytes;
+        let key = Bytes::from(format!("auto:threshold:{index}"));
+        database
+            .set_value_with_ttl(
+                key.clone(),
+                DataValue::String(Bytes::from_static(b"v")),
+                None,
+            )
+            .expect("seed auto-rewrite threshold key");
+        writer
+            .append(&owned_command([
+                Bytes::from_static(b"SET"),
+                key,
+                Bytes::from_static(b"v"),
+            ]))
+            .await
+            .expect("append auto-rewrite threshold record");
+        timeout(Duration::from_secs(5), async {
+            while writer.rewrite_status().file_size_bytes <= previous_size {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("AOF size should advance after a successful append");
+
+        let status = writer.rewrite_status();
+        if status.file_size_bytes >= threshold {
+            crossed_threshold = true;
+            break;
+        }
+        assert!(!status.rewriting, "growth below threshold must not rewrite");
+        assert_eq!(status.last_rewrite_succeeded, None);
+    }
+    assert!(crossed_threshold, "test writes should cross the growth threshold");
+
+    writer.check_auto_rewrite(Arc::clone(&database), Arc::clone(&finalization_barrier));
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if writer.rewrite_status().rewriting {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("AOF growth beyond the configured threshold should start a rewrite");
+
+    let duplicate = writer
+        .start_rewrite(Arc::clone(&database), Arc::new(TokioMutex::new(())))
+        .await;
+    assert!(
+        matches!(
+            duplicate,
+            Err(rudis::persistence::AofError::RewriteAlreadyInProgress)
+        ),
+        "manual and automatic rewrite requests must share the single-flight guard"
+    );
+    drop(finalization_guard);
+
+    timeout(Duration::from_secs(60), async {
+        loop {
+            let status = writer.rewrite_status();
+            if !status.rewriting && status.last_rewrite_succeeded == Some(true) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("automatic rewrite should complete successfully");
+
+    drop(writer);
+    writer_task
+        .await
+        .expect("join AOF writer task")
+        .expect("AOF writer should stop cleanly");
     fs::remove_file(&path).await.expect("remove temporary AOF");
 }

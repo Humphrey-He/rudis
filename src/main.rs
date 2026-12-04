@@ -9,7 +9,7 @@ use clap::{Parser, ValueEnum};
 use rudis::{
     cmd::Dispatcher,
     metrics::MetricsRegistry,
-    persistence::{self, AofWriter, AppendFsync},
+    persistence::{self, AofRewriteConfig, AofWriter, AppendFsync},
     server,
     storage::ShardedDb,
 };
@@ -44,6 +44,19 @@ struct Args {
 
     #[arg(long, default_value_t = 8192)]
     aof_queue_capacity: usize,
+
+    /// Maximum rewrite-only buffered data before the rewrite is aborted.
+    #[arg(long, default_value_t = 67_108_864, value_parser = parse_positive_usize)]
+    aof_rewrite_buffer_limit_bytes: usize,
+
+    /// Enable automatic rewrite after AOF growth reaches this integer multiple.
+    /// Omit to disable automatic rewrites.
+    #[arg(long, value_parser = parse_growth_multiplier)]
+    aof_rewrite_auto_growth_multiplier: Option<u32>,
+
+    /// Minimum AOF size before automatic rewrite can start.
+    #[arg(long, default_value_t = 67_108_864, value_parser = parse_positive_u64)]
+    aof_rewrite_auto_min_size_bytes: u64,
 
     /// HTTP address for the built-in administration panel.
     #[cfg(feature = "admin-ui")]
@@ -86,6 +99,36 @@ fn parse_shard_count(value: &str) -> Result<usize, String> {
     }
 }
 
+fn parse_positive_usize(value: &str) -> Result<usize, String> {
+    let parsed = value
+        .parse::<usize>()
+        .map_err(|_| "value must be a positive integer".to_owned())?;
+    if parsed == 0 {
+        return Err("value must be a positive integer".to_owned());
+    }
+    Ok(parsed)
+}
+
+fn parse_positive_u64(value: &str) -> Result<u64, String> {
+    let parsed = value
+        .parse::<u64>()
+        .map_err(|_| "value must be a positive integer".to_owned())?;
+    if parsed == 0 {
+        return Err("value must be a positive integer".to_owned());
+    }
+    Ok(parsed)
+}
+
+fn parse_growth_multiplier(value: &str) -> Result<u32, String> {
+    let parsed = value
+        .parse::<u32>()
+        .map_err(|_| "growth multiplier must be an integer greater than 1".to_owned())?;
+    if parsed <= 1 {
+        return Err("growth multiplier must be an integer greater than 1".to_owned());
+    }
+    Ok(parsed)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
@@ -95,8 +138,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let (aof_handle, aof_task) = if let Some(path) = args.aof {
         let replay_dispatcher = Dispatcher::new(Arc::clone(&db));
         persistence::replay(&path, |request| replay_dispatcher.execute_sync(request)).await?;
-        let (aof, task) =
-            AofWriter::start(path, args.appendfsync.into(), args.aof_queue_capacity).await?;
+        let rewrite_config = AofRewriteConfig {
+            buffer_limit_bytes: args.aof_rewrite_buffer_limit_bytes,
+            auto_growth_multiplier: args.aof_rewrite_auto_growth_multiplier,
+            auto_min_size_bytes: args.aof_rewrite_auto_min_size_bytes,
+        };
+        let (aof, task) = AofWriter::start_with_config(
+            path,
+            args.appendfsync.into(),
+            args.aof_queue_capacity,
+            rewrite_config,
+        )
+        .await?;
         (Some(aof), Some(task))
     } else {
         (None, None)

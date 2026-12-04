@@ -6,13 +6,18 @@ import {
   Database,
   HardDrive,
   Layers3,
+  LoaderCircle,
+  RefreshCw,
 } from 'lucide-react'
 import { PageHeading } from '../components'
-import { formatBytes, type Metrics } from '../api'
+import { api, formatBytes, type AofOverview, type Metrics } from '../api'
 
 type Point = { time: string; qps: number }
 
 export default function Overview({ metrics, history }: { metrics: Metrics | null; history: Point[] }) {
+  const [aof, setAof] = useState<AofOverview | null>(null)
+  const [rewritePending, setRewritePending] = useState(false)
+  const [rewriteMessage, setRewriteMessage] = useState<string | null>(null)
   const totalKeys = metrics?.shards.reduce((total, shard) => total + shard.keys, 0) ?? 0
   const cards = [
     { label: 'Total keys', value: totalKeys.toLocaleString(), meta: 'across all shards', icon: Database, accent: 'text-sky-300', tone: 'bg-sky-300/10' },
@@ -21,6 +26,38 @@ export default function Overview({ metrics, history }: { metrics: Metrics | null
     { label: 'Connections', value: (metrics?.active_connections ?? 0).toLocaleString(), meta: `${(metrics?.total_commands ?? 0).toLocaleString()} total commands`, icon: Activity, accent: 'text-amber-300', tone: 'bg-amber-300/10' },
   ]
   const maxKeys = Math.max(1, ...(metrics?.shards.map((shard) => shard.keys) ?? [1]))
+  const aofEnabled = aof?.aof_enabled ?? false
+
+  useEffect(() => {
+    let active = true
+    const refresh = async () => {
+      try {
+        const next = await api<AofOverview>('/api/overview', { cache: 'no-store' })
+        if (active) setAof(next)
+      } catch {
+        if (active) setAof(null)
+      }
+    }
+    void refresh()
+    const timer = window.setInterval(refresh, 2000)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+    }
+  }, [])
+
+  const triggerRewrite = async () => {
+    setRewritePending(true)
+    setRewriteMessage(null)
+    try {
+      await api<{ started: boolean }>('/api/aof/rewrite', { method: 'POST' })
+      setRewriteMessage('AOF rewrite started')
+    } catch (error) {
+      setRewriteMessage(error instanceof Error ? error.message : 'Could not start AOF rewrite')
+    } finally {
+      setRewritePending(false)
+    }
+  }
 
   return (
     <>
@@ -66,7 +103,7 @@ export default function Overview({ metrics, history }: { metrics: Metrics | null
         </section>
       </div>
 
-      <div className="mt-5 grid gap-4 md:grid-cols-3">
+      <div className="mt-5 grid gap-4 md:grid-cols-2">
         <div className="flex items-center justify-between rounded-xl border border-line bg-panel px-5 py-4">
           <div><div className="text-[11px] text-slate-600">Keyspace hits</div><div className="mt-1.5 font-mono text-sm text-slate-200">{(metrics?.keyspace_hits ?? 0).toLocaleString()}</div></div>
           <ArrowUpRight size={16} className="text-accent/70" />
@@ -75,11 +112,31 @@ export default function Overview({ metrics, history }: { metrics: Metrics | null
           <div><div className="text-[11px] text-slate-600">Keyspace misses</div><div className="mt-1.5 font-mono text-sm text-slate-200">{(metrics?.keyspace_misses ?? 0).toLocaleString()}</div></div>
           <ArrowDownRight size={16} className="text-amber-300/70" />
         </div>
-        <div className="flex items-center justify-between rounded-xl border border-line bg-panel px-5 py-4">
-          <div><div className="text-[11px] text-slate-600">Persistence</div><div className="mt-1.5 font-mono text-sm text-slate-200">{metrics?.aof_enabled ? 'AOF enabled' : 'AOF disabled'}</div></div>
-          <div className={`h-2 w-2 rounded-full ${metrics?.aof_enabled ? 'bg-accent' : 'bg-slate-600'}`} />
-        </div>
       </div>
+
+      <section className="mt-5 rounded-xl border border-line bg-panel p-5">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <div className="text-[13px] font-medium text-slate-200">AOF persistence</div>
+            <div className="mt-1 font-mono text-[11px] text-slate-500">
+              {aof ? `${formatBytes(aof.aof_file_size_bytes)} · ${aof.aof_rewrite_status}` : 'Loading AOF status'}
+              {aof?.last_aof_rewrite_duration_ms != null && ` · last rewrite ${aof.last_aof_rewrite_duration_ms} ms`}
+            </div>
+            {rewriteMessage && <div className="mt-2 text-[11px] text-slate-400" role="status">{rewriteMessage}</div>}
+          </div>
+          <button
+            type="button"
+            className="button-secondary"
+            onClick={triggerRewrite}
+            disabled={!aofEnabled || Boolean(aof?.aof_rewriting) || rewritePending}
+          >
+            {rewritePending || aof?.aof_rewriting
+              ? <LoaderCircle size={14} className="animate-spin" />
+              : <RefreshCw size={14} />}
+            {aof?.aof_rewriting ? 'Rewriting…' : 'Rewrite AOF'}
+          </button>
+        </div>
+      </section>
     </>
   )
 }
