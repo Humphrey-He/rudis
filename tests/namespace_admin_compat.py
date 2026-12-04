@@ -285,7 +285,7 @@ def check_eviction_gauges(binary: Path) -> None:
             "--maxmemory",
             "400",
         ]
-        with log_path.open("wb") as log_file:
+        with log_path.open("w+b") as log_file:
             process = subprocess.Popen(
                 command_args,
                 cwd=directory,
@@ -557,7 +557,7 @@ def main() -> int:
             "--appendfsync",
             "no",
         ]
-        with log_path.open("wb") as log_file:
+        with log_path.open("w+b") as log_file:
             process = subprocess.Popen(
                 command,
                 cwd=directory,
