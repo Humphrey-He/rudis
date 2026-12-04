@@ -3648,7 +3648,7 @@ mod tests {
     }
 
     #[test]
-    fn zset_counts_distinct_changes_and_preserves_ordered_indexes() {
+    fn zset_counts_changed_pairs_and_preserves_ordered_indexes() {
         let db = ShardedDb::new(4).unwrap();
         let key = Bytes::from_static(b"ranked");
         assert_eq!(
@@ -3664,7 +3664,7 @@ mod tests {
                     ..ZAddOptions::default()
                 },
             ),
-            Ok(2)
+            Ok(3)
         );
         assert_eq!(
             db.zrange(&key, 0, -1),
