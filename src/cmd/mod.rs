@@ -3,7 +3,8 @@ use crate::persistence::{AofRewriteStatus, AofWriterHandle};
 use crate::protocol::Frame;
 use crate::storage::{
     ExpirationError, IncrementError, SetCondition, ShardedDb, StorageError, StreamAddId,
-    StreamBound, StreamEntry, StreamId, StreamSubscription, StreamTrim,
+    SetIfEqualError, StreamBound, StreamEntry, StreamId, StreamSubscription, StreamTrim,
+    ZAddOptions,
 };
 use crate::{CommandExecution, CommandExecutor};
 use bytes::Bytes;
@@ -172,6 +173,12 @@ impl Dispatcher {
         if command_bytes.eq_ignore_ascii_case(b"SET") {
             return self.set(&arguments);
         }
+        if command_bytes.eq_ignore_ascii_case(b"DELIFEQ") {
+            return self.delete_if_equal(&arguments);
+        }
+        if command_bytes.eq_ignore_ascii_case(b"SETIFEQ") {
+            return self.set_if_equal_with_record(&arguments).0;
+        }
         if command_bytes.eq_ignore_ascii_case(b"HSET") {
             return self.hset(&arguments);
         }
@@ -210,6 +217,30 @@ impl Dispatcher {
         }
         if command_bytes.eq_ignore_ascii_case(b"SISMEMBER") {
             return self.sismember(&arguments);
+        }
+        if command_bytes.eq_ignore_ascii_case(b"ZADD") {
+            return self.zadd(&arguments);
+        }
+        if command_bytes.eq_ignore_ascii_case(b"ZREM") {
+            return self.zrem(&arguments);
+        }
+        if command_bytes.eq_ignore_ascii_case(b"ZSCORE") {
+            return self.zscore(&arguments);
+        }
+        if command_bytes.eq_ignore_ascii_case(b"ZRANK") {
+            return self.zrank(&arguments);
+        }
+        if command_bytes.eq_ignore_ascii_case(b"ZRANGE") {
+            return self.zrange(&arguments);
+        }
+        if command_bytes.eq_ignore_ascii_case(b"ZRANGEBYSCORE") {
+            return self.zrange_by_score(&arguments);
+        }
+        if command_bytes.eq_ignore_ascii_case(b"ZREMRANGEBYSCORE") {
+            return self.zrem_range_by_score(&arguments);
+        }
+        if command_bytes.eq_ignore_ascii_case(b"ZCARD") {
+            return self.zcard(&arguments);
         }
         if command_bytes.eq_ignore_ascii_case(b"XADD") {
             return self.xadd(&arguments);
@@ -450,6 +481,89 @@ impl Dispatcher {
             Ok(true) => simple_string(b"OK"),
             Ok(false) => bulk_string(None),
             Err(ExpirationError::OutOfRange) => error("ERR invalid expire time in 'set' command"),
+        }
+    }
+
+    fn delete_if_equal(&self, arguments: &[Frame]) -> Frame {
+        let [_, key, expected_value] = arguments else {
+            return wrong_arity("delifeq");
+        };
+        let (Some(key), Some(expected_value)) = (frame_bytes(key), frame_bytes(expected_value))
+        else {
+            return error("ERR invalid argument type");
+        };
+        match self.database.delete_if_equal(key, expected_value) {
+            Ok(deleted) => Frame::Integer(i64::from(deleted)),
+            Err(error_value) => storage_error(error_value),
+        }
+    }
+
+    fn set_if_equal_with_record(&self, arguments: &[Frame]) -> (Frame, Option<Frame>) {
+        if arguments.len() < 4 {
+            return (wrong_arity("setifeq"), None);
+        }
+        let (Some(key), Some(value), Some(expected_value)) = (
+            arguments.get(1).and_then(frame_bytes).cloned(),
+            arguments.get(2).and_then(frame_bytes).cloned(),
+            arguments.get(3).and_then(frame_bytes),
+        ) else {
+            return (error("ERR invalid argument type"), None);
+        };
+
+        let mut expiration = None;
+        let mut expiration_seen = false;
+        let mut index = 4;
+        while index < arguments.len() {
+            let Some(option) = frame_bytes(&arguments[index]) else {
+                return (error("ERR syntax error"), None);
+            };
+            if !option.eq_ignore_ascii_case(b"EX") && !option.eq_ignore_ascii_case(b"PX") {
+                return (error("ERR syntax error"), None);
+            }
+            if expiration_seen || index + 1 >= arguments.len() {
+                return (error("ERR syntax error"), None);
+            }
+            let Some(amount) = frame_bytes(&arguments[index + 1]) else {
+                return (error("ERR value is not an integer or out of range"), None);
+            };
+            let Ok(amount) = parse_integer(amount) else {
+                return (error("ERR value is not an integer or out of range"), None);
+            };
+            if amount <= 0 {
+                return (error("ERR invalid expire time in 'setifeq' command"), None);
+            }
+            let amount = amount as u64;
+            expiration = Some(if option.eq_ignore_ascii_case(b"EX") {
+                Duration::from_secs(amount)
+            } else {
+                Duration::from_millis(amount)
+            });
+            expiration_seen = true;
+            index += 2;
+        }
+
+        match self
+            .database
+            .set_if_equal(key.clone(), value.clone(), expected_value, expiration)
+        {
+            Ok(outcome) if outcome.updated => {
+                let record = match outcome.expires_at_unix_ms {
+                    Some(deadline) => array_of_bulk(vec![
+                        Bytes::from_static(b"SET"),
+                        key,
+                        value,
+                        Bytes::from_static(b"PXAT"),
+                        Bytes::from(deadline.to_string()),
+                    ]),
+                    None => array_of_bulk(vec![Bytes::from_static(b"SET"), key, value]),
+                };
+                (Frame::Integer(1), Some(record))
+            }
+            Ok(_) => (Frame::Integer(0), None),
+            Err(SetIfEqualError::Storage(error_value)) => (storage_error(error_value), None),
+            Err(SetIfEqualError::Expiration(ExpirationError::OutOfRange)) => {
+                (error("ERR invalid expire time in 'setifeq' command"), None)
+            }
         }
     }
 
@@ -914,6 +1028,275 @@ impl Dispatcher {
         }
     }
 
+    fn zadd(&self, arguments: &[Frame]) -> Frame {
+        if arguments.len() < 4 {
+            return wrong_arity("zadd");
+        }
+        let Some(key) = frame_bytes(&arguments[1]).cloned() else {
+            return error("ERR invalid argument type");
+        };
+        let mut options = ZAddOptions::default();
+        let mut index = 2;
+        while index < arguments.len() {
+            let Some(option) = frame_bytes(&arguments[index]) else {
+                return error("ERR syntax error");
+            };
+            let target = if option.eq_ignore_ascii_case(b"NX") {
+                &mut options.nx
+            } else if option.eq_ignore_ascii_case(b"XX") {
+                &mut options.xx
+            } else if option.eq_ignore_ascii_case(b"GT") {
+                &mut options.gt
+            } else if option.eq_ignore_ascii_case(b"LT") {
+                &mut options.lt
+            } else if option.eq_ignore_ascii_case(b"CH") {
+                &mut options.ch
+            } else {
+                break;
+            };
+            if *target {
+                return error("ERR syntax error");
+            }
+            *target = true;
+            index += 1;
+        }
+        if (options.nx && options.xx)
+            || (options.gt && options.lt)
+            || (options.nx && (options.gt || options.lt))
+        {
+            return error("ERR syntax error");
+        }
+        if index == arguments.len() || !(arguments.len() - index).is_multiple_of(2) {
+            return wrong_arity("zadd");
+        }
+
+        let mut members = Vec::with_capacity((arguments.len() - index) / 2);
+        while index < arguments.len() {
+            let Some(score) = frame_bytes(&arguments[index]) else {
+                return error("ERR value is not a valid float");
+            };
+            let Ok(score) = parse_finite_score(score) else {
+                return error("ERR value is not a valid float");
+            };
+            let Some(member) = arguments.get(index + 1).and_then(frame_bytes).cloned() else {
+                return error("ERR invalid argument type");
+            };
+            members.push((score, member));
+            index += 2;
+        }
+        match self.database.zadd(key, members, options) {
+            Ok(changed) => integer(changed),
+            Err(error) => storage_error(error),
+        }
+    }
+
+    fn zrem(&self, arguments: &[Frame]) -> Frame {
+        if arguments.len() < 3 {
+            return wrong_arity("zrem");
+        }
+        let Some(key) = frame_bytes(&arguments[1]) else {
+            return error("ERR invalid argument type");
+        };
+        let Some(members) = collect_keys(&arguments[2..]) else {
+            return error("ERR invalid argument type");
+        };
+        match self.database.zrem(key, &members) {
+            Ok(removed) => integer(removed),
+            Err(error) => storage_error(error),
+        }
+    }
+
+    fn zscore(&self, arguments: &[Frame]) -> Frame {
+        let [_, key, member] = arguments else {
+            return wrong_arity("zscore");
+        };
+        let (Some(key), Some(member)) = (frame_bytes(key), frame_bytes(member)) else {
+            return error("ERR invalid argument type");
+        };
+        match self.database.zscore(key, member) {
+            Ok(score) => bulk_string(score.map(format_score)),
+            Err(error) => storage_error(error),
+        }
+    }
+
+    fn zrank(&self, arguments: &[Frame]) -> Frame {
+        let [_, key, member] = arguments else {
+            return wrong_arity("zrank");
+        };
+        let (Some(key), Some(member)) = (frame_bytes(key), frame_bytes(member)) else {
+            return error("ERR invalid argument type");
+        };
+        match self.database.zrank(key, member) {
+            Ok(Some(rank)) => integer(rank),
+            Ok(None) => bulk_string(None),
+            Err(error) => storage_error(error),
+        }
+    }
+
+    fn zrange(&self, arguments: &[Frame]) -> Frame {
+        if arguments.len() < 4 {
+            return wrong_arity("zrange");
+        }
+        let (Some(key), Some(start), Some(stop)) = (
+            arguments.get(1).and_then(frame_bytes),
+            arguments.get(2).and_then(frame_bytes),
+            arguments.get(3).and_then(frame_bytes),
+        ) else {
+            return error("ERR invalid argument type");
+        };
+        let (Ok(start), Ok(stop)) = (parse_integer(start), parse_integer(stop)) else {
+            return error("ERR value is not an integer or out of range");
+        };
+        let with_scores = match arguments.get(4..) {
+            Some([]) | None => false,
+            Some([option]) => {
+                if frame_bytes(option)
+                    .is_some_and(|value| value.eq_ignore_ascii_case(b"WITHSCORES"))
+                {
+                    true
+                } else {
+                    return error("ERR syntax error");
+                }
+            }
+            Some(_) => return error("ERR syntax error"),
+        };
+        match self.database.zrange(key, start, stop) {
+            Ok(values) => zset_values_frame(values, with_scores),
+            Err(error) => storage_error(error),
+        }
+    }
+
+    fn zrange_by_score(&self, arguments: &[Frame]) -> Frame {
+        if arguments.len() < 4 {
+            return wrong_arity("zrangebyscore");
+        }
+        let Some(key) = frame_bytes(&arguments[1]) else {
+            return error("ERR invalid argument type");
+        };
+        let (Some(minimum), Some(maximum)) = (
+            arguments.get(2).and_then(frame_bytes),
+            arguments.get(3).and_then(frame_bytes),
+        ) else {
+            return error("ERR min or max is not a float");
+        };
+        let (Ok(minimum), Ok(maximum)) =
+            (parse_score_bound(minimum), parse_score_bound(maximum))
+        else {
+            return error("ERR min or max is not a float");
+        };
+        let mut with_scores = false;
+        let mut limit = None;
+        let mut index = 4;
+        while index < arguments.len() {
+            let Some(option) = frame_bytes(&arguments[index]) else {
+                return error("ERR syntax error");
+            };
+            if option.eq_ignore_ascii_case(b"WITHSCORES") && !with_scores {
+                with_scores = true;
+                index += 1;
+                continue;
+            }
+            if option.eq_ignore_ascii_case(b"LIMIT")
+                && limit.is_none()
+                && index + 2 < arguments.len()
+            {
+                let (Some(offset), Some(count)) = (
+                    frame_bytes(&arguments[index + 1]),
+                    frame_bytes(&arguments[index + 2]),
+                ) else {
+                    return error("ERR value is not an integer or out of range");
+                };
+                let (Ok(offset), Ok(count)) = (parse_integer(offset), parse_integer(count)) else {
+                    return error("ERR value is not an integer or out of range");
+                };
+                let (Ok(offset), Ok(count)) = (usize::try_from(offset), usize::try_from(count))
+                else {
+                    return error("ERR value is not an integer or out of range");
+                };
+                limit = Some((offset, count));
+                index += 3;
+                continue;
+            }
+            return error("ERR syntax error");
+        }
+        if minimum == ZSetRangeBound::PositiveInfinity
+            || maximum == ZSetRangeBound::NegativeInfinity
+        {
+            return match self.database.zcard(key) {
+                Ok(_) => Frame::Array(Some(Vec::new())),
+                Err(error) => storage_error(error),
+            };
+        }
+        let minimum = match minimum {
+            ZSetRangeBound::NegativeInfinity => None,
+            ZSetRangeBound::Finite(score) => Some(score),
+            ZSetRangeBound::PositiveInfinity => unreachable!(),
+        };
+        let maximum = match maximum {
+            ZSetRangeBound::PositiveInfinity => None,
+            ZSetRangeBound::Finite(score) => Some(score),
+            ZSetRangeBound::NegativeInfinity => unreachable!(),
+        };
+        match self
+            .database
+            .zrange_by_score(key, minimum, maximum, limit)
+        {
+            Ok(values) => zset_values_frame(values, with_scores),
+            Err(error) => storage_error(error),
+        }
+    }
+
+    fn zrem_range_by_score(&self, arguments: &[Frame]) -> Frame {
+        let [_, key, minimum, maximum] = arguments else {
+            return wrong_arity("zremrangebyscore");
+        };
+        let (Some(key), Some(minimum), Some(maximum)) =
+            (frame_bytes(key), frame_bytes(minimum), frame_bytes(maximum))
+        else {
+            return error("ERR min or max is not a float");
+        };
+        let (Ok(minimum), Ok(maximum)) =
+            (parse_score_bound(minimum), parse_score_bound(maximum))
+        else {
+            return error("ERR min or max is not a float");
+        };
+        if minimum == ZSetRangeBound::PositiveInfinity
+            || maximum == ZSetRangeBound::NegativeInfinity
+        {
+            return match self.database.zcard(key) {
+                Ok(_) => integer(0),
+                Err(error) => storage_error(error),
+            };
+        }
+        let minimum = match minimum {
+            ZSetRangeBound::NegativeInfinity => None,
+            ZSetRangeBound::Finite(score) => Some(score),
+            ZSetRangeBound::PositiveInfinity => unreachable!(),
+        };
+        let maximum = match maximum {
+            ZSetRangeBound::PositiveInfinity => None,
+            ZSetRangeBound::Finite(score) => Some(score),
+            ZSetRangeBound::NegativeInfinity => unreachable!(),
+        };
+        match self.database.zrem_range_by_score(key, minimum, maximum) {
+            Ok(removed) => integer(removed),
+            Err(error) => storage_error(error),
+        }
+    }
+
+    fn zcard(&self, arguments: &[Frame]) -> Frame {
+        let [_, key] = arguments else {
+            return wrong_arity("zcard");
+        };
+        let Some(key) = frame_bytes(key) else {
+            return error("ERR invalid argument type");
+        };
+        match self.database.zcard(key) {
+            Ok(length) => integer(length),
+            Err(error) => storage_error(error),
+        }
+    }
+
     fn xadd(&self, arguments: &[Frame]) -> Frame {
         if arguments.len() < 5 {
             return wrong_arity("xadd");
@@ -1252,12 +1635,28 @@ impl Dispatcher {
             return response;
         }
 
-        let response = self.dispatch(request);
+        let (response, set_if_equal_record) = if command
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(b"SETIFEQ"))
+        {
+            match request_arguments(&original) {
+                Some(arguments) => self.set_if_equal_with_record(arguments),
+                None => (error("ERR expected RESP array command"), None),
+            }
+        } else {
+            (self.dispatch(request), None)
+        };
         let evicted_keys = self.database.take_aof_evicted_keys();
-        let mut records = self
-            .persistence_record(&original, &response)
-            .into_iter()
-            .collect::<Vec<_>>();
+        let mut records = if command
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(b"SETIFEQ"))
+        {
+            set_if_equal_record.into_iter().collect::<Vec<_>>()
+        } else {
+            self.persistence_record(&original, &response)
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
         records.extend(
             evicted_keys
                 .into_iter()
@@ -1322,6 +1721,13 @@ impl Dispatcher {
                 });
             }
             return Some(array_of_bulk(vec![Bytes::from_static(b"SET"), key, value]));
+        }
+        if command.eq_ignore_ascii_case(b"DELIFEQ") {
+            let key = frame_bytes(arguments.get(1)?)?.clone();
+            return Some(array_of_bulk(vec![Bytes::from_static(b"DEL"), key]));
+        }
+        if command.eq_ignore_ascii_case(b"ZADD") {
+            return Some(request.clone());
         }
         if command.eq_ignore_ascii_case(b"EXPIRE") || command.eq_ignore_ascii_case(b"PEXPIRE") {
             let key = frame_bytes(arguments.get(1)?)?.clone();
@@ -1428,6 +1834,49 @@ fn parse_nonnegative_integer(bytes: &[u8]) -> Result<u64, ()> {
         .map_err(|_| ())?
         .parse::<u64>()
         .map_err(|_| ())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ZSetRangeBound {
+    NegativeInfinity,
+    Finite(f64),
+    PositiveInfinity,
+}
+
+fn parse_finite_score(bytes: &[u8]) -> Result<f64, ()> {
+    let score = std::str::from_utf8(bytes)
+        .map_err(|_| ())?
+        .parse::<f64>()
+        .map_err(|_| ())?;
+    if !score.is_finite() {
+        return Err(());
+    }
+    Ok(if score == 0.0 { 0.0 } else { score })
+}
+
+fn parse_score_bound(bytes: &[u8]) -> Result<ZSetRangeBound, ()> {
+    if bytes.eq_ignore_ascii_case(b"-inf") {
+        return Ok(ZSetRangeBound::NegativeInfinity);
+    }
+    if bytes.eq_ignore_ascii_case(b"+inf") || bytes.eq_ignore_ascii_case(b"inf") {
+        return Ok(ZSetRangeBound::PositiveInfinity);
+    }
+    parse_finite_score(bytes).map(ZSetRangeBound::Finite)
+}
+
+fn format_score(score: f64) -> Bytes {
+    Bytes::from(score.to_string())
+}
+
+fn zset_values_frame(values: Vec<(Bytes, f64)>, with_scores: bool) -> Frame {
+    let mut frames = Vec::with_capacity(values.len().saturating_mul(if with_scores { 2 } else { 1 }));
+    for (member, score) in values {
+        frames.push(bulk(member));
+        if with_scores {
+            frames.push(bulk(format_score(score)));
+        }
+    }
+    Frame::Array(Some(frames))
 }
 
 fn parse_xread(arguments: &[Frame]) -> Result<ParsedXRead, Frame> {
@@ -1605,6 +2054,8 @@ fn is_write_command(request: &Frame) -> bool {
 
     [
         b"SET".as_slice(),
+        b"DELIFEQ",
+        b"SETIFEQ",
         b"DEL",
         b"EXPIRE",
         b"PEXPIRE",
@@ -1622,6 +2073,9 @@ fn is_write_command(request: &Frame) -> bool {
         b"RPOP",
         b"SADD",
         b"SREM",
+        b"ZADD",
+        b"ZREM",
+        b"ZREMRANGEBYSCORE",
         b"XADD",
         b"BGREWRITEAOF",
     ]
@@ -1652,6 +2106,12 @@ fn is_successful_mutation(request: &Frame, response: &Frame) -> bool {
     if command.eq_ignore_ascii_case(b"SET") || command.eq_ignore_ascii_case(b"MSET") {
         return matches!(response, Frame::SimpleString(value) if value.as_ref() == b"OK");
     }
+    if command.eq_ignore_ascii_case(b"DELIFEQ") || command.eq_ignore_ascii_case(b"SETIFEQ") {
+        return matches!(response, Frame::Integer(1));
+    }
+    if command.eq_ignore_ascii_case(b"ZADD") {
+        return matches!(response, Frame::Integer(_));
+    }
     if command.eq_ignore_ascii_case(b"INCR")
         || command.eq_ignore_ascii_case(b"INCRBY")
         || command.eq_ignore_ascii_case(b"DECR")
@@ -1678,6 +2138,8 @@ fn is_successful_mutation(request: &Frame, response: &Frame) -> bool {
         b"RPUSH",
         b"SADD",
         b"SREM",
+        b"ZREM",
+        b"ZREMRANGEBYSCORE",
     ]
     .iter()
     .any(|name| command.eq_ignore_ascii_case(name))
@@ -1759,6 +2221,7 @@ fn storage_error(error_value: StorageError) -> Frame {
         StorageError::WrongType => wrong_type_error(),
         StorageError::NotInteger => error("ERR value is not an integer or out of range"),
         StorageError::Overflow => error("ERR increment or decrement would overflow"),
+        StorageError::InvalidFloat => error("ERR value is not a valid float"),
         value @ (StorageError::InvalidStreamId | StorageError::NonIncreasingStreamId) => {
             error(&value.to_string())
         }

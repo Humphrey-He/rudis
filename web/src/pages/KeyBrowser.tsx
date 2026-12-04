@@ -4,7 +4,7 @@ import { api, formatBytes, formatTtl, type KeyRecord, type KeySummary } from '..
 import { EmptyState, PageHeading } from '../components'
 
 type KeyPage = { keys: KeySummary[]; next_cursor: string }
-type KeyType = 'all' | 'string' | 'hash' | 'list' | 'set'
+type KeyType = 'all' | 'string' | 'hash' | 'list' | 'set' | 'zset'
 
 export default function KeyBrowser() {
   const [pattern, setPattern] = useState('*')
@@ -75,6 +75,7 @@ export default function KeyBrowser() {
               <option value="hash">Hash</option>
               <option value="list">List</option>
               <option value="set">Set</option>
+              <option value="zset">Sorted set</option>
             </select>
             <ChevronDown size={14} className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-slate-500" />
           </label>
@@ -124,6 +125,7 @@ function TypeBadge({ type }: { type: KeySummary['type'] }) {
     hash: 'border-violet-400/20 bg-violet-400/[0.07] text-violet-300',
     list: 'border-amber-400/20 bg-amber-400/[0.07] text-amber-300',
     set: 'border-accent/20 bg-accent/[0.07] text-accent',
+    zset: 'border-cyan-400/20 bg-cyan-400/[0.07] text-cyan-300',
   }
   return <span className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${styles[type]}`}>{type}</span>
 }
@@ -136,6 +138,7 @@ function KeyEditor({ keyName, onClose, onSaved }: { keyName: string; onClose: ()
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+  const readOnly = record?.type === 'zset'
 
   useEffect(() => {
     let active = true
@@ -185,7 +188,7 @@ function KeyEditor({ keyName, onClose, onSaved }: { keyName: string; onClose: ()
       <aside className="flex h-full w-full max-w-[560px] flex-col border-l border-line bg-[#0d131b] shadow-2xl shadow-black/30">
         <div className="flex items-start justify-between border-b border-line px-6 py-5">
           <div className="min-w-0">
-            <div className="mb-2 flex items-center gap-2 font-mono text-[10px] uppercase tracking-[0.16em] text-accent/75"><Code2 size={13} /> Key editor</div>
+            <div className="mb-2 flex items-center gap-2 font-mono text-[10px] uppercase tracking-[0.16em] text-accent/75"><Code2 size={13} /> {readOnly ? 'Key details' : 'Key editor'}</div>
             <div className="truncate font-mono text-[13px] text-white">{keyName}</div>
           </div>
           <button onClick={onClose} className="icon-button"><X size={16} /></button>
@@ -200,25 +203,28 @@ function KeyEditor({ keyName, onClose, onSaved }: { keyName: string; onClose: ()
               <div className="rounded-lg border border-line bg-white/[0.02] p-3"><div className="text-[10px] text-slate-600">EST. SIZE</div><div className="mt-1 font-mono text-xs text-slate-200">{formatBytes(record?.size_bytes ?? 0)}</div></div>
             </div>
             <div className="flex-1 space-y-5 overflow-y-auto px-6 py-5">
-              <label className="block">
+              {!readOnly && <label className="block">
                 <span className="field-label">Data type</span>
                 <select value={valueType} onChange={(event) => setValueType(event.target.value as KeyRecord['type'])} className="input-base w-full">
                   <option value="string">String</option><option value="hash">Hash</option><option value="list">List</option><option value="set">Set</option>
                 </select>
-              </label>
+              </label>}
               <label className="block">
-                <span className="field-label">Value <span className="normal-case tracking-normal text-slate-700">JSON</span></span>
-                <textarea value={valueText} onChange={(event) => setValueText(event.target.value)} spellCheck={false} className="input-base min-h-[280px] w-full resize-y font-mono text-[12px] leading-6" />
+                <span className="field-label">Value <span className="normal-case tracking-normal text-slate-700">{readOnly ? 'JSON · read only · member_hex preserves exact bytes' : 'JSON'}</span></span>
+                <textarea value={valueText} readOnly={readOnly} onChange={(event) => setValueText(event.target.value)} spellCheck={false} className="input-base min-h-[280px] w-full resize-y font-mono text-[12px] leading-6 read-only:opacity-80" />
               </label>
-              <label className="block max-w-[220px]">
+              {readOnly ? <div className="max-w-[220px]">
+                <span className="field-label">TTL</span>
+                <div className="input-base font-mono text-slate-400">{formatTtl(record?.ttl_ms ?? -1)}</div>
+              </div> : <label className="block max-w-[220px]">
                 <span className="field-label">TTL <span className="normal-case tracking-normal text-slate-700">milliseconds · blank = persistent</span></span>
                 <input type="number" min="1" value={ttl} onChange={(event) => setTtl(event.target.value)} placeholder="-1 persistent" className="input-base w-full font-mono" />
-              </label>
+              </label>}
               {error && <div className="rounded-lg border border-rose-900/50 bg-rose-950/20 px-3 py-2 text-xs leading-5 text-rose-300">{error}</div>}
             </div>
             <div className="flex items-center justify-between border-t border-line px-6 py-4">
               <button onClick={remove} className="button-danger">Delete key</button>
-              <div className="flex gap-2"><button onClick={onClose} className="button-secondary">Cancel</button><button disabled={saving} onClick={save} className="button-primary">{saving && <LoaderCircle size={14} className="animate-spin" />} Save changes</button></div>
+              <div className="flex gap-2"><button onClick={onClose} className="button-secondary">Close</button>{!readOnly && <button disabled={saving} onClick={save} className="button-primary">{saving && <LoaderCircle size={14} className="animate-spin" />} Save changes</button>}</div>
             </div>
           </>
         )}

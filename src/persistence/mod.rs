@@ -713,6 +713,16 @@ fn snapshot_commands(entry: AofSnapshotEntry) -> Vec<Frame> {
             arguments.extend(values);
             commands.push(command_frame(&arguments));
         }
+        DataValue::ZSet(zset) => {
+            for (member, score) in zset.iter_by_score() {
+                commands.push(command_frame(&[
+                    Bytes::from_static(b"ZADD"),
+                    key.clone(),
+                    Bytes::from(score.to_string()),
+                    member.clone(),
+                ]));
+            }
+        }
         DataValue::Stream(stream) => {
             if stream.entries.is_empty() {
                 commands.push(command_frame(&[
