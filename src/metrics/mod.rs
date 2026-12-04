@@ -385,12 +385,7 @@ fn update_gauge(gauge: &AtomicU64, delta: i64) {
         } else {
             current.saturating_sub(magnitude)
         };
-        match gauge.compare_exchange_weak(
-            current,
-            updated,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
+        match gauge.compare_exchange_weak(current, updated, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => return,
             Err(observed) => current = observed,
         }
