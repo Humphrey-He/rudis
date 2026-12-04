@@ -1805,8 +1805,11 @@ impl ShardedDb {
                         .expect("the score index mirrors the member index");
                     retired_members.push(old.member);
                     *current_score = score;
-                    zset.by_score.insert(ZSetMember { score, member });
-                    changed_members.insert(member.clone());
+                    zset.by_score.insert(ZSetMember {
+                        score,
+                        member: member.clone(),
+                    });
+                    changed_members.insert(member);
                 }
             } else if !options.xx {
                 zset.scores.insert(member.clone(), score);
@@ -2735,7 +2738,7 @@ fn stream_range_is_empty(start: StreamBound, end: StreamBound) -> bool {
 mod tests {
     use super::{
         unix_time_ms, DataValue, DbError, Entry, IncrementError, SetCondition, Shard, ShardedDb,
-        StorageError, StreamAddId, StreamBound, StreamId, StreamTrim,
+        StorageError, StreamAddId, StreamBound, StreamId, StreamTrim, ZAddOptions,
         MAX_EXPIRED_PER_SHARD_CLEANUP,
     };
     use bytes::Bytes;

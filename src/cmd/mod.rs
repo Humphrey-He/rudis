@@ -752,6 +752,7 @@ impl Dispatcher {
             Err(IncrementError::WrongType) => wrong_type_error(),
             Err(IncrementError::NotInteger) => error("ERR value is not an integer or out of range"),
             Err(IncrementError::Overflow) => error("ERR increment or decrement would overflow"),
+            Err(IncrementError::InvalidFloat) => error("ERR value is not a valid float"),
             Err(IncrementError::InvalidStreamId | IncrementError::NonIncreasingStreamId) => {
                 error("ERR value is not an integer or out of range")
             }
