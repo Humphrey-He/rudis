@@ -2000,7 +2000,10 @@ impl ShardedDb {
     ) -> Result<usize, StorageError> {
         let minimum = minimum.map(normalize_zset_score).transpose()?;
         let maximum = maximum.map(normalize_zset_score).transpose()?;
-        if minimum.zip(maximum).is_some_and(|(minimum, maximum)| minimum > maximum) {
+        if minimum
+            .zip(maximum)
+            .is_some_and(|(minimum, maximum)| minimum > maximum)
+        {
             return self
                 .read_live(key, |value| match value {
                     DataValue::ZSet(_) => Ok(0),

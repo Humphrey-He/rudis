@@ -1178,8 +1178,7 @@ impl Dispatcher {
         ) else {
             return error("ERR min or max is not a float");
         };
-        let (Ok(minimum), Ok(maximum)) =
-            (parse_score_bound(minimum), parse_score_bound(maximum))
+        let (Ok(minimum), Ok(maximum)) = (parse_score_bound(minimum), parse_score_bound(maximum))
         else {
             return error("ERR min or max is not a float");
         };
@@ -1208,7 +1207,8 @@ impl Dispatcher {
                 let (Ok(offset), Ok(count)) = (parse_integer(offset), parse_integer(count)) else {
                     return error("ERR value is not an integer or out of range");
                 };
-                let (Ok(offset), Ok(count)) = (usize::try_from(offset), usize::try_from(count)) else {
+                let (Ok(offset), Ok(count)) = (usize::try_from(offset), usize::try_from(count))
+                else {
                     return error("ERR value is not an integer or out of range");
                 };
                 limit = Some((offset, count));
@@ -1250,8 +1250,7 @@ impl Dispatcher {
         else {
             return error("ERR min or max is not a float");
         };
-        let (Ok(minimum), Ok(maximum)) =
-            (parse_score_bound(minimum), parse_score_bound(maximum))
+        let (Ok(minimum), Ok(maximum)) = (parse_score_bound(minimum), parse_score_bound(maximum))
         else {
             return error("ERR min or max is not a float");
         };
