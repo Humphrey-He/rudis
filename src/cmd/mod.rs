@@ -149,12 +149,9 @@ impl Dispatcher {
         {
             NamespaceAccess::Write
         } else if command.eq_ignore_ascii_case(b"XREAD") {
-            let streams_index = arguments
-                .iter()
-                .position(|argument| {
-                    frame_bytes(argument)
-                        .is_some_and(|bytes| bytes.eq_ignore_ascii_case(b"STREAMS"))
-                });
+            let streams_index = arguments.iter().position(|argument| {
+                frame_bytes(argument).is_some_and(|bytes| bytes.eq_ignore_ascii_case(b"STREAMS"))
+            });
             if let Some(streams_index) = streams_index {
                 let keys_start = streams_index.saturating_add(1);
                 let key_count = arguments.len().saturating_sub(keys_start) / 2;

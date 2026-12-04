@@ -372,10 +372,7 @@ impl Shard {
             .saturating_sub(previous_bytes)
             .saturating_add(current_bytes);
         self.enforce_limit(retired_entries, Some(key));
-        let live_bytes = self
-            .entries
-            .get(key)
-            .map(|entry| entry.estimated_bytes);
+        let live_bytes = self.entries.get(key).map(|entry| entry.estimated_bytes);
         self.namespace_metrics.record_entry_delta(
             key.as_ref(),
             if live_bytes.is_some() { 0 } else { -1 },
@@ -1310,13 +1307,7 @@ impl ShardedDb {
                     added += 1;
                 }
             }
-            let entry = Entry::new(
-                &key,
-                DataValue::Hash(hash),
-                None,
-                None,
-                self.next_access(),
-            );
+            let entry = Entry::new(&key, DataValue::Hash(hash), None, None, self.next_access());
             shard.insert_entry(key, entry, &mut retired_entries);
             added
         };
@@ -1443,10 +1434,8 @@ impl ShardedDb {
                 .unwrap_or(0));
         }
 
-        let length = if let Some(previous_bytes) = shard
-            .entries
-            .get(&key)
-            .map(|entry| entry.estimated_bytes)
+        let length = if let Some(previous_bytes) =
+            shard.entries.get(&key).map(|entry| entry.estimated_bytes)
         {
             let entry = shard
                 .entries
@@ -1485,13 +1474,7 @@ impl ShardedDb {
                 }
             }
             let length = list.len();
-            let entry = Entry::new(
-                &key,
-                DataValue::List(list),
-                None,
-                None,
-                self.next_access(),
-            );
+            let entry = Entry::new(&key, DataValue::List(list), None, None, self.next_access());
             shard.insert_entry(key, entry, &mut retired_entries);
             length
         };
@@ -1598,10 +1581,8 @@ impl ShardedDb {
             return Ok(0);
         }
 
-        let added = if let Some(previous_bytes) = shard
-            .entries
-            .get(&key)
-            .map(|entry| entry.estimated_bytes)
+        let added = if let Some(previous_bytes) =
+            shard.entries.get(&key).map(|entry| entry.estimated_bytes)
         {
             let entry = shard
                 .entries
@@ -1640,13 +1621,7 @@ impl ShardedDb {
                     added += 1;
                 }
             }
-            let entry = Entry::new(
-                &key,
-                DataValue::Set(set),
-                None,
-                None,
-                self.next_access(),
-            );
+            let entry = Entry::new(&key, DataValue::Set(set), None, None, self.next_access());
             shard.insert_entry(key, entry, &mut retired_entries);
             added
         };

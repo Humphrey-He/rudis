@@ -109,7 +109,6 @@ impl NamespaceCounters {
         update_gauge(&self.keys, key_delta);
         update_gauge(&self.memory_bytes, memory_delta);
     }
-
 }
 
 #[derive(Clone, Copy, Default)]
@@ -157,7 +156,8 @@ impl NamespaceSlot {
             actual.store(*expected, Ordering::Relaxed);
         }
         self.label_len.store(label.len(), Ordering::Relaxed);
-        self.label_hash.store(namespace_hash(label), Ordering::Relaxed);
+        self.label_hash
+            .store(namespace_hash(label), Ordering::Relaxed);
     }
 
     fn copy_label(&self) -> Vec<u8> {
@@ -300,24 +300,17 @@ impl NamespaceMetrics {
                 return Some(existing);
             }
             slot.next.store(head, Ordering::Relaxed);
-            match self.head.compare_exchange_weak(
-                head,
-                index,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
+            match self
+                .head
+                .compare_exchange_weak(head, index, Ordering::AcqRel, Ordering::Acquire)
+            {
                 Ok(_) => return Some(slot),
                 Err(_) => continue,
             }
         }
     }
 
-    fn find_from(
-        &self,
-        mut index: usize,
-        namespace: &[u8],
-        hash: u64,
-    ) -> Option<&NamespaceSlot> {
+    fn find_from(&self, mut index: usize, namespace: &[u8], hash: u64) -> Option<&NamespaceSlot> {
         while index != NO_NAMESPACE_SLOT {
             let slot = &self.slots[index];
             if slot.matches(namespace, hash) {

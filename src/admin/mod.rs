@@ -100,10 +100,7 @@ fn router(state: AdminState) -> Router {
         )
         .route("/api/exec", post(execute_command))
         .route("/api/namespaces", get(get_namespaces))
-        .route(
-            "/api/slowlog",
-            get(get_slowlog).delete(clear_slowlog),
-        )
+        .route("/api/slowlog", get(get_slowlog).delete(clear_slowlog))
         .route("/api/slowlog/config", put(configure_slowlog))
         .fallback(get(serve_asset))
         .with_state(state)
