@@ -170,11 +170,20 @@ impl NamespaceSlot {
     }
 }
 
-#[derive(Default)]
 struct NamespaceSampleState {
     sampled_at: Option<std::time::Instant>,
     previous: [NamespaceCounterValues; NAMESPACE_CAPACITY],
     previous_other: NamespaceCounterValues,
+}
+
+impl Default for NamespaceSampleState {
+    fn default() -> Self {
+        Self {
+            sampled_at: None,
+            previous: std::array::from_fn(|_| NamespaceCounterValues::default()),
+            previous_other: NamespaceCounterValues::default(),
+        }
+    }
 }
 
 /// Fixed-capacity namespace accounting. Request and storage hooks use only
@@ -369,13 +378,23 @@ fn namespace_hash(namespace: &[u8]) -> u64 {
 
 fn update_gauge(gauge: &AtomicU64, delta: i64) {
     let magnitude = delta.unsigned_abs();
-    let _ = gauge.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-        Some(if delta >= 0 {
+    let mut current = gauge.load(Ordering::Relaxed);
+    loop {
+        let updated = if delta >= 0 {
             current.saturating_add(magnitude)
         } else {
             current.saturating_sub(magnitude)
-        })
-    });
+        };
+        match gauge.compare_exchange_weak(
+            current,
+            updated,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return,
+            Err(observed) => current = observed,
+        }
+    }
 }
 
 fn rate(delta: u64, elapsed_seconds: f64) -> f64 {
