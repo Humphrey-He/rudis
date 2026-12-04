@@ -1916,7 +1916,7 @@ impl ShardedDb {
             DataValue::ZSet(zset) => Ok(zset
                 .by_score
                 .iter()
-                .position(|entry| &entry.member == member)),
+                .position(|entry| entry.member == *member)),
             _ => Err(StorageError::WrongType),
         })
         .map(Option::flatten)
