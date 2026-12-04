@@ -1,6 +1,6 @@
 # Rudis Go 接入契约
 
-本文定义 Rudis `2.0.0` 面向 Go `github.com/redis/go-redis/v9` 的 RESP2、缓存和轻量 Stream 接入边界。交付通过云端 CI 与真实 Go 客户端集成测试验证；部署产物与回滚约束见 `../releases/2.0.0.md`。
+本文定义 Rudis `2.1.0` 面向 Go `github.com/redis/go-redis/v9` 的 RESP2、缓存、阅读进度和轻量 Stream 接入边界。2.1.0 的兼容、构建来源与 AOF rewrite 门禁已通过云端 CI；部署产物与回滚约束见 `../releases/2.1.0.md`。
 
 ## 客户端连接
 
@@ -21,18 +21,24 @@ defer client.Close()
 
 `PING`、`QUIT`、`SELECT 0`、`CLIENT SETINFO LIB-NAME`、`CLIENT SETINFO LIB-VER` 和 `CLIENT SETNAME` 用于常规客户端握手。`SELECT` 的非零数据库编号返回错误。`HELLO` 与 RESP3 不受支持。Rudis 不启用认证协议，`AUTH` 不受支持，管理 HTTP listener 也应保持 loopback 绑定。
 
-## KV 与限流命令子集
+## KV、缓存与 TTL 占位命令子集
 
 缓存、并发防抖锁和写节流可使用以下命令：
 
 | 用途 | 命令子集 | 语义 |
 | --- | --- | --- |
-| 原子带过期锁 | `SET key value EX seconds [NX|XX]`、`SET key value PX milliseconds [NX|XX]` | 条件写入和 TTL 在同一次存储操作中生效；条件不满足返回 Null Bulk String。 |
+| TTL 节流/防抖占位 | `SET key value EX seconds NX`、`SET key value PX milliseconds NX` | 占位写入与 TTL 在同一次存储操作中生效；条件不满足返回 Null Bulk String。业务不得主动 `DEL` 释放该占位，依赖 TTL 到期；此语义不提供安全释放分布式锁。 |
 | 读取与删除 | `GET`、`DEL key [key ...]`、`EXISTS key [key ...]`、`TYPE` | `DEL` 和 `EXISTS` 支持多 key。 |
 | TTL | `EXPIRE`、`TTL`、`PTTL` | 遵循 Redis 的秒/毫秒单位和 `-1`（无 TTL）、`-2`（key 不存在）返回约定。 |
 | 计数 | `INCR`、`INCRBY` | 对整数值原子递增，非整数值或溢出返回错误。 |
 
-分布式限流需要由调用方在单个 Rudis 实例上执行原子脚本或事务。当前契约不包含 Lua、事务或跨实例原子性。应用应避免将本地缓存式重试解释成 exactly-once 写入。
+严格限流需要一次原子复合操作。当前 Rudis 不支持 Lua、事务或跨实例原子性；`INCR` 与 TTL 分开调用不能视为严格限流。应用应避免将本地缓存式重试解释成 exactly-once 写入。
+
+## 文章阅读进度
+
+DF 使用版本隔离的 key 保存阅读进度，格式为 `df:progress:<user>:<article>:<revision>`。`revision` 是文章内容对应的不可复用版本标识，可以是不透明 token；DF 从自己的权威文章记录取得当前 revision，并只读取或写入该 revision 对应的 key。当前 revision 下 key 缺失时，阅读位置从 0 开始，旧 revision 的 key 不再参与恢复。可按 DF 的数据保留策略为进度 key 设置 TTL。
+
+Rudis 对进度值提供普通 `GET`/`SET` 语义。同一 revision 的并发写入采用最后写入胜出；DF 异步写回 PostgreSQL 时使用 `GREATEST` 合并 offset，避免较小位置覆盖已保存的较大位置。Rudis 不比较 revision，也不在 revision 变化时主动删除旧 key。
 
 ## Stream 事件子集
 
@@ -59,7 +65,7 @@ XADD distillflow:worker-events MAXLEN ~ 100000 * \
   payload <compact UTF-8 JSON object>
 ```
 
-Entry ID 是事件在 Stream 中的唯一游标。字段值按 UTF-8 文本编码，`payload` 是紧凑 JSON 对象，业务对象中的整数、时间戳和枚举规则由生产者与消费者共同维护。消费者为每个 Stream 保存最近处理完的 Entry ID，并以 `XREAD COUNT n BLOCK milliseconds STREAMS key id` 继续读取。SSE 客户端和下游机器人需要各自维护游标。由于没有消费者组和 ACK，消费进度、重复投递去重及重连后的补偿由调用方负责。
+Entry ID 是事件在 Stream 中的唯一游标。字段值按 UTF-8 文本编码，`payload` 是紧凑 JSON 对象，业务对象中的整数、时间戳和枚举规则由生产者与消费者共同维护。每个 DF 消费者为每个 Stream 独立保存最近处理完成的 Entry ID，并以 `XREAD COUNT n BLOCK milliseconds STREAMS key id` 继续读取。SSE 客户端和下游机器人各自维护游标；消费者必须对事件处理实现幂等，并自行处理重连补偿。由于没有消费者组和 ACK，Rudis 不保存消费确认，客户端可能需要重放尚未完成 checkpoint 的事件。
 
 ## 阻塞、AOF 与 Slowlog
 
@@ -67,7 +73,7 @@ Entry ID 是事件在 Stream 中的唯一游标。字段值按 UTF-8 文本编�
 
 启用 AOF 时，`XADD *` 先生成 Entry ID，再将带具体 ID 的命令写入 AOF。重放后 Entry ID 与写入前一致。AOF 的耐久确认遵循配置的 `appendfsync` 策略，`always` 会在成功响应前等待写入确认。AOF 可提供本机重启后的恢复，不提供副本或跨节点高可用。
 
-当前开发线实现 `BGREWRITEAOF`，在后台逐分片导出有效键，并把重写期间的并发修改作为写前 key 基线和有序增量追加到临时 RESP 文件。Stream 使用具体 Entry ID，因此重放不会重新生成 ID。临时文件 fsync 后在统一写入屏障下原子替换 AOF。`/api/overview` 暴露 AOF 开启状态、文件大小、重写状态和上次重写耗时。此功能尚待当前分支云端集成门禁确认，已发布的 2.0.0 不包含该实现。
+Rudis 2.1.0 实现 `BGREWRITEAOF`，在后台逐分片导出有效键，并把重写期间的并发修改作为写前 key 基线和有序增量追加到临时 RESP 文件。Stream 使用具体 Entry ID，因此重放不会重新生成 ID。临时文件 fsync 后在统一写入屏障下原子替换 AOF。`/api/overview` 暴露 AOF 开启状态、文件大小、重写状态和上次重写耗时。2.0.0 产物不包含此功能。
 
 ## 交付边界
 
