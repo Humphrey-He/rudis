@@ -4,7 +4,7 @@
 
 Rudis 使用 Rust 构建面向单机的内存数据服务，当前重点是分片并行、RESP2 零拷贝解析、Pipeline 批量 I/O、低开销指标和单二进制管理面板。版本 1.0 标记当前工程基线，不代表完整复刻 Redis。
 
-当前 package 版本为 `2.1.0`。在 2.0.0 的 go-redis/v9 RESP2 握手、KV/TTL 原子操作和轻量 Stream（`XADD`、`XREAD`、`XLEN`、`XRANGE`）基础上，本版本加入异步 `BGREWRITEAOF`、单机命令兼容验收矩阵和可追溯构建元数据。AOF rewrite 并发恢复、Rust 质量门禁、真实 Go 客户端与云端 smoke 已通过 GitHub Actions。历史 2.0.0 产物不包含这些新增功能。原有 TCP Pipeline、分片 String/Hash/List/Set、TTL、近似 maxmemory、嵌入式管理 API/UI、命令指标和 slowlog 保持支持。尚未实现 RESP3、Redis Cluster、跨节点复制、消费者组、Lua、事务和 RDB 快照。能力状态与验证结果以 `docs/progress.html` 为准，发布与回滚契约见 `docs/releases/2.1.0.md`。
+当前 package 版本为 `2.1.0`，线上构建为 `82144f985f00`。该构建在 go-redis/v9 RESP2、KV/TTL、轻量 Stream、异步 `BGREWRITEAOF`、兼容验收矩阵和构建元数据基础上，增加 ZSet 双索引和单 Key 原子 `DELIFEQ` / `SETIFEQ`。Rust 质量门禁、真实 Go 客户端与云端 smoke 已通过 GitHub Actions。能力状态与验证结果见 `docs/progress.html`，当前部署与恢复边界见 [部署回执](releases/build-82144f985f00.md)。原 `2.1.0` tag 的历史范围见 `releases/2.1.0.md`。
 
 ## 架构入口
 

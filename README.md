@@ -76,14 +76,15 @@ Commit `4628ce5` passed GitHub Actions run `46926980181`, including frontend bui
 
 The Go and Stream milestone at commit `95debe5` passed GitHub Actions run `47023207690` on December 3, 2026. Both `ci` and `benchmark-smoke` succeeded, including 121 Rust tests and five official go-redis/v9 integration tests. The same runner measured three alternating admin-listener enabled/disabled rounds. Median SET/GET throughput with the listener enabled was 69,881/69,832 ops/s at `-P 1` and 1,089,325/1,149,425 ops/s at `-P 16`. With the listener disabled, the corresponding values were 70,373/71,942 and 1,091,703/1,136,364 ops/s. Concurrent Go-client Stream benchmarks measured XADD at 62.271 microseconds/op and historical XREAD at 16.378 microseconds/op. Client-side allocations were 880 B/13 allocations per XADD and 1,080 B/20 allocations per XREAD. Hosted-runner measurements provide smoke evidence only. A fixed-host comparison against main and a long-duration memory test remain open. PR #1 is the delivery boundary for this milestone.
 
-All project tests and validation runs belong on cloud CI or a dedicated cloud test host. The local workstation is reserved for editing, read-only inspection, and Git operations. Linux deployment artifacts are built on Ubuntu 22.04 for the production host's glibc 2.35 baseline and include a source commit and binary SHA-256 in `build-info.json`. Release assets and the deployment receipt, rather than repository synchronization alone, establish deployment provenance. See `docs/releases/2.1.0.md` for the current deployment and rollback contract and `docs/releases/2.0.0.md` for the earlier release.
+All project tests and validation runs belong on cloud CI or a dedicated cloud test host. The local workstation is reserved for editing, read-only inspection, and Git operations. Linux deployment artifacts are built on Ubuntu 22.04 for the production host's glibc 2.35 baseline and include a source commit and binary SHA-256 in `build-info.json`. Release assets and the deployment receipt establish deployment provenance. See [the current deployment receipt](docs/releases/build-82144f985f00.md) for the running build and recovery boundary. Earlier releases are recorded in `docs/releases/2.1.0.md` and `docs/releases/2.0.0.md`.
 
 ## Project documents
 
 - `docs/architecture.md` describes module boundaries and shared contracts.
 - `docs/COMPATIBILITY.md` lists the supported single-node RESP2 command subset and tested boundaries.
 - `docs/contracts/distillflow-event-bus.md` describes the Go RESP2, KV and lightweight Stream integration contract delivered in 2.0.0.
-- `docs/releases/2.1.0.md` records AOF rewriting, compatibility acceptance, build provenance, and the current deployment and rollback contract.
+- `docs/releases/build-82144f985f00.md` records the current ZSet/CAS deployment, provenance checks, and data recovery boundary.
+- `docs/releases/2.1.0.md` records the earlier tagged AOF rewriting, compatibility acceptance, and build provenance release.
 - `docs/releases/2.0.0.md` describes the Linux release artifact, deployment verification, and rollback procedure.
 - `docs/development-guide.md` records contribution rules, quality gates, and release workflow.
 - `docs/progress.html` tracks completed milestones, verified measurements, open engineering work, and the next phase.
