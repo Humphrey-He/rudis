@@ -2,10 +2,13 @@ package compat
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +23,10 @@ var (
 	serverProcess *exec.Cmd
 	client        *redis.Client
 	serverAddress string
+	adminAddress  string
+	serverBinary  string
+	aofPath       string
+	aofDirectory  string
 )
 
 func TestMain(m *testing.M) {
@@ -28,29 +35,29 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "RUDIS_BIN must point to a built rudis executable")
 		os.Exit(2)
 	}
-
+	serverBinary = binary
 	var err error
-	serverAddress, serverProcess, err = startRudis(binary)
+	aofDirectory, err = os.MkdirTemp("", "rudis-goredis-aof-")
 	if err != nil {
+		fmt.Fprintln(os.Stderr, "create temporary AOF directory:", err)
+		os.Exit(1)
+	}
+	aofPath = filepath.Join(aofDirectory, "appendonly.aof")
+
+	serverAddress, adminAddress, serverProcess, err = startRudis(binary, aofPath)
+	if err != nil {
+		_ = os.RemoveAll(aofDirectory)
 		fmt.Fprintln(os.Stderr, "start rudis:", err)
 		os.Exit(1)
 	}
 
-	client = redis.NewClient(&redis.Options{
-		Addr:         serverAddress,
-		Protocol:     2,
-		ClientName:   "rudis-goredis-compat",
-		PoolSize:     32,
-		DialTimeout:  2 * time.Second,
-		ReadTimeout:  5 * time.Second,
-		WriteTimeout: 2 * time.Second,
-		MaxRetries:   0,
-	})
+	client = newClient(serverAddress)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	if err := waitForRedis(ctx, client); err != nil {
 		cancel()
 		stopRudis()
+		_ = os.RemoveAll(aofDirectory)
 		fmt.Fprintln(os.Stderr, "wait for rudis:", err)
 		os.Exit(1)
 	}
@@ -59,7 +66,21 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	_ = client.Close()
 	stopRudis()
+	_ = os.RemoveAll(aofDirectory)
 	os.Exit(code)
+}
+
+func newClient(address string) *redis.Client {
+	return redis.NewClient(&redis.Options{
+		Addr:         address,
+		Protocol:     2,
+		ClientName:   "rudis-goredis-compat",
+		PoolSize:     32,
+		DialTimeout:  2 * time.Second,
+		ReadTimeout:  5 * time.Second,
+		WriteTimeout: 2 * time.Second,
+		MaxRetries:   0,
+	})
 }
 
 func TestRESP2HandshakeAndAtomicSetNX(t *testing.T) {
@@ -315,6 +336,240 @@ func TestConcurrentBlockingReadersWakeAndTimeout(t *testing.T) {
 	}
 }
 
+func TestBGRewriteAOFAndGoRedisRestartReplay(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	keyPrefix := testKey("rewrite")
+	historyKey := keyPrefix + ":history"
+	for start := 0; start < 3000; start += 250 {
+		pipe := client.Pipeline()
+		for index := start; index < start+250; index++ {
+			pipe.Set(ctx, historyKey, fmt.Sprintf("history-%d", index), 0)
+		}
+		if _, err := pipe.Exec(ctx); err != nil {
+			_ = pipe.Close()
+			t.Fatalf("write AOF history through go-redis Pipeline: %v", err)
+		}
+		_ = pipe.Close()
+	}
+
+	stringKey := keyPrefix + ":string"
+	ttlKey := keyPrefix + ":ttl"
+	hashKey := keyPrefix + ":hash"
+	listKey := keyPrefix + ":list"
+	setKey := keyPrefix + ":set"
+	streamKey := keyPrefix + ":stream"
+	deletedKey := keyPrefix + ":deleted"
+	if err := client.Set(ctx, stringKey, "string-value", 0).Err(); err != nil {
+		t.Fatal("set persistent string:", err)
+	}
+	if err := client.Set(ctx, ttlKey, "ttl-value", 2*time.Minute).Err(); err != nil {
+		t.Fatal("set expiring string:", err)
+	}
+	if err := client.HSet(ctx, hashKey, "field", "hash-value").Err(); err != nil {
+		t.Fatal("write hash:", err)
+	}
+	if err := client.RPush(ctx, listKey, "first", "second").Err(); err != nil {
+		t.Fatal("write list:", err)
+	}
+	if err := client.SAdd(ctx, setKey, "one", "two").Err(); err != nil {
+		t.Fatal("write set:", err)
+	}
+	for index := 0; index < 24; index++ {
+		if _, err := client.XAdd(ctx, &redis.XAddArgs{
+			Stream: streamKey,
+			MaxLen: 8,
+			Approx: true,
+			Values: map[string]interface{}{"sequence": strconv.Itoa(index)},
+		}).Result(); err != nil {
+			t.Fatalf("write stream entry %d: %v", index, err)
+		}
+	}
+	if err := client.Set(ctx, deletedKey, "gone", 0).Err(); err != nil {
+		t.Fatal("set deleted key:", err)
+	}
+	if err := client.Del(ctx, deletedKey).Err(); err != nil {
+		t.Fatal("delete key:", err)
+	}
+
+	beforeStream, err := client.XRange(ctx, streamKey, "-", "+").Result()
+	if err != nil {
+		t.Fatal("read stream before rewrite:", err)
+	}
+	if len(beforeStream) == 0 {
+		t.Fatal("expected retained stream entries before rewrite")
+	}
+	beforeTTL, err := client.PTTL(ctx, ttlKey).Result()
+	if err != nil || beforeTTL <= 0 {
+		t.Fatalf("PTTL before rewrite = (%s, %v), want positive TTL", beforeTTL, err)
+	}
+	oldSize, err := waitForStableAOFSize(ctx, aofPath)
+	if err != nil {
+		t.Fatal("wait for AOF writes to settle before rewrite:", err)
+	}
+	response, err := client.Do(ctx, "BGREWRITEAOF").Text()
+	if err != nil || !strings.Contains(strings.ToLower(response), "started") {
+		t.Fatalf("BGREWRITEAOF = (%q, %v), want started response", response, err)
+	}
+	if err := waitForRewriteStatus(ctx, adminAddress); err != nil {
+		t.Fatal("wait for successful BGREWRITEAOF:", err)
+	}
+	newSize, err := os.Stat(aofPath)
+	if err != nil {
+		t.Fatal("stat rewritten AOF:", err)
+	}
+	if newSize.Size() >= oldSize/2 {
+		t.Fatalf("rewritten AOF size = %d, want less than half of %d", newSize.Size(), oldSize)
+	}
+
+	beforeRestart := time.Now()
+	client.Close()
+	stopRudis()
+	serverAddress, adminAddress, serverProcess, err = startRudis(serverBinary, aofPath)
+	if err != nil {
+		t.Fatal("restart Rudis against rewritten AOF:", err)
+	}
+	client = newClient(serverAddress)
+	if err := waitForRedis(ctx, client); err != nil {
+		t.Fatal("wait for restarted Rudis:", err)
+	}
+	elapsed := time.Since(beforeRestart)
+
+	if value, err := client.Get(ctx, stringKey).Result(); err != nil || value != "string-value" {
+		t.Fatalf("replayed string = (%q, %v)", value, err)
+	}
+	if value, err := client.Get(ctx, historyKey).Result(); err != nil || value != "history-2999" {
+		t.Fatalf("replayed latest history = (%q, %v)", value, err)
+	}
+	if fields, err := client.HGetAll(ctx, hashKey).Result(); err != nil || fields["field"] != "hash-value" {
+		t.Fatalf("replayed hash = (%v, %v)", fields, err)
+	}
+	if values, err := client.LRange(ctx, listKey, 0, -1).Result(); err != nil || strings.Join(values, ",") != "first,second" {
+		t.Fatalf("replayed list = (%v, %v)", values, err)
+	}
+	if values, err := client.SMembers(ctx, setKey).Result(); err != nil || len(values) != 2 {
+		t.Fatalf("replayed set = (%v, %v), want both members", values, err)
+	}
+	afterStream, err := client.XRange(ctx, streamKey, "-", "+").Result()
+	if err != nil || !equalStreamMessages(beforeStream, afterStream) {
+		t.Fatalf("replayed stream differs: before=%#v after=%#v err=%v", beforeStream, afterStream, err)
+	}
+	if err := client.Get(ctx, deletedKey).Err(); err != redis.Nil {
+		t.Fatalf("deleted key after replay error = %v, want redis.Nil", err)
+	}
+	afterTTL, err := client.PTTL(ctx, ttlKey).Result()
+	expectedTTL := beforeTTL - elapsed
+	if err != nil || afterTTL <= 0 || absDuration(afterTTL-expectedTTL) > time.Second {
+		t.Fatalf("replayed PTTL = (%s, %v), expected about %s", afterTTL, err, expectedTTL)
+	}
+
+	adminRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+adminAddress+"/api/aof/rewrite", nil)
+	if err != nil {
+		t.Fatal("create Admin rewrite request:", err)
+	}
+	adminResponse, err := http.DefaultClient.Do(adminRequest)
+	if err != nil {
+		t.Fatal("trigger rewrite through Admin API:", err)
+	}
+	var triggerResult struct {
+		Started   bool `json:"started"`
+		Rewriting bool `json:"aof_rewriting"`
+	}
+	decodeErr := json.NewDecoder(adminResponse.Body).Decode(&triggerResult)
+	_ = adminResponse.Body.Close()
+	if decodeErr != nil || adminResponse.StatusCode != http.StatusAccepted || !triggerResult.Started || !triggerResult.Rewriting {
+		t.Fatalf("Admin rewrite response = (HTTP %d, %+v, %v), want accepted and running", adminResponse.StatusCode, triggerResult, decodeErr)
+	}
+	if err := waitForRewriteStatus(ctx, adminAddress); err != nil {
+		t.Fatal("wait for Admin-triggered rewrite:", err)
+	}
+}
+
+func waitForStableAOFSize(ctx context.Context, path string) (int64, error) {
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	var previousSize int64 = -1
+	stableSamples := 0
+	for {
+		info, err := os.Stat(path)
+		if err != nil {
+			return 0, err
+		}
+		if info.Size() == previousSize {
+			stableSamples++
+			if stableSamples >= 3 {
+				return info.Size(), nil
+			}
+		} else {
+			previousSize = info.Size()
+			stableSamples = 0
+		}
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func waitForRewriteStatus(ctx context.Context, address string) error {
+	client := &http.Client{Timeout: time.Second}
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+address+"/api/overview", nil)
+		if err != nil {
+			return err
+		}
+		response, err := client.Do(request)
+		if err == nil {
+			var status struct {
+				Rewriting bool   `json:"aof_rewriting"`
+				Rewrite   string `json:"aof_rewrite_status"`
+			}
+			decodeErr := json.NewDecoder(response.Body).Decode(&status)
+			_ = response.Body.Close()
+			if decodeErr != nil {
+				return decodeErr
+			}
+			if !status.Rewriting && status.Rewrite == "succeeded" {
+				return nil
+			}
+			if !status.Rewriting && status.Rewrite == "failed" {
+				return fmt.Errorf("Admin reported rewrite status failed")
+			}
+		} else if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func equalStreamMessages(left, right []redis.XMessage) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for index := range left {
+		if left[index].ID != right[index].ID || fmt.Sprint(left[index].Values) != fmt.Sprint(right[index].Values) {
+			return false
+		}
+	}
+	return true
+}
+
+func absDuration(value time.Duration) time.Duration {
+	if value < 0 {
+		return -value
+	}
+	return value
+}
+
 func TestBlockedReaderDisconnectDoesNotBlockStream(t *testing.T) {
 	stream := testKey("disconnect")
 	connection, err := net.DialTimeout("tcp", serverAddress, time.Second)
@@ -504,25 +759,37 @@ func BenchmarkConcurrentXRead(b *testing.B) {
 	})
 }
 
-func startRudis(binary string) (string, *exec.Cmd, error) {
+func startRudis(binary string, aofFile string) (string, string, *exec.Cmd, error) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return "", nil, err
+		return "", "", nil, err
 	}
 	address := listener.Addr().String()
 	if err := listener.Close(); err != nil {
-		return "", nil, err
+		return "", "", nil, err
+	}
+	adminListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", "", nil, err
+	}
+	adminAddress := adminListener.Addr().String()
+	if err := adminListener.Close(); err != nil {
+		return "", "", nil, err
 	}
 
 	_, port, err := net.SplitHostPort(address)
 	if err != nil {
-		return "", nil, err
+		return "", "", nil, err
 	}
-	process := exec.Command(binary, "--host", "127.0.0.1", "--port", port, "--shards", "4", "--disable-admin")
+	process := exec.Command(binary,
+		"--host", "127.0.0.1", "--port", port,
+		"--shards", "4", "--aof", aofFile,
+		"--admin-addr", adminAddress,
+	)
 	process.Stdout = os.Stdout
 	process.Stderr = os.Stderr
 	if err := process.Start(); err != nil {
-		return "", nil, err
+		return "", "", nil, err
 	}
 
 	deadline := time.Now().Add(10 * time.Second)
@@ -530,13 +797,13 @@ func startRudis(binary string) (string, *exec.Cmd, error) {
 		connection, dialErr := net.DialTimeout("tcp", address, 100*time.Millisecond)
 		if dialErr == nil {
 			_ = connection.Close()
-			return address, process, nil
+			return address, adminAddress, process, nil
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 	_ = process.Process.Kill()
 	_, _ = process.Process.Wait()
-	return "", nil, fmt.Errorf("rudis did not listen on %s before timeout", address)
+	return "", "", nil, fmt.Errorf("rudis did not listen on %s before timeout", address)
 }
 
 func waitForRedis(ctx context.Context, client *redis.Client) error {

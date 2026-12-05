@@ -73,7 +73,6 @@ jobs:
 
   benchmark-smoke:
     name: benchmark-smoke
-    if: github.event_name != 'pull_request'
     needs: ci
     runs-on: ubuntu-latest
     steps:
@@ -112,6 +111,8 @@ jobs:
         run: cargo build --release
       - name: Run cloud benchmark smoke tests
         run: python tests/admin_listener_benchmark.py
+      - name: Benchmark P16 throughput during AOF rewrite
+        run: python tests/aof_rewrite_benchmark.py
       - name: Download Go compatibility dependencies
         working-directory: tests/compat_goredis
         run: go mod download

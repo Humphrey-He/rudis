@@ -1644,6 +1644,12 @@ impl Dispatcher {
                 break;
             }
         }
+        if !matches!(&response, Frame::Error(_)) {
+            aof.check_auto_rewrite(
+                Arc::clone(&self.database),
+                Arc::clone(&self.write_order),
+            );
+        }
         self.record_execution(
             command.as_deref(),
             &response,

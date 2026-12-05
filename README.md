@@ -16,7 +16,7 @@ The deployed build was updated on 2026-12-05 to commit `82144f985f00` with ZSet 
 - Version 2.1.0 adds the single-node compatibility matrix, real-client acceptance checks, and build provenance.
 - Commit `82144f985f00` adds ZSet commands, single-key `DELIFEQ`/`SETIFEQ`, deterministic AOF recovery, and ZSet browsing in Admin. Supported options and TTL semantics are defined in [the command contract](docs/contracts/zset-and-atomic-cas.md).
 - Asynchronous AOF writer with `always`, `everysec`, and `no` fsync policies, plus startup replay of complete RESP frames.
-- Version 2.1.0 adds asynchronous `BGREWRITEAOF`, restoring the live keyspace and concurrent writes through a temporary RESP command stream. Recovery and concurrent-write coverage passed cloud CI. Historical 2.0.0 artifacts do not include this feature.
+- Version 2.1.0 adds asynchronous `BGREWRITEAOF`, restoring the live keyspace and concurrent writes through a temporary RESP command stream. Recovery and concurrent-write coverage passed cloud CI. Rewrite-only buffering is bounded by `--aof-rewrite-buffer-limit-bytes` (64 MiB by default). If the bound is reached, rewriting stops while the active AOF and normal writes remain available. Optional growth-based automatic rewriting is disabled by default and uses `--aof-rewrite-auto-growth-multiplier` with a 64 MiB minimum size by default. Historical 2.0.0 artifacts do not include this feature.
 - Optional embedded web administration UI with metrics, cursor-based key browsing, command console, and slowlog. The admin listener defaults to loopback and only accepts loopback addresses.
 - GitHub Actions CI for frontend build, formatting, Clippy, tests, and `redis-benchmark` smoke runs.
 
@@ -42,6 +42,17 @@ Open the administration UI on its default loopback address at `http://127.0.0.1:
 ~~~sh
 ./target/release/rudis --aof ./data/appendonly.aof --appendfsync everysec
 ~~~
+
+To enable growth-based rewriting, choose an integer multiplier greater than one. The minimum AOF size defaults to 64 MiB. Omit the multiplier to leave automatic rewriting disabled.
+
+~~~sh
+./target/release/rudis \
+  --aof ./data/appendonly.aof \
+  --aof-rewrite-auto-growth-multiplier 2 \
+  --aof-rewrite-auto-min-size-bytes 67108864
+~~~
+
+The Admin overview reports rewrite status, file size, and the last duration. `POST /api/aof/rewrite` starts a manual rewrite when AOF is enabled. See [the AOF rewrite contract](docs/contracts/aof-rewrite-hardening.md) for the buffer limit, abort behavior, and automatic threshold semantics.
 
 Use `--help` to see all server options. `--maxmemory` sets the approximate total value-storage budget. `--admin-addr` configures the UI listener, which must remain loopback-bound.
 

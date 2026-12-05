@@ -11,6 +11,14 @@ export type Metrics = {
   shards: { index: number; keys: number; memory_bytes: number }[]
 }
 
+export type AofOverview = {
+  aof_enabled: boolean
+  aof_file_size_bytes: number
+  aof_rewriting: boolean
+  last_aof_rewrite_duration_ms: number | null
+  aof_rewrite_status: 'disabled' | 'idle' | 'running' | 'succeeded' | 'failed'
+}
+
 export type BuildInfo = Readonly<{
   version: string
   git_sha: string

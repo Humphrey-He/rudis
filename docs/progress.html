@@ -135,6 +135,7 @@
     <h3>阶段 A · 工程基线与维护版本</h3><p><span class="status">原始基线 tag <code>1.0</code>，维护基线 <code>1.0.1</code>，当前 package <code>2.1.0</code></span></p>
     <h3>阶段 B · Rust 热路径与尾延迟</h3><p><span class="status planned">进行中</span> 已实现多键 DEL 锁外析构、异常大请求后 buffer 容量回收、分片 TTL 索引及每分片每轮最多 64 项的过期清理。管理面已有初测。大 key、P99/P99.9 曲线及固定硬件对照仍待验证。</p>
     <h3>阶段 C · AOF 恢复与冷启动</h3><p><span class="status">BGREWRITEAOF 云端门禁通过</span> AOF 启动时截断 EOF 不完整帧，协议损坏时保留原文件并报错。BGREWRITEAOF 支持并发写增量合并、原子替换及重启恢复测试。生产长日志重放时间与 RDB 快照仍待评估。</p>
+    <p class="note">AOF rewrite hardening branch <code>feat/aof-rewrite</code> adds a bounded rewrite-only buffer, optional growth-based automatic rewriting, explicit rewrite status, and an Admin trigger. Cloud CI and the P16 active-rewrite comparison are pending. Acceptance details are in <code>docs/contracts/aof-rewrite-hardening.md</code>.</p>
     <h3>阶段 D · Redis 兼容与分布式</h3><p><span class="status planned">计划中</span> 建立命令兼容矩阵，再设计复制、故障切换和节点拓扑。重大架构或依赖变更进入用户拍板流程。</p>
     <h3>阶段 E · go-redis/v9 与轻量 Stream</h3><p><span class="status">2.0.0 发布里程碑</span> 完成 RESP2 握手与 KV 命令、XADD/XREAD/XLEN/XRANGE、阻塞通知、确定性 AOF ID 和 Go 真实客户端验证。接入边界见 <code>docs/contracts/distillflow-event-bus.md</code>，产物、部署与回滚契约见 <a href="releases/2.0.0.md">2.0.0 发布文档</a>。</p>
 
