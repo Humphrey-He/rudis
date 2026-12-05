@@ -53,9 +53,9 @@
 <button id="tocBtn" aria-label="打开目录" aria-expanded="false">目录</button><div id="mask"></div>
 <header class="mast">
   <div class="brand"><span>RUDIS / ENGINEERING NOTES</span><span>内存引擎 · 可观测 · Rust</span></div>
-  <p class="kicker">PROJECT STATUS · 2026-12-04</p>
+  <p class="kicker">PROJECT STATUS · 2026-12-05</p>
   <h1>从单机工程基线，走向可追溯的 Go 接入与事件流</h1>
-  <p class="dek">2.1.0 增加异步 AOF 重写、兼容性验收矩阵与构建来源追溯。功能门禁和 Linux 产物构建已在云端通过，当前准备部署。</p>
+  <p class="dek">当前线上构建为 82144f985f00，增加 ZSet、有条件删除与更新、AOF 恢复和管理面展示。合并后云端门禁与生产来源验真均已通过。</p>
 </header>
 <main class="layout">
   <nav class="toc-col"><nav class="toc" aria-label="章节导航"><div class="toc-head">本期目录 · CONTENTS</div><ol>
@@ -68,18 +68,19 @@
   </ol></nav></nav>
   <article>
     <p class="kicker">编辑导读</p>
-    <p class="note">2.1.0 汇总构建来源注入、兼容性矩阵与异步 <code>BGREWRITEAOF</code>。PR #5 已合并到 main，合并提交 <code>f063874</code> 的 GitHub Actions run <code>47129485040</code> 中 ci、linux-release 和 benchmark-smoke 全部通过。包版本更新后的发布 CI 与部署正在进行。</p>
+    <p class="note">PR #8 已合并，提交 <code>82144f985f00</code> 的 Actions run <code>47518968635</code> 中 ci、linux-release 和 benchmark-smoke 全绿，2026-12-05 20:24:52 CST 完成部署。package 仍显示 2.1.0，实际构建按提交号与二进制哈希识别。<a href="releases/build-82144f985f00.md">部署回执</a></p>
     <p>2.0.0 由 <code>feat/stream-event-bus-and-goredis-compat</code> 和 <a href="https://github.com/Humphrey-He/rudis/pull/1">PR #1</a> 交付。2.1.0 在该 RESP2/Stream 基础上增加 AOF 重写、单机兼容验收和构建追溯。版本 tag、发布产物和线上部署回执将共同记录最终来源。</p>
     <p class="pull">Go RESP2 客户端、缓存常用命令、有界事件流与可重写 AOF 构成本次发布边界；构建、测试和压测均在云端执行。</p>
 
     <h2 id="sec-1">01 · 阶段结论</h2>
+    <p><span class="status">ZSet / CAS 已部署</span> 新增有序集合核心命令、<code>DELIFEQ</code>、<code>SETIFEQ</code>，接入 TTL、AOF 与 Key Browser。Rust 并发与恢复测试、go-redis/v9 客户端验收及云服务器独立实例重启恢复检查均通过。</p>
     <p><span class="status">2.1 功能云端验收通过</span> 合并提交 <code>f063874</code> 的 run <code>47129485040</code> 通过前端构建、fmt、Clippy、Rust 测试、Go 客户端兼容性、Stream 并发 smoke、Linux release 与 KV/Stream benchmark-smoke。性能数据作为 hosted runner smoke 观测值。</p>
     <p>项目实现仍处于 Redis-compatible 子集。1.0 是工程里程碑标记，不代表完整 Redis 替代品，也没有宣称 RESP3 或节点间高可用已经交付。</p>
 
     <h2 id="sec-2">02 · 功能与架构状态</h2>
     <table><thead><tr><th>领域</th><th>当前状态</th><th>已知边界</th></tr></thead><tbody>
       <tr><td>协议与网络</td><td>RESP2、Bytes 切片、TCP Pipeline、优雅停机、空 buffer 峰值容量回收。2.0 分支完成 go-redis 握手兼容与阻塞命令前 Pipeline 回复刷新</td><td>已验证官方 go-redis/v9 RESP2 客户端，其他协议能力见接入契约</td></tr>
-      <tr><td>存储引擎</td><td>分片 String/Hash/List/Set/Stream、TTL、有界裁剪、单调 Stream ID、异步阻塞通知和断连清理</td><td>固定硬件上的前后对照与长时间内存验证仍待补齐</td></tr>
+      <tr><td>存储引擎</td><td>分片 String/Hash/List/Set/Stream/ZSet、单 Key 原子 CAS、TTL、有界裁剪、单调 Stream ID、异步阻塞通知和断连清理</td><td>ZSet 专项吞吐、固定硬件前后对照与长时间内存验证仍待补齐</td></tr>
       <tr><td>持久化</td><td>AOF async writer、always/everysec/no、启动重放和不完整尾帧修复；异步 BGREWRITEAOF、逐分片快照、并发写增量合并及重启恢复门禁已通过</td><td>RDB 快照和长日志启动时间仍需评估</td></tr>
       <tr><td>管理面</td><td>独立 HTTP listener、原子指标、游标 key 浏览、Console、带客户端上下文的 Slowlog、命令计数与平均耗时</td><td>已有 hosted runner A/B 初测，差异不稳定，仍需固定云主机复测</td></tr>
       <tr><td>分布式</td><td>尚未交付</td><td>复制、一致性、故障切换与节点协议仍待设计</td></tr>
@@ -138,6 +139,9 @@
     <h3>阶段 E · go-redis/v9 与轻量 Stream</h3><p><span class="status">2.0.0 发布里程碑</span> 完成 RESP2 握手与 KV 命令、XADD/XREAD/XLEN/XRANGE、阻塞通知、确定性 AOF ID 和 Go 真实客户端验证。接入边界见 <code>docs/contracts/distillflow-event-bus.md</code>，产物、部署与回滚契约见 <a href="releases/2.0.0.md">2.0.0 发布文档</a>。</p>
 
     <h2 id="sec-6">06 · 部署快照</h2>
+    <h3>ZSet 与原子 CAS 构建 82144f985f00</h3>
+    <p>2026-12-05 20:24:52 CST 部署完成。二进制 3,003,744 bytes，SHA-256 为 <code>03ae43c9a0b6caec1f254547d25258e6a9dd035fdeb47dcf527750d748a1ed27</code>，与 CI 清单及运行进程一致。保留数据与旧 AOF 副本，Rudis 停机至就绪约 118 ms，6379 PING 和 18084 管理接口通过。VanX 两项服务 PID 与切换前一致。<a href="releases/build-82144f985f00.md">完整回执与恢复边界</a></p>
+    <p>合并提交的 hosted runner 上，Admin 开启时 P16 SET/GET 中位吞吐为 1,416,431 / 1,424,501 ops/s，p99 为 0.567 / 0.599 ms。该读数用于 smoke 观察，ZSet 专项吞吐仍待测量。</p>
     <h3>Rudis 2.1.0 生产部署</h3>
     <p>2026-12-04 01:48 CST，clean commit <code>61086116f969253e28e0432cb388882c0a3efacc</code> 部署完成。GitHub Actions run <code>47162088282</code> 的 <code>ci</code>、<code>linux-release</code>、<code>benchmark-smoke</code> 全绿。运行二进制 SHA-256 为 <code>df6c65c3d59be2b469e6265ab48e7aede3686e8fba07714238a5458f6c37d4f2</code>，与清单一致；版本验真、RESP PING、管理首页、<code>/api/overview</code> 与 <code>/api/metrics</code> 均通过。RESP 6379 与管理 18084 只绑定 loopback，8080 已释放。</p>
     <p>按用户授权清空 Rudis 全部键和三份 AOF（合计 4,938,777,073 bytes）。部署后 64 个分片均为零键，AOF 文件为 0 bytes，磁盘可用空间由约 6.8G 增至 12G。VanX Server/Worker PID 分别仍为 <code>1568005</code>/<code>1568002</code>，18082/18083 listener 未改变，<code>18082/readyz</code> 返回 200。<a href="releases/2.1.0.md">发布、压测和回滚记录</a></p>
@@ -149,8 +153,8 @@
     <p class="caption">线上二进制位于 <code>/opt/rudis/bin/rudis</code>，版本显示 <code>1.0.0</code>，大小 2,608,712 字节，SHA-256 为 <code>a865def620aa219ae7c141ce1bea934b91755133109196797d1d8a2429d91d76</code>。它没有嵌入 Git 提交号，本轮仅切换 systemd 参数，没有更新二进制，因此线上二进制与当前 <code>main</code> 的提交一致性仍未确认。Rudis 进程于 2026-12-02 23:33:37 CST 启动。本轮工作提交已推送至 <code>main</code>。</p>
   </article>
   <aside class="side">
-    <section><h2>本期状态</h2><p><span class="status">Rudis 2.1.0</span></p><p>单机兼容 · AOF 重写 · 构建追溯</p></section>
-    <section><h2>质量门禁</h2><p>2.1.0 commit 6108611<br>CI、Linux release 与 benchmark-smoke 全绿</p></section>
+    <section><h2>本期状态</h2><p><span class="status">Rudis 82144f985f00</span></p><p>ZSet · 单 Key CAS · AOF 恢复</p></section>
+    <section><h2>质量门禁</h2><p>commit 82144f985f00<br>CI、Linux release 与 benchmark-smoke 全绿</p></section>
     <section><h2>数据缺口</h2><p>固定硬件 P99/P99.9<br>生产长 AOF 冷启动<br>大 key 延迟</p></section>
     <section><h2>约束</h2><p>benches/ 由用户维护<br>CI runner 数值只作 smoke 参考</p></section>
     <section><h2>项目文件</h2><p><a href="../README.md">README</a><br><a href="development-guide.md">开发手册</a><br><a href="architecture.md">架构契约</a></p></section>

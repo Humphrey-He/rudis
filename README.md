@@ -4,7 +4,7 @@ Rudis is a Rust in-memory data server with a Redis-compatible RESP2 protocol. It
 
 The `1.0` tag records the original engineering baseline, and `1.0.1` records the maintenance baseline. Version `2.0.0` introduced the Go-client and lightweight Stream milestone. Version `2.1.0` adds asynchronous AOF rewriting, compatibility acceptance coverage, and build provenance. Rudis supports a documented RESP2 subset and does not claim complete Redis command, RESP3, replication, or cluster compatibility.
 
-Version 2.1.0 was deployed on 2026-12-04. Its source commit, CI results, artifact hash, and deployment checks are recorded in [the release receipt](docs/releases/2.1.0.md).
+The deployed build was updated on 2026-12-05 to commit `82144f985f00` with ZSet and single-key CAS support. Cargo still reports `2.1.0`, so identify this build by its full commit and binary hash in [the deployment receipt](docs/releases/build-82144f985f00.md). The original `2.1.0` tag and its [release receipt](docs/releases/2.1.0.md) describe the earlier build.
 
 ## Current capabilities
 
@@ -14,6 +14,7 @@ Version 2.1.0 was deployed on 2026-12-04. Its source commit, CI results, artifac
 - Core commands: `PING`, `ECHO`, `GET`, `SET` (`EX`, `PX`, `NX`, `XX`, and internal absolute-deadline options), `DEL`, `EXISTS`, `EXPIRE`, `TTL`, `INCR`, `DECR`, `MGET`, `MSET`, `HSET`, `HGET`, `HDEL`, `HGETALL`, `LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LRANGE`, `SADD`, `SREM`, `SMEMBERS`, and `SISMEMBER`.
 - Version 2.0.0 adds RESP2 Go-client handshake commands, `PTTL`, `INCRBY`, `TYPE`, and a bounded Streams subset (`XADD`, `XREAD`, `XLEN`, and `XRANGE`). Cloud CI and official go-redis/v9 client tests cover this milestone.
 - Version 2.1.0 adds the single-node compatibility matrix, real-client acceptance checks, and build provenance.
+- Commit `82144f985f00` adds ZSet commands, single-key `DELIFEQ`/`SETIFEQ`, deterministic AOF recovery, and ZSet browsing in Admin. Supported options and TTL semantics are defined in [the command contract](docs/contracts/zset-and-atomic-cas.md).
 - Asynchronous AOF writer with `always`, `everysec`, and `no` fsync policies, plus startup replay of complete RESP frames.
 - Version 2.1.0 adds asynchronous `BGREWRITEAOF`, restoring the live keyspace and concurrent writes through a temporary RESP command stream. Recovery and concurrent-write coverage passed cloud CI. Historical 2.0.0 artifacts do not include this feature.
 - Optional embedded web administration UI with metrics, cursor-based key browsing, command console, and slowlog. The admin listener defaults to loopback and only accepts loopback addresses.
