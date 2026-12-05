@@ -11,6 +11,24 @@ export type Metrics = {
   shards: { index: number; keys: number; memory_bytes: number }[]
 }
 
+export type NamespaceStat = {
+  namespace: string
+  namespace_hex: string
+  read_qps: number
+  write_qps: number
+  qps: number
+  qps_share: number
+  reads: number
+  writes: number
+  keys: number
+  memory_bytes: number
+  overflow: boolean
+}
+
+export type NamespaceResponse = {
+  namespaces: NamespaceStat[]
+}
+
 export type BuildInfo = Readonly<{
   version: string
   git_sha: string

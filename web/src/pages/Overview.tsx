@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react'
 import {
   Activity,
   ArrowDownRight,
@@ -8,11 +9,13 @@ import {
   Layers3,
 } from 'lucide-react'
 import { PageHeading } from '../components'
-import { formatBytes, type Metrics } from '../api'
+import { api, formatBytes, type Metrics, type NamespaceResponse, type NamespaceStat } from '../api'
 
 type Point = { time: string; qps: number }
 
 export default function Overview({ metrics, history }: { metrics: Metrics | null; history: Point[] }) {
+  const [namespaces, setNamespaces] = useState<NamespaceStat[]>([])
+  const [namespaceError, setNamespaceError] = useState('')
   const totalKeys = metrics?.shards.reduce((total, shard) => total + shard.keys, 0) ?? 0
   const cards = [
     { label: 'Total keys', value: totalKeys.toLocaleString(), meta: 'across all shards', icon: Database, accent: 'text-sky-300', tone: 'bg-sky-300/10' },
@@ -21,6 +24,28 @@ export default function Overview({ metrics, history }: { metrics: Metrics | null
     { label: 'Connections', value: (metrics?.active_connections ?? 0).toLocaleString(), meta: `${(metrics?.total_commands ?? 0).toLocaleString()} total commands`, icon: Activity, accent: 'text-amber-300', tone: 'bg-amber-300/10' },
   ]
   const maxKeys = Math.max(1, ...(metrics?.shards.map((shard) => shard.keys) ?? [1]))
+
+  useEffect(() => {
+    let active = true
+    const refreshNamespaces = async () => {
+      try {
+        const result = await api<NamespaceResponse>('/api/namespaces', { cache: 'no-store' })
+        if (!active) return
+        setNamespaces(result.namespaces)
+        setNamespaceError('')
+      } catch (reason) {
+        if (!active) return
+        setNamespaceError(reason instanceof Error ? reason.message : 'Could not load namespace statistics')
+      }
+    }
+
+    void refreshNamespaces()
+    const timer = window.setInterval(refreshNamespaces, 2000)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+    }
+  }, [])
 
   return (
     <>
@@ -80,7 +105,52 @@ export default function Overview({ metrics, history }: { metrics: Metrics | null
           <div className={`h-2 w-2 rounded-full ${metrics?.aof_enabled ? 'bg-accent' : 'bg-slate-600'}`} />
         </div>
       </div>
+
+      <NamespaceTable namespaces={namespaces} error={namespaceError} />
     </>
+  )
+}
+
+function NamespaceTable({ namespaces, error }: { namespaces: NamespaceStat[]; error: string }) {
+  const rankedNamespaces = [...namespaces].sort((left, right) => right.memory_bytes - left.memory_bytes)
+
+  return (
+    <section className="mt-5 overflow-hidden rounded-xl border border-line bg-panel">
+      <div className="flex flex-wrap items-end justify-between gap-3 border-b border-line px-5 py-4">
+        <div>
+          <div className="text-[13px] font-medium text-slate-200">Namespace usage</div>
+          <div className="mt-1 text-[11px] text-slate-600">Live key and estimated memory totals, ranked by memory</div>
+        </div>
+        <div className="font-mono text-[10px] text-slate-600">Key prefix before the first colon</div>
+      </div>
+      <div className="grid grid-cols-[minmax(120px,1fr)_minmax(150px,1.2fr)_100px_120px] gap-4 border-b border-line bg-white/[0.015] px-5 py-3 font-mono text-[10px] uppercase tracking-[0.12em] text-slate-600 max-md:grid-cols-[minmax(100px,1fr)_minmax(125px,1.2fr)_80px]">
+        <span>Namespace</span><span>QPS share</span><span>Keys</span><span className="max-md:hidden">Est. memory</span>
+      </div>
+      {error && <div className="border-b border-rose-900/40 bg-rose-950/20 px-5 py-3 text-xs text-rose-300">{error}</div>}
+      {rankedNamespaces.map((namespace) => {
+        const label = namespace.namespace || '(empty prefix)'
+        return (
+          <div key={`${namespace.namespace_hex}-${namespace.overflow}`} className="grid grid-cols-[minmax(120px,1fr)_minmax(150px,1.2fr)_100px_120px] items-center gap-4 border-b border-line/70 px-5 py-3.5 last:border-0 max-md:grid-cols-[minmax(100px,1fr)_minmax(125px,1.2fr)_80px]">
+            <div className="flex min-w-0 items-center gap-2">
+              <code className="truncate rounded bg-[#080c11] px-2 py-1 font-mono text-[11px] text-slate-200" title={`UTF-8 bytes: ${namespace.namespace_hex}`}>{label}</code>
+              {namespace.overflow && <span className="shrink-0 rounded border border-amber-300/20 bg-amber-300/10 px-1.5 py-0.5 font-mono text-[9px] text-amber-200">overflow</span>}
+            </div>
+            <div>
+              <div className="flex items-center justify-between gap-3 font-mono text-[10px] text-slate-400">
+                <span>{namespace.qps.toFixed(1)} ops/s</span>
+                <span>{namespace.qps_share.toFixed(1)}%</span>
+              </div>
+              <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-white/[0.06]">
+                <div className="h-full rounded-full bg-accent" style={{ width: `${Math.min(100, Math.max(0, namespace.qps_share))}%` }} />
+              </div>
+            </div>
+            <span className="font-mono text-[11px] text-slate-300">{namespace.keys.toLocaleString()}</span>
+            <span className="font-mono text-[11px] text-slate-400 max-md:hidden">{formatBytes(namespace.memory_bytes)}</span>
+          </div>
+        )
+      })}
+      {!error && rankedNamespaces.length === 0 && <div className="px-5 py-8 text-center text-xs text-slate-600">Namespace counters will appear when keyed commands run.</div>}
+    </section>
   )
 }
 

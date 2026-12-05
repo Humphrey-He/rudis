@@ -70,15 +70,23 @@ jobs:
         run: go test -count=1 -v ./...
       - name: Run real-client command compatibility matrix
         run: python tests/client_compat/run.py --binary target/release/rudis
+      - name: Run namespace and Slowlog Admin compatibility checks
+        run: python tests/namespace_admin_compat.py --binary target/release/rudis
 
   benchmark-smoke:
     name: benchmark-smoke
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.ref == 'feat/namespace-observability'
     needs: ci
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+      - name: Check out pull request base for namespace A/B
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: namespace-baseline
       - name: Install Go
         uses: actions/setup-go@v5
         with:
@@ -108,10 +116,32 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes redis-tools
+      - name: Install baseline frontend dependencies
+        if: github.event_name == 'pull_request'
+        working-directory: namespace-baseline/web
+        run: npm ci
+      - name: Build baseline admin UI
+        if: github.event_name == 'pull_request'
+        working-directory: namespace-baseline/web
+        run: npm run build
+      - name: Build baseline release binary
+        if: github.event_name == 'pull_request'
+        working-directory: namespace-baseline
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/rudis-namespace-baseline-target
+        run: cargo build --release --locked
       - name: Build release binary
         run: cargo build --release
       - name: Run cloud benchmark smoke tests
         run: python tests/admin_listener_benchmark.py
+      - name: Compare namespace accounting against pull request base
+        if: github.event_name == 'pull_request'
+        run: >-
+          python tests/namespace_benchmark.py
+          --baseline-bin "$RUNNER_TEMP/rudis-namespace-baseline-target/release/rudis"
+          --candidate-bin "$GITHUB_WORKSPACE/target/release/rudis"
+          --baseline-commit "${{ github.event.pull_request.base.sha }}"
+          --candidate-commit "${{ github.sha }}"
       - name: Download Go compatibility dependencies
         working-directory: tests/compat_goredis
         run: go mod download

@@ -1,4 +1,4 @@
-use crate::metrics::MetricsRegistry;
+use crate::metrics::{MetricsRegistry, NamespaceAccess};
 use crate::persistence::{AofRewriteStatus, AofWriterHandle};
 use crate::protocol::Frame;
 use crate::storage::{
@@ -36,7 +36,10 @@ struct ParsedXRead {
 
 impl Dispatcher {
     pub fn new(database: Arc<ShardedDb>) -> Self {
-        let metrics = Arc::new(MetricsRegistry::new(database.shard_count()));
+        let metrics = Arc::new(MetricsRegistry::with_namespace_metrics(
+            database.shard_count(),
+            Arc::clone(database.namespace_metrics()),
+        ));
         Self::with_metrics(database, metrics)
     }
 
@@ -50,7 +53,10 @@ impl Dispatcher {
     }
 
     pub fn with_aof(database: Arc<ShardedDb>, aof: AofWriterHandle) -> Self {
-        let metrics = Arc::new(MetricsRegistry::new(database.shard_count()));
+        let metrics = Arc::new(MetricsRegistry::with_namespace_metrics(
+            database.shard_count(),
+            Arc::clone(database.namespace_metrics()),
+        ));
         Self::with_aof_and_metrics(database, aof, metrics)
     }
 
@@ -76,11 +82,7 @@ impl Dispatcher {
     }
 
     pub fn execute_sync(&self, request: Frame) -> Frame {
-        self.execute_recorded(request)
-    }
-
-    fn execute_recorded(&self, request: Frame) -> Frame {
-        self.execute_recorded_with_client_addr(request, None)
+        self.dispatch(request)
     }
 
     fn execute_recorded_with_client_addr(
@@ -90,6 +92,7 @@ impl Dispatcher {
     ) -> Frame {
         let started = Instant::now();
         let command = request_command(&request).cloned();
+        self.record_namespace_access(&request);
         let response = self.dispatch(request);
         self.record_execution(
             command.as_deref(),
@@ -98,6 +101,89 @@ impl Dispatcher {
             client_addr,
         );
         response
+    }
+
+    fn record_namespace_access(&self, request: &Frame) {
+        let namespace_metrics = self.metrics.namespace_metrics();
+        let Some(arguments) = request_arguments(request) else {
+            return;
+        };
+        let Some(command) = arguments.first().and_then(frame_bytes) else {
+            return;
+        };
+        let access = if command.eq_ignore_ascii_case(b"GET")
+            || command.eq_ignore_ascii_case(b"MGET")
+            || command.eq_ignore_ascii_case(b"HGET")
+            || command.eq_ignore_ascii_case(b"HGETALL")
+            || command.eq_ignore_ascii_case(b"LRANGE")
+            || command.eq_ignore_ascii_case(b"SMEMBERS")
+            || command.eq_ignore_ascii_case(b"SISMEMBER")
+            || command.eq_ignore_ascii_case(b"EXISTS")
+            || command.eq_ignore_ascii_case(b"TTL")
+            || command.eq_ignore_ascii_case(b"PTTL")
+            || command.eq_ignore_ascii_case(b"TYPE")
+            || command.eq_ignore_ascii_case(b"XLEN")
+            || command.eq_ignore_ascii_case(b"XRANGE")
+        {
+            NamespaceAccess::Read
+        } else if command.eq_ignore_ascii_case(b"SET")
+            || command.eq_ignore_ascii_case(b"MSET")
+            || command.eq_ignore_ascii_case(b"DEL")
+            || command.eq_ignore_ascii_case(b"EXPIRE")
+            || command.eq_ignore_ascii_case(b"PEXPIRE")
+            || command.eq_ignore_ascii_case(b"EXPIREAT")
+            || command.eq_ignore_ascii_case(b"PEXPIREAT")
+            || command.eq_ignore_ascii_case(b"PERSIST")
+            || command.eq_ignore_ascii_case(b"INCR")
+            || command.eq_ignore_ascii_case(b"INCRBY")
+            || command.eq_ignore_ascii_case(b"DECR")
+            || command.eq_ignore_ascii_case(b"HSET")
+            || command.eq_ignore_ascii_case(b"HDEL")
+            || command.eq_ignore_ascii_case(b"LPUSH")
+            || command.eq_ignore_ascii_case(b"RPUSH")
+            || command.eq_ignore_ascii_case(b"LPOP")
+            || command.eq_ignore_ascii_case(b"RPOP")
+            || command.eq_ignore_ascii_case(b"SADD")
+            || command.eq_ignore_ascii_case(b"SREM")
+            || command.eq_ignore_ascii_case(b"XADD")
+        {
+            NamespaceAccess::Write
+        } else if command.eq_ignore_ascii_case(b"XREAD") {
+            let streams_index = arguments.iter().position(|argument| {
+                frame_bytes(argument).is_some_and(|bytes| bytes.eq_ignore_ascii_case(b"STREAMS"))
+            });
+            if let Some(streams_index) = streams_index {
+                let keys_start = streams_index.saturating_add(1);
+                let key_count = arguments.len().saturating_sub(keys_start) / 2;
+                for key in arguments.iter().skip(keys_start).take(key_count) {
+                    if let Some(key) = frame_bytes(key) {
+                        namespace_metrics.record_access(key.as_ref(), NamespaceAccess::Read);
+                    }
+                }
+            }
+            return;
+        } else {
+            return;
+        };
+
+        if command.eq_ignore_ascii_case(b"MGET")
+            || command.eq_ignore_ascii_case(b"DEL")
+            || command.eq_ignore_ascii_case(b"EXISTS")
+        {
+            for key in arguments.iter().skip(1) {
+                if let Some(key) = frame_bytes(key) {
+                    namespace_metrics.record_access(key.as_ref(), access);
+                }
+            }
+        } else if command.eq_ignore_ascii_case(b"MSET") {
+            for key in arguments.iter().skip(1).step_by(2) {
+                if let Some(key) = frame_bytes(key) {
+                    namespace_metrics.record_access(key.as_ref(), access);
+                }
+            }
+        } else if let Some(key) = arguments.get(1).and_then(frame_bytes) {
+            namespace_metrics.record_access(key.as_ref(), access);
+        }
     }
 
     fn record_execution(
@@ -1466,6 +1552,7 @@ impl Dispatcher {
         };
         let parsed = parse_xread(arguments).ok()?;
         parsed.block?;
+        self.record_namespace_access(request);
         let cursors = match self.resolve_xread_cursors(&parsed) {
             Ok(cursors) => cursors,
             Err(error_value) => {
@@ -1559,6 +1646,7 @@ impl Dispatcher {
         let command = request_command(&request).cloned();
         let _write_order = lock.await;
         let original = request.clone();
+        self.record_namespace_access(&original);
 
         if command
             .as_deref()
