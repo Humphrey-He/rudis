@@ -45,6 +45,96 @@ pub enum StorageError {
     InvalidStreamId,
     #[error("ERR The ID specified in XADD is equal or smaller than the target stream top item")]
     NonIncreasingStreamId,
+    #[error("ERR value is not a valid float")]
+    InvalidFloat,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum SetIfEqualError {
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    #[error(transparent)]
+    Expiration(#[from] ExpirationError),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SetIfEqualOutcome {
+    pub updated: bool,
+    pub expires_at_unix_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ZAddOptions {
+    pub nx: bool,
+    pub xx: bool,
+    pub gt: bool,
+    pub lt: bool,
+    pub ch: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OrderedScore(f64);
+
+impl PartialEq for OrderedScore {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for OrderedScore {}
+
+impl PartialOrd for OrderedScore {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrderedScore {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ZSetMember {
+    score: OrderedScore,
+    member: Bytes,
+}
+
+impl PartialEq for ZSetMember {
+    fn eq(&self, other: &Self) -> bool {
+        self.score == other.score && self.member == other.member
+    }
+}
+
+impl Eq for ZSetMember {}
+
+impl PartialOrd for ZSetMember {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ZSetMember {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.score
+            .cmp(&other.score)
+            .then_with(|| self.member.cmp(&other.member))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ZSetData {
+    scores: HashMap<Bytes, OrderedScore>,
+    by_score: BTreeSet<ZSetMember>,
+}
+
+impl ZSetData {
+    pub fn iter_by_score(&self) -> impl Iterator<Item = (&Bytes, f64)> + '_ {
+        self.by_score
+            .iter()
+            .map(|entry| (&entry.member, entry.score.0))
+    }
 }
 
 pub type IncrementError = StorageError;
@@ -138,6 +228,7 @@ pub enum DataValue {
     Hash(HashMap<Bytes, Bytes>),
     List(VecDeque<Bytes>),
     Set(HashSet<Bytes>),
+    ZSet(ZSetData),
     Stream(StreamData),
 }
 
@@ -148,6 +239,7 @@ impl DataValue {
             Self::Hash(_) => "hash",
             Self::List(_) => "list",
             Self::Set(_) => "set",
+            Self::ZSet(_) => "zset",
             Self::Stream(_) => "stream",
         }
     }
@@ -213,6 +305,16 @@ impl DataValue {
                     .saturating_add(size_of::<Bytes>())
                     .saturating_add(16)
             }),
+            Self::ZSet(zset) => zset
+                .by_score
+                .iter()
+                .fold(ENTRY_OVERHEAD_BYTES, |total, entry| {
+                    total
+                        .saturating_add(entry.member.len())
+                        .saturating_add(size_of::<Bytes>())
+                        .saturating_add(size_of::<f64>())
+                        .saturating_add(32)
+                }),
             Self::Stream(stream) => stream.entries.iter().fold(
                 ENTRY_OVERHEAD_BYTES.saturating_add(size_of::<StreamId>()),
                 |total, (_id, fields)| {
@@ -951,6 +1053,77 @@ impl ShardedDb {
         Ok(true)
     }
 
+    pub fn delete_if_equal(
+        &self,
+        key: &Bytes,
+        expected_value: &Bytes,
+    ) -> Result<bool, StorageError> {
+        let mut shard = self.write_shard_expiring(key);
+        let Some(entry) = shard.entries.get(key) else {
+            return Ok(false);
+        };
+        match &entry.value {
+            DataValue::String(value) if value == expected_value => {}
+            DataValue::String(_) => return Ok(false),
+            _ => return Err(StorageError::WrongType),
+        }
+
+        let removed = shard.remove_entry(key);
+        drop(shard);
+        drop(removed);
+        Ok(true)
+    }
+
+    pub fn set_if_equal(
+        &self,
+        key: Bytes,
+        value: Bytes,
+        expected_value: &Bytes,
+        expiration: Option<Duration>,
+    ) -> Result<SetIfEqualOutcome, SetIfEqualError> {
+        let mut retired_entries = Vec::new();
+        let mut shard = self.write_shard_expiring(&key);
+        let Some(entry) = shard.entries.get(&key) else {
+            return Ok(SetIfEqualOutcome::default());
+        };
+        match &entry.value {
+            DataValue::String(current) if current == expected_value => {}
+            DataValue::String(_) => return Ok(SetIfEqualOutcome::default()),
+            _ => return Err(StorageError::WrongType.into()),
+        }
+
+        let expires_at = expiration
+            .map(|duration| {
+                shard
+                    .now
+                    .checked_add(duration)
+                    .ok_or(ExpirationError::OutOfRange)
+            })
+            .transpose()?;
+        let expires_at_unix_ms = expiration
+            .map(|duration| {
+                unix_time_ms()
+                    .checked_add(duration_millis(duration)?)
+                    .ok_or(ExpirationError::OutOfRange)
+            })
+            .transpose()?;
+        let entry = Entry::new(
+            &key,
+            DataValue::String(value),
+            expires_at,
+            expires_at_unix_ms,
+            self.next_access(),
+        );
+        let expires_at_unix_ms = entry.expires_at_unix_ms;
+        shard.insert_entry(key, entry, &mut retired_entries);
+        drop(shard);
+        drop(retired_entries);
+        Ok(SetIfEqualOutcome {
+            updated: true,
+            expires_at_unix_ms,
+        })
+    }
+
     pub fn get(&self, key: &Bytes) -> Result<Option<Bytes>, StorageError> {
         let shard = &self.shards[self.shard_index(key.as_ref())];
 
@@ -1566,6 +1739,341 @@ impl ShardedDb {
         .map(|value| value.unwrap_or(false))
     }
 
+    pub fn zadd(
+        &self,
+        key: Bytes,
+        members: Vec<(f64, Bytes)>,
+        options: ZAddOptions,
+    ) -> Result<usize, StorageError> {
+        let normalized = members
+            .into_iter()
+            .map(|(score, member)| Ok((normalize_zset_score(score)?, member)))
+            .collect::<Result<Vec<_>, StorageError>>()?;
+        let mut retired_members = Vec::new();
+        let mut retired_keys = Vec::new();
+        let mut retired_entries = Vec::new();
+        let mut shard = self.write_shard_expiring(&key);
+
+        if let Some(entry) = shard.entries.get(&key) {
+            entry
+                .last_access
+                .store(self.next_access(), Ordering::Relaxed);
+            if !matches!(&entry.value, DataValue::ZSet(_)) {
+                return Err(StorageError::WrongType);
+            }
+        } else if options.xx {
+            return Ok(0);
+        }
+
+        let mut entry = match shard.remove_entry(&key) {
+            Some(RetiredEntry {
+                _key: removed_key,
+                _entry: entry,
+            }) => {
+                retired_keys.push(removed_key);
+                entry
+            }
+            None => Entry::new(
+                &key,
+                DataValue::ZSet(ZSetData::default()),
+                None,
+                None,
+                self.next_access(),
+            ),
+        };
+        let DataValue::ZSet(zset) = &mut entry.value else {
+            unreachable!("the entry type was checked before removal")
+        };
+        let mut added = 0;
+        let mut updated = 0;
+        for (score, member) in normalized {
+            if let Some(current_score) = zset.scores.get_mut(&member) {
+                if options.nx {
+                    continue;
+                }
+                let old_score = *current_score;
+                let improves = (options.gt && score > old_score)
+                    || (options.lt && score < old_score)
+                    || (!options.gt && !options.lt);
+                if improves && score != old_score {
+                    let old = zset
+                        .by_score
+                        .take(&ZSetMember {
+                            score: old_score,
+                            member: member.clone(),
+                        })
+                        .expect("the score index mirrors the member index");
+                    retired_members.push(old.member);
+                    *current_score = score;
+                    zset.by_score.insert(ZSetMember {
+                        score,
+                        member: member.clone(),
+                    });
+                    updated += 1;
+                }
+            } else if !options.xx {
+                zset.scores.insert(member.clone(), score);
+                zset.by_score.insert(ZSetMember {
+                    score,
+                    member: member.clone(),
+                });
+                added += 1;
+            }
+        }
+
+        let result = if options.ch { added + updated } else { added };
+        if zset.scores.is_empty() {
+            let removed_entry = RetiredEntry {
+                _key: key.clone(),
+                _entry: entry,
+            };
+            retired_entries.push(removed_entry);
+        } else {
+            entry
+                .last_access
+                .store(self.next_access(), Ordering::Relaxed);
+            entry.recalculate_bytes(&key);
+            shard.insert_entry(key, entry, &mut retired_entries);
+        }
+        drop(shard);
+        drop(retired_entries);
+        drop(retired_keys);
+        drop(retired_members);
+        Ok(result)
+    }
+
+    pub fn zrem(&self, key: &Bytes, members: &[Bytes]) -> Result<usize, StorageError> {
+        let mut retired_members = Vec::new();
+        let mut retired_keys = Vec::new();
+        let mut retired_entries = Vec::new();
+        let mut shard = self.write_shard_expiring(key);
+        let Some(existing) = shard.entries.get(key) else {
+            return Ok(0);
+        };
+        existing
+            .last_access
+            .store(self.next_access(), Ordering::Relaxed);
+        if !matches!(&existing.value, DataValue::ZSet(_)) {
+            return Err(StorageError::WrongType);
+        }
+
+        let RetiredEntry {
+            _key: removed_key,
+            _entry: mut entry,
+        } = shard
+            .remove_entry(key)
+            .expect("the checked sorted-set entry remains present");
+        let DataValue::ZSet(zset) = &mut entry.value else {
+            unreachable!("the entry type was checked before removal")
+        };
+        let mut removed = 0;
+        for member in members {
+            if let Some(score) = zset.scores.remove(member) {
+                if let Some(index_entry) = zset.by_score.take(&ZSetMember {
+                    score,
+                    member: member.clone(),
+                }) {
+                    retired_members.push(index_entry.member);
+                }
+                removed += 1;
+            }
+        }
+        if !zset.scores.is_empty() {
+            entry
+                .last_access
+                .store(self.next_access(), Ordering::Relaxed);
+            entry.recalculate_bytes(key);
+            retired_keys.push(removed_key);
+            shard.insert_entry(key.clone(), entry, &mut retired_entries);
+        } else {
+            retired_entries.push(RetiredEntry {
+                _key: removed_key,
+                _entry: entry,
+            });
+        }
+        drop(shard);
+        drop(retired_entries);
+        drop(retired_keys);
+        drop(retired_members);
+        Ok(removed)
+    }
+
+    pub fn zscore(&self, key: &Bytes, member: &Bytes) -> Result<Option<f64>, StorageError> {
+        self.read_live(key, |value| match value {
+            DataValue::ZSet(zset) => Ok(zset.scores.get(member).map(|score| score.0)),
+            _ => Err(StorageError::WrongType),
+        })
+        .map(Option::flatten)
+    }
+
+    pub fn zrank(&self, key: &Bytes, member: &Bytes) -> Result<Option<usize>, StorageError> {
+        self.read_live(key, |value| match value {
+            DataValue::ZSet(zset) => Ok(zset
+                .by_score
+                .iter()
+                .position(|entry| entry.member == *member)),
+            _ => Err(StorageError::WrongType),
+        })
+        .map(Option::flatten)
+    }
+
+    pub fn zrange(
+        &self,
+        key: &Bytes,
+        start: i64,
+        stop: i64,
+    ) -> Result<Vec<(Bytes, f64)>, StorageError> {
+        self.read_live(key, |value| match value {
+            DataValue::ZSet(zset) => {
+                let Some((start, stop)) = normalize_range(zset.by_score.len(), start, stop) else {
+                    return Ok(Vec::new());
+                };
+                Ok(zset
+                    .iter_by_score()
+                    .skip(start)
+                    .take(stop - start + 1)
+                    .map(|(member, score)| (member.clone(), score))
+                    .collect())
+            }
+            _ => Err(StorageError::WrongType),
+        })
+        .map(Option::unwrap_or_default)
+    }
+
+    pub fn zrange_by_score(
+        &self,
+        key: &Bytes,
+        minimum: Option<f64>,
+        maximum: Option<f64>,
+        limit: Option<(usize, usize)>,
+    ) -> Result<Vec<(Bytes, f64)>, StorageError> {
+        if minimum
+            .zip(maximum)
+            .is_some_and(|(minimum, maximum)| minimum > maximum)
+        {
+            return self
+                .read_live(key, |value| match value {
+                    DataValue::ZSet(_) => Ok(Vec::new()),
+                    _ => Err(StorageError::WrongType),
+                })
+                .map(Option::unwrap_or_default);
+        }
+        self.read_live(key, |value| match value {
+            DataValue::ZSet(zset) => {
+                let lower = minimum
+                    .map(normalize_zset_score)
+                    .transpose()?
+                    .map(|score| {
+                        Bound::Included(ZSetMember {
+                            score,
+                            member: Bytes::new(),
+                        })
+                    })
+                    .unwrap_or(Bound::Unbounded);
+                let offset = limit.map_or(0, |(offset, _)| offset);
+                let count = limit.map(|(_, count)| count).unwrap_or(usize::MAX);
+                if count == 0 {
+                    return Ok(Vec::new());
+                }
+                let upper = maximum.map(normalize_zset_score).transpose()?;
+                Ok(zset
+                    .by_score
+                    .range((lower, Bound::Unbounded))
+                    .filter(|entry| upper.is_none_or(|upper| entry.score <= upper))
+                    .skip(offset)
+                    .take(count)
+                    .map(|entry| (entry.member.clone(), entry.score.0))
+                    .collect())
+            }
+            _ => Err(StorageError::WrongType),
+        })
+        .map(Option::unwrap_or_default)
+    }
+
+    pub fn zrem_range_by_score(
+        &self,
+        key: &Bytes,
+        minimum: Option<f64>,
+        maximum: Option<f64>,
+    ) -> Result<usize, StorageError> {
+        let minimum = minimum.map(normalize_zset_score).transpose()?;
+        let maximum = maximum.map(normalize_zset_score).transpose()?;
+        if minimum
+            .zip(maximum)
+            .is_some_and(|(minimum, maximum)| minimum > maximum)
+        {
+            return self
+                .read_live(key, |value| match value {
+                    DataValue::ZSet(_) => Ok(0),
+                    _ => Err(StorageError::WrongType),
+                })
+                .map(|value| value.unwrap_or(0));
+        }
+        let mut retired_members = Vec::new();
+        let mut retired_keys = Vec::new();
+        let mut retired_entries = Vec::new();
+        let mut shard = self.write_shard_expiring(key);
+        let Some(existing) = shard.entries.get(key) else {
+            return Ok(0);
+        };
+        existing
+            .last_access
+            .store(self.next_access(), Ordering::Relaxed);
+        if !matches!(&existing.value, DataValue::ZSet(_)) {
+            return Err(StorageError::WrongType);
+        }
+
+        let RetiredEntry {
+            _key: removed_key,
+            _entry: mut entry,
+        } = shard
+            .remove_entry(key)
+            .expect("the checked sorted-set entry remains present");
+        let DataValue::ZSet(zset) = &mut entry.value else {
+            unreachable!("the entry type was checked before removal")
+        };
+        let members = zset
+            .iter_by_score()
+            .filter(|(_, score)| minimum.is_none_or(|minimum| *score >= minimum.0))
+            .take_while(|(_, score)| maximum.is_none_or(|maximum| *score <= maximum.0))
+            .map(|(member, _)| member.clone())
+            .collect::<Vec<_>>();
+        let removed = members.len();
+        for member in members {
+            if let Some(score) = zset.scores.remove(&member) {
+                if let Some(index_entry) = zset.by_score.take(&ZSetMember { score, member }) {
+                    retired_members.push(index_entry.member);
+                }
+            }
+        }
+        if !zset.scores.is_empty() {
+            entry
+                .last_access
+                .store(self.next_access(), Ordering::Relaxed);
+            entry.recalculate_bytes(key);
+            retired_keys.push(removed_key);
+            shard.insert_entry(key.clone(), entry, &mut retired_entries);
+        } else {
+            retired_entries.push(RetiredEntry {
+                _key: removed_key,
+                _entry: entry,
+            });
+        }
+        drop(shard);
+        drop(retired_entries);
+        drop(retired_keys);
+        drop(retired_members);
+        Ok(removed)
+    }
+
+    pub fn zcard(&self, key: &Bytes) -> Result<usize, StorageError> {
+        self.read_live(key, |value| match value {
+            DataValue::ZSet(zset) => Ok(zset.scores.len()),
+            _ => Err(StorageError::WrongType),
+        })
+        .map(Option::unwrap_or_default)
+    }
+
     pub fn stream_add(
         &self,
         key: &Bytes,
@@ -2126,6 +2634,13 @@ pub(crate) fn parse_integer(value: &[u8]) -> Result<i64, IncrementError> {
         .map_err(|_| IncrementError::NotInteger)
 }
 
+fn normalize_zset_score(score: f64) -> Result<OrderedScore, StorageError> {
+    if score.is_nan() {
+        return Err(StorageError::InvalidFloat);
+    }
+    Ok(OrderedScore(if score == 0.0 { 0.0 } else { score }))
+}
+
 fn duration_millis(duration: Duration) -> Result<u64, ExpirationError> {
     u64::try_from(duration.as_millis()).map_err(|_| ExpirationError::OutOfRange)
 }
@@ -2218,7 +2733,7 @@ fn stream_range_is_empty(start: StreamBound, end: StreamBound) -> bool {
 mod tests {
     use super::{
         unix_time_ms, DataValue, DbError, Entry, IncrementError, SetCondition, Shard, ShardedDb,
-        StorageError, StreamAddId, StreamBound, StreamId, StreamTrim,
+        StorageError, StreamAddId, StreamBound, StreamId, StreamTrim, ZAddOptions,
         MAX_EXPIRED_PER_SHARD_CLEANUP,
     };
     use bytes::Bytes;
@@ -3130,6 +3645,51 @@ mod tests {
             db.stream_add(&string, StreamAddId::Auto, Vec::new(), None),
             Err(StorageError::WrongType)
         );
+    }
+
+    #[test]
+    fn zset_counts_changed_pairs_and_preserves_ordered_indexes() {
+        let db = ShardedDb::new(4).unwrap();
+        let key = Bytes::from_static(b"ranked");
+        assert_eq!(
+            db.zadd(
+                key.clone(),
+                vec![
+                    (1.0, Bytes::from_static(b"b")),
+                    (2.0, Bytes::from_static(b"a")),
+                    (3.0, Bytes::from_static(b"b")),
+                ],
+                ZAddOptions {
+                    ch: true,
+                    ..ZAddOptions::default()
+                },
+            ),
+            Ok(3)
+        );
+        assert_eq!(
+            db.zrange(&key, 0, -1),
+            Ok(vec![
+                (Bytes::from_static(b"a"), 2.0),
+                (Bytes::from_static(b"b"), 3.0),
+            ])
+        );
+        assert_eq!(db.zrank(&key, &Bytes::from_static(b"b")), Ok(Some(1)));
+        assert_eq!(
+            db.zrange_by_score(&key, Some(3.0), Some(2.0), None),
+            Ok(vec![])
+        );
+        assert_eq!(
+            db.zadd(
+                Bytes::from_static(b"absent"),
+                vec![(1.0, Bytes::from_static(b"member"))],
+                ZAddOptions {
+                    xx: true,
+                    ..ZAddOptions::default()
+                },
+            ),
+            Ok(0)
+        );
+        assert!(db.key_snapshot(&Bytes::from_static(b"absent")).is_none());
     }
 
     #[tokio::test]

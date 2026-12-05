@@ -23,12 +23,14 @@ export type BuildInfo = Readonly<{
 
 export type KeySummary = {
   key: string
-  type: 'string' | 'hash' | 'list' | 'set'
+  type: 'string' | 'hash' | 'list' | 'set' | 'zset'
   ttl_ms: number
   size_bytes: number
 }
 
-export type KeyRecord = KeySummary & { value: string | Record<string, string> | string[] }
+export type KeyRecord = KeySummary & {
+  value: string | Record<string, string> | string[] | { member: string; member_hex: string; score: number }[]
+}
 
 export type SlowlogEntry = {
   id: number

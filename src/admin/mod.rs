@@ -276,12 +276,12 @@ async fn list_keys(
         return Err(ApiError::bad_request("pattern must not exceed 256 bytes"));
     }
     if type_filter.is_some_and(|value| {
-        !["string", "hash", "list", "set"]
+        !["string", "hash", "list", "set", "zset"]
             .iter()
             .any(|supported| value.eq_ignore_ascii_case(supported))
     }) {
         return Err(ApiError::bad_request(
-            "type must be string, hash, list, or set",
+            "type must be string, hash, list, set, or zset",
         ));
     }
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
@@ -349,6 +349,21 @@ fn key_record(key: String, snapshot: KeySnapshot) -> KeyRecord {
             members.sort();
             Value::Array(members.into_iter().map(Value::String).collect())
         }
+        DataValue::ZSet(values) => Value::Array(
+            values
+                .iter_by_score()
+                .map(|(member, score)| {
+                    let mut entry = Map::new();
+                    entry.insert(
+                        "member".to_owned(),
+                        Value::String(String::from_utf8_lossy(member).into_owned()),
+                    );
+                    entry.insert("member_hex".to_owned(), Value::String(hex_bytes(member)));
+                    entry.insert("score".to_owned(), serde_json::json!(score));
+                    Value::Object(entry)
+                })
+                .collect(),
+        ),
         DataValue::Stream(stream) => {
             let entries = stream
                 .entries
@@ -504,8 +519,11 @@ fn parse_data_value(value_type: &str, value: Value) -> Result<DataValue, ApiErro
         "stream" => Err(ApiError::unprocessable(
             "stream values are read-only in the admin key editor",
         )),
+        "zset" => Err(ApiError::unprocessable(
+            "zset values are read-only in the admin key editor",
+        )),
         _ => Err(ApiError::bad_request(
-            "type must be string, hash, list, or set; stream values are read-only",
+            "type must be string, hash, list, or set; stream and zset values are read-only",
         )),
     }
 }
@@ -567,6 +585,11 @@ fn admin_edit_commands(
             arguments.extend(members);
             commands.push(command_frame(arguments));
         }
+        DataValue::ZSet(_) => {
+            return Err(ApiError::unprocessable(
+                "zset values are read-only in the admin key editor",
+            ));
+        }
         DataValue::Stream(_) => {
             return Err(ApiError::unprocessable(
                 "stream values are read-only in the admin key editor",
@@ -583,6 +606,16 @@ fn admin_edit_commands(
         ]));
     }
     Ok(commands)
+}
+
+fn hex_bytes(value: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(value.len().saturating_mul(2));
+    for byte in value {
+        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+        encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    encoded
 }
 
 fn command_frame(arguments: Vec<Bytes>) -> Frame {

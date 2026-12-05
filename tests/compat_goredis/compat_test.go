@@ -156,6 +156,99 @@ func TestXAddApproxTrimAndRange(t *testing.T) {
 	}
 }
 
+func TestZSetCommandsAndSingleKeyCAS(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	zset := testKey("zset")
+	added, err := client.ZAdd(ctx, zset,
+		redis.Z{Score: 2, Member: "job-b"},
+		redis.Z{Score: 1, Member: "job-c"},
+		redis.Z{Score: 1, Member: "job-a"},
+	).Result()
+	if err != nil || added != 3 {
+		t.Fatalf("ZADD = (%d, %v), want (3, nil)", added, err)
+	}
+
+	rank, err := client.ZRank(ctx, zset, "job-a").Result()
+	if err != nil || rank != 0 {
+		t.Fatalf("ZRANK job-a = (%d, %v), want (0, nil)", rank, err)
+	}
+	score, err := client.ZScore(ctx, zset, "job-c").Result()
+	if err != nil || score != 1 {
+		t.Fatalf("ZSCORE job-c = (%g, %v), want (1, nil)", score, err)
+	}
+
+	entries, err := client.ZRangeWithScores(ctx, zset, 0, -1).Result()
+	if err != nil || len(entries) != 3 {
+		t.Fatalf("ZRANGE WITHSCORES = (%#v, %v), want three entries", entries, err)
+	}
+	if entries[0].Member != "job-a" || entries[1].Member != "job-c" || entries[2].Member != "job-b" {
+		t.Fatalf("ZRANGE order = %#v, want score then member-byte order", entries)
+	}
+
+	byScore, err := client.ZRangeByScoreWithScores(ctx, zset, &redis.ZRangeBy{
+		Min:    "-inf",
+		Max:    "+inf",
+		Offset: 1,
+		Count:  1,
+	}).Result()
+	if err != nil || len(byScore) != 1 || byScore[0].Member != "job-c" {
+		t.Fatalf("ZRANGEBYSCORE LIMIT = (%#v, %v), want job-c", byScore, err)
+	}
+
+	changed, err := client.Do(ctx, "ZADD", zset, "NX", "3", "job-b").Int64()
+	if err != nil || changed != 0 {
+		t.Fatalf("ZADD NX existing member = (%d, %v), want (0, nil)", changed, err)
+	}
+	changed, err = client.Do(ctx, "ZADD", zset, "XX", "GT", "CH", "4", "job-b").Int64()
+	if err != nil || changed != 1 {
+		t.Fatalf("ZADD XX GT higher score = (%d, %v), want (1, nil)", changed, err)
+	}
+	removed, err := client.ZRemRangeByScore(ctx, zset, "-inf", "1").Result()
+	if err != nil || removed != 2 {
+		t.Fatalf("ZREMRANGEBYSCORE = (%d, %v), want (2, nil)", removed, err)
+	}
+	cardinality, err := client.ZCard(ctx, zset).Result()
+	if err != nil || cardinality != 1 {
+		t.Fatalf("ZCARD = (%d, %v), want (1, nil)", cardinality, err)
+	}
+
+	wrongType := testKey("zset-wrongtype")
+	if err := client.Set(ctx, wrongType, "string", 0).Err(); err != nil {
+		t.Fatal("SET wrong-type key:", err)
+	}
+	if _, err := client.ZCard(ctx, wrongType).Result(); err == nil || !strings.Contains(err.Error(), "WRONGTYPE") {
+		t.Fatalf("ZCARD wrong type error = %v, want WRONGTYPE", err)
+	}
+
+	lock := testKey("cas-lock")
+	if err := client.Set(ctx, lock, "owner-a", time.Minute).Err(); err != nil {
+		t.Fatal("SET lock:", err)
+	}
+	updated, err := client.Do(ctx, "SETIFEQ", lock, "owner-b", "owner-a", "PX", 30_000).Int64()
+	if err != nil || updated != 1 {
+		t.Fatalf("SETIFEQ = (%d, %v), want (1, nil)", updated, err)
+	}
+	updated, err = client.Do(ctx, "SETIFEQ", lock, "owner-c", "owner-a").Int64()
+	if err != nil || updated != 0 {
+		t.Fatalf("SETIFEQ mismatch = (%d, %v), want (0, nil)", updated, err)
+	}
+	value, err := client.Get(ctx, lock).Result()
+	if err != nil || value != "owner-b" {
+		t.Fatalf("GET after SETIFEQ = (%q, %v), want owner-b", value, err)
+	}
+
+	deleted, err := client.Do(ctx, "DELIFEQ", lock, "owner-a").Int64()
+	if err != nil || deleted != 0 {
+		t.Fatalf("DELIFEQ mismatch = (%d, %v), want (0, nil)", deleted, err)
+	}
+	deleted, err = client.Do(ctx, "DELIFEQ", lock, "owner-b").Int64()
+	if err != nil || deleted != 1 {
+		t.Fatalf("DELIFEQ match = (%d, %v), want (1, nil)", deleted, err)
+	}
+}
+
 func TestConcurrentBlockingReadersWakeAndTimeout(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
