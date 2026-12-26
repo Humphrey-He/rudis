@@ -74,8 +74,8 @@ export function formatBytes(bytes: number): string {
   return `${value.toFixed(value >= 100 ? 0 : 1)} ${units[unit]}`
 }
 
-export function formatTtl(ttlMs: number): string {
-  if (ttlMs < 0) return 'Persistent'
+export function formatTtl(ttlMs: number, persistentLabel = 'Persistent'): string {
+  if (ttlMs < 0) return persistentLabel
   if (ttlMs < 1000) return `${ttlMs} ms`
   const seconds = Math.floor(ttlMs / 1000)
   if (seconds < 60) return `${seconds}s`
