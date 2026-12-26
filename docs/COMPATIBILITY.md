@@ -194,6 +194,20 @@ R1 资源边界固定为以下默认值。扩展命令最多接收 128 个参数
 
 `__ai__` 是 Rudis 保留系统键空间。普通 RESP2 命令和管理端 Key 编辑器不能读取、写入、删除或通过 `KEYS`/`SCAN` 暴露该空间，违规访问返回 `ERR reserved Rudis system key`。扩展命令只有显式声明 `SystemKey(index)` 才能接收经过校验的系统键。普通键和值仍可包含 `__ai__` 字节序列，只要它们不是键参数。
 
+## R2 Context 原语
+
+R2 将 Session Context 作为 Rudis 内置命令实现。R0 扩展注册器继续只接受只读扩展命令，Context 写入由 Rudis 自己负责 AOF 记录、重放和 Rewrite 快照。
+
+| 命令 | 支持的形式 | 返回值与语义 |
+| --- | --- | --- |
+| `AI.MSG.ADD` | `AI.MSG.ADD namespace_key message_id role content token_count importance ttl [evidence_ids] [metadata]`。`ttl` 是秒数，`0` 表示持久。AOF 记录也接受内部使用的 `PXAT unix_ms` | Array `[message_id, sequence, total_tokens]`。同一 `message_id` 搭配完全相同的字段会幂等返回原序号和总 token 数，字段冲突返回 `ERR message_id is already present with different content` |
+| `AI.MSG.WINDOW` | `AI.MSG.WINDOW namespace_key max_tokens recent` 或 `AI.MSG.WINDOW namespace_key max_tokens summary_recent` | Array `[messages, token_count, truncated, evidence_ids, summary_version]`。消息项为 `[message_id, sequence, role, content, token_count, importance_micros, evidence_ids, metadata]`。读取按 token 上限从新到旧选取，再按序号升序返回 |
+| `AI.SUMMARY.SET` | `AI.SUMMARY.SET namespace_key summary_id content token_count covered_ids version ttl`。`ttl` 规则与 `AI.MSG.ADD` 相同 | Integer `1` 表示应用，`0` 表示版本过旧而忽略。版本只允许递增，不能回退 |
+
+`namespace_key` 必须通过 R1 Namespace 校验。Context 编码使用 Rudis 私有稳定二进制格式，内部系统键为哈希后的 `__ai__:context:<hex>`，普通命令、`KEYS`、`SCAN` 和管理端 Key Browser 都不会暴露它。默认上限为消息内容 64 KiB、单会话编码 2 MiB、4096 条消息、单条消息或摘要 64 个 evidence ID、标识符 256 字节、metadata 64 KiB、窗口请求 1,000,000 token。超限返回 `ERR Rudis context value exceeds the configured resource limit`。
+
+Context 写入会保持已有 TTL，显式 TTL 会替换旧 TTL。AOF 将相对 TTL 规范化为 `PXAT`，Rewrite 使用内部 `AI.CONTEXT.RESTORE` 命令恢复编码值。`AI.CONTEXT.RESTORE` 只供 AOF 使用，要求 `__ai__` 系统键和已验证的 Context 编码。
+
 ## 明确不支持的边界（Non-Goals）
 
 1. **协议/拓扑**：RESP3、HELLO 协商、Redis Cluster/CLUSTER、Replication/REPLICAOF/SLAVEOF/PSYNC、Sentinel、自动故障切换、跨节点一致性或高可用。

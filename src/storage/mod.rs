@@ -48,6 +48,14 @@ pub enum StorageError {
     NonIncreasingStreamId,
     #[error("ERR value is not a valid float")]
     InvalidFloat,
+    #[error("ERR malformed Rudis context value")]
+    InvalidContext,
+    #[error("ERR Rudis context value exceeds the configured resource limit")]
+    ContextTooLarge,
+    #[error("ERR message_id is already present with different content")]
+    ContextDuplicateConflict,
+    #[error("ERR Rudis context token count would overflow")]
+    ContextTokenOverflow,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -1127,6 +1135,61 @@ impl ShardedDb {
             updated: true,
             expires_at_unix_ms,
         })
+    }
+
+    /// Atomically transforms a String value while preserving its expiration
+    /// when the caller does not provide a replacement TTL.
+    pub fn update_string<F, T>(
+        &self,
+        key: Bytes,
+        expiration: Option<Duration>,
+        update: F,
+    ) -> Result<T, SetIfEqualError>
+    where
+        F: FnOnce(Option<Bytes>) -> Result<(Option<Bytes>, T), StorageError>,
+    {
+        let mut retired_entries = Vec::new();
+        let mut shard = self.write_shard_expiring(&key);
+        let (current, previous_expiration, previous_expiration_unix_ms) =
+            match shard.entries.get(&key) {
+                None => (None, None, None),
+                Some(entry) => match &entry.value {
+                    DataValue::String(value) => (
+                        Some(value.clone()),
+                        entry.expires_at,
+                        entry.expires_at_unix_ms,
+                    ),
+                    _ => return Err(StorageError::WrongType.into()),
+                },
+            };
+        let (replacement, result) = update(current)?;
+        let Some(replacement) = replacement else {
+            return Ok(result);
+        };
+        let (expires_at, expires_at_unix_ms) = match expiration {
+            Some(duration) => {
+                let expires_at = shard
+                    .now
+                    .checked_add(duration)
+                    .ok_or(ExpirationError::OutOfRange)?;
+                let expires_at_unix_ms = unix_time_ms()
+                    .checked_add(duration_millis(duration)?)
+                    .ok_or(ExpirationError::OutOfRange)?;
+                (Some(expires_at), Some(expires_at_unix_ms))
+            }
+            None => (previous_expiration, previous_expiration_unix_ms),
+        };
+        let entry = Entry::new(
+            &key,
+            DataValue::String(replacement),
+            expires_at,
+            expires_at_unix_ms,
+            self.next_access(),
+        );
+        shard.insert_entry(key, entry, &mut retired_entries);
+        drop(shard);
+        drop(retired_entries);
+        Ok(result)
     }
 
     pub fn get(&self, key: &Bytes) -> Result<Option<Bytes>, StorageError> {

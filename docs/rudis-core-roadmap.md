@@ -48,10 +48,21 @@
 
 ## R2，协议和数据结构完善
 
-- 补齐已承诺命令的边界语义和错误文本
-- 评估 `XTRIM`、`XDEL` 等 Stream 原生命令
-- 评估 Hash、List、Set、ZSet 的扫描和批量操作
-- 统一大请求、单 key 大小、Pipeline 批次和阻塞读取的资源限制
+### 本轮交付
+
+- 内置 `AI.MSG.ADD`，提供有界消息追加、稳定序号、token 总数、evidence ID 和 metadata
+- 内置 `AI.MSG.WINDOW`，提供 `recent` 与 `summary_recent` 两种有界窗口读取策略
+- 内置 `AI.SUMMARY.SET`，以单调版本比较实现 Summary CAS 语义
+- 为 Context 增加稳定二进制编码、幂等消息判断、资源上限和 TTL 保留
+- 将 Context 写入接入 AOF 相对 TTL 规范化、重放和 Rewrite 快照恢复
+
+### 验收
+
+- 消息内容、会话编码、消息数量和窗口 token 都受显式上限约束
+- 同一 `message_id` 的重复请求幂等，字段冲突返回确定错误
+- Summary 版本不能回退，窗口结果包含截断标志、evidence ID 和 summary 版本
+- Namespace 错误、Context 编码错误和超限错误返回稳定 RESP2 Error
+- AI Context 命令、普通命令和系统键空间边界在云端 CI 中分别回归
 
 ## R3，持久化与恢复硬化
 
@@ -77,5 +88,6 @@
 
 1. 完成 R0 命令注册、Namespace 基线和 `/metrics` 契约。
 2. 通过云端 CI 验证编译、测试和管理端回归。
-3. 根据兼容矩阵选择 R2 的第一个原生命令。
-4. 进入 R3 的长 AOF 与恢复测量。
+3. 完成 R1 Namespace 与资源边界并通过云端 CI。
+4. 完成 R2 Context 原语、AOF 恢复和 Rewrite 验收。
+5. 进入 R3 的长 AOF 与恢复测量。

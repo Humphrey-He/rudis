@@ -1109,6 +1109,8 @@ R1 默认资源上限为 128 个扩展参数、单参数 512 KiB、单次扩展�
 - 增加 summary 版本比较和有限大小的 Session Window 读取。
 - 先支持 `recent` 和 `summary_recent` 两种策略，复杂重要性排序后置。
 
+当前实现将上述原语作为 Rudis 内置命令交付。`AI.MSG.ADD` 提供幂等消息追加和 TTL，`AI.MSG.WINDOW` 提供两种有界读取策略，`AI.SUMMARY.SET` 提供单调版本更新。Context 使用稳定二进制编码并受 Namespace 资源上限约束，AOF 将 TTL 规范化为绝对时间，Rewrite 使用内部恢复命令写回系统键。
+
 ### R3，Agent 原子原语
 
 - 复用现有单键 CAS 的原子写入路径，补充版本字段语义。

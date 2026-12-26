@@ -18,6 +18,20 @@ pub const DEFAULT_MAX_EXTENSION_ARGUMENT_BYTES: usize = 512 * 1024;
 pub const DEFAULT_MAX_EXTENSION_REQUEST_BYTES: usize = 1024 * 1024;
 /// Maximum payload size reserved for a future write extension.
 pub const DEFAULT_MAX_EXTENSION_WRITE_BYTES: usize = 1024 * 1024;
+/// Maximum message content size for the R2 Context primitives.
+pub const DEFAULT_MAX_MESSAGE_CONTENT_BYTES: usize = 64 * 1024;
+/// Maximum encoded context size for one session.
+pub const DEFAULT_MAX_SESSION_CONTEXT_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum number of messages retained in one session context.
+pub const DEFAULT_MAX_CONTEXT_MESSAGES: usize = 4_096;
+/// Maximum number of evidence identifiers on one message or summary.
+pub const DEFAULT_MAX_EVIDENCE_IDS: usize = 64;
+/// Maximum size of one Context identifier.
+pub const DEFAULT_MAX_CONTEXT_IDENTIFIER_BYTES: usize = 256;
+/// Maximum opaque metadata size on one Context message.
+pub const DEFAULT_MAX_CONTEXT_METADATA_BYTES: usize = 64 * 1024;
+/// Maximum token budget accepted by one Session Window read.
+pub const DEFAULT_MAX_CONTEXT_WINDOW_TOKENS: u64 = 1_000_000;
 
 /// Resource limits shared by Namespace validation and extension commands.
 ///
@@ -31,6 +45,13 @@ pub struct ResourceLimits {
     pub max_extension_argument_bytes: usize,
     pub max_extension_request_bytes: usize,
     pub max_extension_write_bytes: usize,
+    pub max_message_content_bytes: usize,
+    pub max_session_context_bytes: usize,
+    pub max_context_messages: usize,
+    pub max_evidence_ids: usize,
+    pub max_context_identifier_bytes: usize,
+    pub max_context_metadata_bytes: usize,
+    pub max_context_window_tokens: u64,
 }
 
 impl Default for ResourceLimits {
@@ -42,6 +63,13 @@ impl Default for ResourceLimits {
             max_extension_argument_bytes: DEFAULT_MAX_EXTENSION_ARGUMENT_BYTES,
             max_extension_request_bytes: DEFAULT_MAX_EXTENSION_REQUEST_BYTES,
             max_extension_write_bytes: DEFAULT_MAX_EXTENSION_WRITE_BYTES,
+            max_message_content_bytes: DEFAULT_MAX_MESSAGE_CONTENT_BYTES,
+            max_session_context_bytes: DEFAULT_MAX_SESSION_CONTEXT_BYTES,
+            max_context_messages: DEFAULT_MAX_CONTEXT_MESSAGES,
+            max_evidence_ids: DEFAULT_MAX_EVIDENCE_IDS,
+            max_context_identifier_bytes: DEFAULT_MAX_CONTEXT_IDENTIFIER_BYTES,
+            max_context_metadata_bytes: DEFAULT_MAX_CONTEXT_METADATA_BYTES,
+            max_context_window_tokens: DEFAULT_MAX_CONTEXT_WINDOW_TOKENS,
         }
     }
 }

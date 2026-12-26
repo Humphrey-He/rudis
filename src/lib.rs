@@ -3,6 +3,7 @@ use std::{future::Future, net::SocketAddr, pin::Pin};
 #[cfg(feature = "admin-ui")]
 pub mod admin;
 pub mod cmd;
+pub mod context;
 pub mod metrics;
 pub mod namespace;
 pub mod persistence;

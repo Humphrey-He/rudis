@@ -1,3 +1,8 @@
+use crate::context::{
+    append_message, context_internal_key, decode as decode_context, encode as encode_context,
+    parse_id_list, parse_importance, set_summary, ContextError, ContextMessage, ContextSummary,
+    SessionContext, SummaryOutcome,
+};
 use crate::metrics::MetricsRegistry;
 use crate::namespace::{classify_key_with_limits, is_system_key, ResourceLimits};
 use crate::persistence::{AofRewriteStatus, AofWriterHandle};
@@ -566,6 +571,46 @@ const BUILTIN_COMMAND_METADATA: &[CommandMeta] = &[
         timeout_ms: 0,
         cost_class: CostClass::High,
         key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "AI.MSG.ADD",
+        read_only: false,
+        atomic: true,
+        min_args: 7,
+        max_args: 10,
+        timeout_ms: 0,
+        cost_class: CostClass::Medium,
+        key_scope: CommandKeyScope::NamespaceKey(1),
+    },
+    CommandMeta {
+        name: "AI.MSG.WINDOW",
+        read_only: true,
+        atomic: false,
+        min_args: 3,
+        max_args: 3,
+        timeout_ms: 0,
+        cost_class: CostClass::High,
+        key_scope: CommandKeyScope::NamespaceKey(1),
+    },
+    CommandMeta {
+        name: "AI.SUMMARY.SET",
+        read_only: false,
+        atomic: true,
+        min_args: 7,
+        max_args: 8,
+        timeout_ms: 0,
+        cost_class: CostClass::Medium,
+        key_scope: CommandKeyScope::NamespaceKey(1),
+    },
+    CommandMeta {
+        name: "AI.CONTEXT.RESTORE",
+        read_only: false,
+        atomic: true,
+        min_args: 2,
+        max_args: 4,
+        timeout_ms: 0,
+        cost_class: CostClass::High,
+        key_scope: CommandKeyScope::SystemKey(1),
     },
 ];
 
@@ -1206,6 +1251,46 @@ impl Dispatcher {
         if command_bytes.eq_ignore_ascii_case(b"SCAN") {
             return self.scan(&arguments);
         }
+        if command_bytes.eq_ignore_ascii_case(b"AI.MSG.ADD") {
+            if let Err(response) = validate_key_scope(
+                CommandKeyScope::NamespaceKey(1),
+                &arguments,
+                self.resource_limits(),
+            ) {
+                return response;
+            }
+            return self.ai_msg_add(&arguments);
+        }
+        if command_bytes.eq_ignore_ascii_case(b"AI.MSG.WINDOW") {
+            if let Err(response) = validate_key_scope(
+                CommandKeyScope::NamespaceKey(1),
+                &arguments,
+                self.resource_limits(),
+            ) {
+                return response;
+            }
+            return self.ai_msg_window(&arguments);
+        }
+        if command_bytes.eq_ignore_ascii_case(b"AI.SUMMARY.SET") {
+            if let Err(response) = validate_key_scope(
+                CommandKeyScope::NamespaceKey(1),
+                &arguments,
+                self.resource_limits(),
+            ) {
+                return response;
+            }
+            return self.ai_summary_set(&arguments);
+        }
+        if command_bytes.eq_ignore_ascii_case(b"AI.CONTEXT.RESTORE") {
+            if let Err(response) = validate_key_scope(
+                CommandKeyScope::SystemKey(1),
+                &arguments,
+                self.resource_limits(),
+            ) {
+                return response;
+            }
+            return self.ai_context_restore(&arguments);
+        }
 
         if let Some(response) = self.registry.execute(command_bytes, &arguments) {
             return response;
@@ -1228,6 +1313,234 @@ impl Dispatcher {
             _ => return wrong_arity("info"),
         };
         bulk_string(Some(Bytes::from_static(payload)))
+    }
+
+    fn ai_msg_add(&self, arguments: &[Frame]) -> Frame {
+        if arguments.len() < 8 || arguments.len() > 11 {
+            return wrong_arity("ai.msg.add");
+        }
+        let Some(session_key) = arguments.get(1).and_then(frame_bytes) else {
+            return error("ERR invalid namespace key argument");
+        };
+        let Some(message_id) = arguments.get(2).and_then(frame_bytes).cloned() else {
+            return error("ERR invalid message_id");
+        };
+        let Some(role) = arguments.get(3).and_then(frame_bytes).cloned() else {
+            return error("ERR invalid role");
+        };
+        let Some(content) = arguments.get(4).and_then(frame_bytes).cloned() else {
+            return error("ERR invalid content");
+        };
+        let Some(token_bytes) = arguments.get(5).and_then(frame_bytes) else {
+            return error("ERR value is not an unsigned integer");
+        };
+        let token_count = match parse_nonnegative_integer(token_bytes) {
+            Ok(value) => value,
+            Err(()) => return error("ERR value is not an unsigned integer"),
+        };
+        let Some(importance_bytes) = arguments.get(6).and_then(frame_bytes) else {
+            return error("ERR invalid importance");
+        };
+        let importance_micros = match parse_importance(importance_bytes) {
+            Ok(value) => value,
+            Err(error_value) => return context_error_frame(error_value),
+        };
+        let (expiration, next_index) = match parse_context_expiration(arguments, 7) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        let evidence_ids = match arguments.get(next_index).and_then(frame_bytes) {
+            None => Vec::new(),
+            Some(value) => match parse_id_list(value, self.resource_limits()) {
+                Ok(value) => value,
+                Err(error_value) => return context_error_frame(error_value),
+            },
+        };
+        let metadata = match arguments.get(next_index + 1).and_then(frame_bytes) {
+            None => Bytes::new(),
+            Some(value) => Bytes::copy_from_slice(value),
+        };
+        if arguments.len() > next_index + 2 {
+            return error("ERR syntax error");
+        }
+        let limits = self.resource_limits();
+        let key = context_internal_key(session_key);
+        let response_message_id = message_id.clone();
+        let result = self.database.update_string(key, expiration, |current| {
+            let mut context = match current {
+                Some(value) => decode_context(&value, limits).map_err(context_storage_error)?,
+                None => SessionContext::default(),
+            };
+            let outcome = append_message(
+                &mut context,
+                message_id,
+                role,
+                content,
+                token_count,
+                importance_micros,
+                evidence_ids,
+                metadata,
+                limits,
+            )
+            .map_err(context_storage_error)?;
+            let replacement = if outcome.duplicate {
+                None
+            } else {
+                Some(encode_context(&context, limits).map_err(context_storage_error)?)
+            };
+            Ok((replacement, outcome))
+        });
+        match result {
+            Ok(outcome) => Frame::Array(Some(vec![
+                bulk(response_message_id),
+                Frame::Integer(i64::try_from(outcome.sequence).unwrap_or(i64::MAX)),
+                Frame::Integer(i64::try_from(outcome.total_tokens).unwrap_or(i64::MAX)),
+            ])),
+            Err(error_value) => context_storage_frame(error_value),
+        }
+    }
+
+    fn ai_msg_window(&self, arguments: &[Frame]) -> Frame {
+        let [_, session_key, max_tokens, strategy] = arguments else {
+            return wrong_arity("ai.msg.window");
+        };
+        let Some(session_key) = frame_bytes(session_key) else {
+            return error("ERR invalid namespace key argument");
+        };
+        let Some(max_tokens) = frame_bytes(max_tokens) else {
+            return error("ERR value is not an unsigned integer");
+        };
+        let max_tokens = match parse_nonnegative_integer(max_tokens) {
+            Ok(value) if value > 0 && value <= self.resource_limits().max_context_window_tokens => {
+                value
+            }
+            _ => return error("ERR max_tokens is outside the supported range"),
+        };
+        let Some(strategy) = frame_bytes(strategy) else {
+            return error("ERR unsupported context window strategy");
+        };
+        if !strategy.eq_ignore_ascii_case(b"recent")
+            && !strategy.eq_ignore_ascii_case(b"summary_recent")
+        {
+            return error("ERR unsupported context window strategy");
+        }
+        let key = context_internal_key(session_key);
+        let context = match self.database.get(&key) {
+            Ok(Some(value)) => match decode_context(&value, self.resource_limits()) {
+                Ok(value) => value,
+                Err(error_value) => return context_error_frame(error_value),
+            },
+            Ok(None) => SessionContext::default(),
+            Err(error_value) => return storage_error(error_value),
+        };
+        render_context_window(&context, max_tokens, strategy, self.resource_limits())
+    }
+
+    fn ai_summary_set(&self, arguments: &[Frame]) -> Frame {
+        if arguments.len() < 8 || arguments.len() > 9 {
+            return wrong_arity("ai.summary.set");
+        }
+        let Some(session_key) = arguments.get(1).and_then(frame_bytes) else {
+            return error("ERR invalid namespace key argument");
+        };
+        let Some(summary_id) = arguments.get(2).and_then(frame_bytes).cloned() else {
+            return error("ERR invalid summary_id");
+        };
+        let Some(content) = arguments.get(3).and_then(frame_bytes).cloned() else {
+            return error("ERR invalid summary content");
+        };
+        let Some(token_bytes) = arguments.get(4).and_then(frame_bytes) else {
+            return error("ERR value is not an unsigned integer");
+        };
+        let token_count = match parse_nonnegative_integer(token_bytes) {
+            Ok(value) => value,
+            Err(()) => return error("ERR value is not an unsigned integer"),
+        };
+        let Some(covered_bytes) = arguments.get(5).and_then(frame_bytes) else {
+            return error("ERR invalid covered_ids");
+        };
+        let covered_ids = match parse_id_list(covered_bytes, self.resource_limits()) {
+            Ok(value) => value,
+            Err(error_value) => return context_error_frame(error_value),
+        };
+        let Some(version_bytes) = arguments.get(6).and_then(frame_bytes) else {
+            return error("ERR value is not an unsigned integer");
+        };
+        let version = match parse_nonnegative_integer(version_bytes) {
+            Ok(value) => value,
+            Err(()) => return error("ERR value is not an unsigned integer"),
+        };
+        let (expiration, next_index) = match parse_context_expiration(arguments, 7) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        if arguments.len() != next_index {
+            return error("ERR syntax error");
+        }
+        let limits = self.resource_limits();
+        let key = context_internal_key(session_key);
+        let result = self.database.update_string(key, expiration, |current| {
+            let mut context = match current {
+                Some(value) => decode_context(&value, limits).map_err(context_storage_error)?,
+                None => SessionContext::default(),
+            };
+            let outcome = set_summary(
+                &mut context,
+                ContextSummary {
+                    summary_id,
+                    content,
+                    token_count,
+                    covered_ids,
+                    version,
+                },
+                limits,
+            )
+            .map_err(context_storage_error)?;
+            if outcome == SummaryOutcome::Stale {
+                return Ok((None, outcome));
+            }
+            Ok((
+                Some(encode_context(&context, limits).map_err(context_storage_error)?),
+                outcome,
+            ))
+        });
+        match result {
+            Ok(SummaryOutcome::Applied) => Frame::Integer(1),
+            Ok(SummaryOutcome::Stale) => Frame::Integer(0),
+            Err(error_value) => context_storage_frame(error_value),
+        }
+    }
+
+    fn ai_context_restore(&self, arguments: &[Frame]) -> Frame {
+        if arguments.len() != 3 && arguments.len() != 5 {
+            return wrong_arity("ai.context.restore");
+        }
+        let Some(key) = arguments.get(1).and_then(frame_bytes).cloned() else {
+            return error("ERR invalid system key argument");
+        };
+        let Some(value) = arguments.get(2).and_then(frame_bytes).cloned() else {
+            return error("ERR invalid context value");
+        };
+        if decode_context(&value, self.resource_limits()).is_err() {
+            return error("ERR malformed Rudis context value");
+        }
+        let expiration = if arguments.len() == 5 {
+            match parse_context_expiration(arguments, 3) {
+                Ok((expiration, next_index)) if next_index == 5 => expiration,
+                Ok(_) => return error("ERR syntax error"),
+                Err(response) => return response,
+            }
+        } else {
+            None
+        };
+        match self.database.set_value_with_ttl(
+            key,
+            crate::storage::DataValue::String(value),
+            expiration,
+        ) {
+            Ok(()) => simple_string(b"OK"),
+            Err(_) => error("ERR context TTL is out of range"),
+        }
     }
 
     fn select(&self, arguments: &[Frame]) -> Frame {
@@ -2594,6 +2907,34 @@ impl Dispatcher {
         if command.eq_ignore_ascii_case(b"ZADD") {
             return Some(request.clone());
         }
+        if command.eq_ignore_ascii_case(b"AI.MSG.ADD")
+            || command.eq_ignore_ascii_case(b"AI.SUMMARY.SET")
+        {
+            let session_key = frame_bytes(arguments.get(1)?)?;
+            let internal_key = context_internal_key(session_key);
+            if arguments
+                .get(7)
+                .and_then(frame_bytes)?
+                .eq_ignore_ascii_case(b"PXAT")
+            {
+                return Some(request.clone());
+            }
+            if arguments.get(7).and_then(frame_bytes)? != b"0" {
+                let Some(deadline) = self.database.expire_at_unix_ms(&internal_key) else {
+                    return Some(request.clone());
+                };
+                let mut canonical_arguments = arguments
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| *index != 7)
+                    .map(|(_, argument)| argument.clone())
+                    .collect::<Vec<_>>();
+                canonical_arguments.insert(7, bulk(Bytes::from_static(b"PXAT")));
+                canonical_arguments.insert(8, bulk(Bytes::from(deadline.to_string())));
+                return Some(Frame::Array(Some(canonical_arguments)));
+            }
+            return Some(request.clone());
+        }
         if command.eq_ignore_ascii_case(b"EXPIRE") || command.eq_ignore_ascii_case(b"PEXPIRE") {
             let key = frame_bytes(arguments.get(1)?)?.clone();
             return Some(match self.database.expire_at_unix_ms(&key) {
@@ -2641,6 +2982,178 @@ impl CommandExecutor for Dispatcher {
     }
 }
 
+fn parse_context_expiration(
+    arguments: &[Frame],
+    index: usize,
+) -> Result<(Option<Duration>, usize), Frame> {
+    let Some(value) = arguments.get(index).and_then(frame_bytes) else {
+        return Err(error("ERR invalid context TTL"));
+    };
+    if value.eq_ignore_ascii_case(b"PXAT") {
+        let Some(deadline) = arguments.get(index + 1).and_then(frame_bytes) else {
+            return Err(error("ERR invalid context TTL"));
+        };
+        let Ok(deadline) = parse_nonnegative_integer(deadline) else {
+            return Err(error("ERR invalid context TTL"));
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(u64::MAX);
+        if deadline <= now {
+            return Err(error("ERR invalid context TTL"));
+        }
+        return Ok((
+            Some(Duration::from_millis(deadline.saturating_sub(now))),
+            index + 2,
+        ));
+    }
+    let Ok(seconds) = parse_nonnegative_integer(value) else {
+        return Err(error("ERR invalid context TTL"));
+    };
+    if seconds == 0 {
+        return Ok((None, index + 1));
+    }
+    Ok((Some(Duration::from_secs(seconds)), index + 1))
+}
+
+fn render_context_window(
+    context: &SessionContext,
+    max_tokens: u64,
+    strategy: &Bytes,
+    _limits: ResourceLimits,
+) -> Frame {
+    let summary_recent = strategy.eq_ignore_ascii_case(b"summary_recent");
+    let mut token_count = 0u64;
+    let mut truncated = false;
+    let mut messages = Vec::new();
+    let mut evidence_ids = Vec::<Bytes>::new();
+    let summary_version = context
+        .summary
+        .as_ref()
+        .map_or(0, |summary| summary.version);
+
+    if summary_recent {
+        if let Some(summary) = &context.summary {
+            if summary.token_count <= max_tokens {
+                token_count = token_count.saturating_add(summary.token_count);
+                messages.push(context_summary_frame(summary));
+                extend_unique(&mut evidence_ids, &summary.covered_ids);
+            } else {
+                truncated = true;
+            }
+        }
+    }
+
+    let mut selected = Vec::new();
+    let mut selected_tokens = token_count;
+    for message in context.messages.iter().rev() {
+        if summary_recent
+            && context.summary.as_ref().is_some_and(|summary| {
+                summary
+                    .covered_ids
+                    .iter()
+                    .any(|covered| covered == &message.message_id)
+            })
+        {
+            continue;
+        }
+        if selected_tokens.saturating_add(message.token_count) > max_tokens {
+            truncated = true;
+            continue;
+        }
+        selected_tokens = selected_tokens.saturating_add(message.token_count);
+        selected.push(message);
+    }
+    let eligible_message_count = context
+        .messages
+        .iter()
+        .filter(|message| {
+            !summary_recent
+                || !context.summary.as_ref().is_some_and(|summary| {
+                    summary
+                        .covered_ids
+                        .iter()
+                        .any(|covered| covered == &message.message_id)
+                })
+        })
+        .count();
+    if selected.len() < eligible_message_count {
+        truncated = true;
+    }
+    selected.reverse();
+    for message in selected {
+        token_count = token_count.saturating_add(message.token_count);
+        extend_unique(&mut evidence_ids, &message.evidence_ids);
+        messages.push(context_message_frame(message));
+    }
+    Frame::Array(Some(vec![
+        Frame::Array(Some(messages)),
+        Frame::Integer(i64::try_from(token_count).unwrap_or(i64::MAX)),
+        Frame::Integer(if truncated { 1 } else { 0 }),
+        Frame::Array(Some(evidence_ids.into_iter().map(bulk).collect())),
+        Frame::Integer(i64::try_from(summary_version).unwrap_or(i64::MAX)),
+    ]))
+}
+
+fn context_message_frame(message: &ContextMessage) -> Frame {
+    Frame::Array(Some(vec![
+        bulk(message.message_id.clone()),
+        Frame::Integer(i64::try_from(message.sequence).unwrap_or(i64::MAX)),
+        bulk(message.role.clone()),
+        bulk(message.content.clone()),
+        Frame::Integer(i64::try_from(message.token_count).unwrap_or(i64::MAX)),
+        Frame::Integer(i64::from(message.importance_micros)),
+        Frame::Array(Some(
+            message.evidence_ids.iter().cloned().map(bulk).collect(),
+        )),
+        bulk(message.metadata.clone()),
+    ]))
+}
+
+fn context_summary_frame(summary: &ContextSummary) -> Frame {
+    Frame::Array(Some(vec![
+        bulk(summary.summary_id.clone()),
+        Frame::Integer(0),
+        bulk(Bytes::from_static(b"summary")),
+        bulk(summary.content.clone()),
+        Frame::Integer(i64::try_from(summary.token_count).unwrap_or(i64::MAX)),
+        Frame::Integer(1_000_000),
+        Frame::Array(Some(
+            summary.covered_ids.iter().cloned().map(bulk).collect(),
+        )),
+        bulk(Bytes::new()),
+    ]))
+}
+
+fn extend_unique(target: &mut Vec<Bytes>, values: &[Bytes]) {
+    for value in values {
+        if !target.iter().any(|existing| existing == value) {
+            target.push(value.clone());
+        }
+    }
+}
+
+fn context_storage_error(error_value: ContextError) -> StorageError {
+    match error_value {
+        ContextError::Malformed => StorageError::InvalidContext,
+        ContextError::TooLarge => StorageError::ContextTooLarge,
+        ContextError::DuplicateConflict => StorageError::ContextDuplicateConflict,
+        ContextError::TokenOverflow => StorageError::ContextTokenOverflow,
+    }
+}
+
+fn context_error_frame(error_value: ContextError) -> Frame {
+    context_storage_frame(SetIfEqualError::Storage(context_storage_error(error_value)))
+}
+
+fn context_storage_frame(error_value: SetIfEqualError) -> Frame {
+    match error_value {
+        SetIfEqualError::Storage(error_value) => storage_error(error_value),
+        SetIfEqualError::Expiration(_) => error("ERR context TTL is out of range"),
+    }
+}
+
 fn frame_bytes(frame: &Frame) -> Option<&Bytes> {
     match frame {
         Frame::BulkString(Some(bytes)) | Frame::SimpleString(bytes) => Some(bytes),
@@ -2675,6 +3188,15 @@ fn rewrite_keys(request: &Frame) -> Vec<Bytes> {
             .step_by(2)
             .filter_map(|argument| frame_bytes(argument).cloned())
             .collect();
+    }
+    if command.eq_ignore_ascii_case(b"AI.MSG.ADD")
+        || command.eq_ignore_ascii_case(b"AI.SUMMARY.SET")
+    {
+        return arguments
+            .get(1)
+            .and_then(frame_bytes)
+            .map(|key| vec![context_internal_key(key)])
+            .unwrap_or_default();
     }
     if is_write_command(request) && !command.eq_ignore_ascii_case(b"BGREWRITEAOF") {
         return arguments
@@ -2958,6 +3480,9 @@ fn is_write_command(request: &Frame) -> bool {
         b"ZREM",
         b"ZREMRANGEBYSCORE",
         b"XADD",
+        b"AI.MSG.ADD",
+        b"AI.SUMMARY.SET",
+        b"AI.CONTEXT.RESTORE",
         b"BGREWRITEAOF",
     ]
     .iter()
@@ -3001,6 +3526,15 @@ fn is_successful_mutation(request: &Frame, response: &Frame) -> bool {
     }
     if command.eq_ignore_ascii_case(b"XADD") {
         return matches!(response, Frame::BulkString(Some(_)));
+    }
+    if command.eq_ignore_ascii_case(b"AI.MSG.ADD") {
+        return matches!(response, Frame::Array(Some(values)) if values.len() == 3);
+    }
+    if command.eq_ignore_ascii_case(b"AI.SUMMARY.SET") {
+        return matches!(response, Frame::Integer(1));
+    }
+    if command.eq_ignore_ascii_case(b"AI.CONTEXT.RESTORE") {
+        return matches!(response, Frame::SimpleString(value) if value.as_ref() == b"OK");
     }
     if command.eq_ignore_ascii_case(b"LPOP") || command.eq_ignore_ascii_case(b"RPOP") {
         return matches!(response, Frame::BulkString(Some(_)));
@@ -3106,6 +3640,10 @@ fn storage_error(error_value: StorageError) -> Frame {
         value @ (StorageError::InvalidStreamId | StorageError::NonIncreasingStreamId) => {
             error(&value.to_string())
         }
+        value @ (StorageError::InvalidContext
+        | StorageError::ContextTooLarge
+        | StorageError::ContextDuplicateConflict
+        | StorageError::ContextTokenOverflow) => error(&value.to_string()),
     }
 }
 
@@ -3896,6 +4434,113 @@ mod tests {
         tokio::fs::remove_file(path)
             .await
             .expect("remove AOF test file");
+    }
+
+    #[test]
+    fn r2_context_commands_are_idempotent_bounded_and_monotonic() {
+        let dispatcher = dispatcher();
+        let key = b"ai:t:a:g:r:s:messages:v1";
+        let add = command(&[
+            b"AI.MSG.ADD",
+            key,
+            b"m1",
+            b"user",
+            b"hello",
+            b"2",
+            b"0.5",
+            b"0",
+            b"e1,e2",
+            b"{}",
+        ]);
+        let expected_add = Frame::Array(Some(vec![
+            bulk_frame(b"m1"),
+            Frame::Integer(1),
+            Frame::Integer(2),
+        ]));
+        assert_eq!(dispatcher.execute_sync(add.clone()), expected_add);
+        assert_eq!(dispatcher.execute_sync(add), expected_add);
+
+        let conflict = command(&[
+            b"AI.MSG.ADD",
+            key,
+            b"m1",
+            b"user",
+            b"changed",
+            b"2",
+            b"0.5",
+            b"0",
+        ]);
+        assert_eq!(
+            dispatcher.execute_sync(conflict),
+            Frame::Error(Bytes::from_static(
+                b"ERR message_id is already present with different content",
+            ))
+        );
+
+        let window = dispatcher.execute_sync(command(&[b"AI.MSG.WINDOW", key, b"10", b"recent"]));
+        let Frame::Array(Some(window_values)) = window else {
+            panic!("expected context window response");
+        };
+        assert_eq!(window_values[1], Frame::Integer(2));
+        assert_eq!(window_values[2], Frame::Integer(0));
+        assert_eq!(window_values[4], Frame::Integer(0));
+
+        assert_eq!(
+            dispatcher.execute_sync(command(&[
+                b"AI.SUMMARY.SET",
+                key,
+                b"sum-2",
+                b"short summary",
+                b"1",
+                b"m1",
+                b"2",
+                b"0",
+            ])),
+            Frame::Integer(1)
+        );
+        assert_eq!(
+            dispatcher.execute_sync(command(&[
+                b"AI.SUMMARY.SET",
+                key,
+                b"sum-1",
+                b"older summary",
+                b"1",
+                b"m1",
+                b"1",
+                b"0",
+            ])),
+            Frame::Integer(0)
+        );
+        let summary_window =
+            dispatcher.execute_sync(command(&[b"AI.MSG.WINDOW", key, b"10", b"summary_recent"]));
+        let Frame::Array(Some(summary_values)) = summary_window else {
+            panic!("expected summary context window response");
+        };
+        assert_eq!(summary_values[4], Frame::Integer(2));
+        assert_eq!(summary_values[2], Frame::Integer(0));
+    }
+
+    #[test]
+    fn r2_context_writes_use_absolute_ttl_records_for_aof() {
+        let dispatcher = dispatcher();
+        let request = command(&[
+            b"AI.MSG.ADD",
+            b"ai:t:a:g:r:s:messages:v1",
+            b"m1",
+            b"user",
+            b"hello",
+            b"1",
+            b"0",
+            b"5",
+        ]);
+        let response = dispatcher.execute_sync(request.clone());
+        let Some(Frame::Array(Some(record))) = dispatcher.persistence_record(&request, &response)
+        else {
+            panic!("expected canonical AOF record");
+        };
+        assert_eq!(record[0], bulk_frame(b"AI.MSG.ADD"));
+        assert_eq!(record[7], bulk_frame(b"PXAT"));
+        assert!(matches!(&record[8], Frame::BulkString(Some(_))));
     }
 
     fn bulk_frame(value: &[u8]) -> Frame {
