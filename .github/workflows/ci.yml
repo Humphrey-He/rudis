@@ -61,8 +61,8 @@ jobs:
           cargo clippy --all-targets -- -D warnings > clippy-output.log 2>&1
           status=$?
           if [ "$status" -ne 0 ]; then
-            grep -E '^(error:|warning:| *-->)' clippy-output.log | head -n 30 | while IFS= read -r line; do
-              echo "::error title=Clippy::$line"
+            head -n 120 clippy-output.log | while IFS= read -r line; do
+              printf '::error title=Clippy::%s\n' "$line"
             done
             exit "$status"
           fi
