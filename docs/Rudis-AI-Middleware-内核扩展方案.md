@@ -2,7 +2,7 @@
 
 - 版本：V0.2
 - 日期：2026-12-26
-- 当前代码基线参考：`f315fdd`
+- 当前代码基线参考：主分支最新提交
 - 范围：只讨论 Rudis 自身的内核、协议、数据结构和 AI 中间件能力
 - 目标：将 Rudis 从通用内存 KV 服务扩展为面向 AI Agent 的 Context Runtime
 
@@ -21,20 +21,21 @@
 | `BGREWRITEAOF`、并发写入合并和恢复回放 | 已交付 |
 | 单键 `DELIFEQ` / `SETIFEQ` | 已交付，当前语义是字符串 expected-value 比较 |
 | Admin JSON 指标、Key Browser、Console、Slowlog | 已交付 |
-| Prometheus `/metrics` 源码端点 | 已加入当前工作树，等待云端门禁验证 |
+| Prometheus `/metrics` 源码端点 | 已交付并通过云端门禁 |
+| 命令元数据、扩展命令注册和 Namespace 校验 | 已交付并通过云端门禁 |
+| R2 Context 原语、资源上限和 AOF Rewrite 恢复 | 已交付并通过云端门禁 |
 
 ### 0.2 设计中但尚未实现的能力
 
 | 能力 | 当前状态 |
 |---|---|
-| RESP3、流式响应和命令元数据 | 未实现 |
-| Namespace 解析、隔离和配额 | 未实现 |
-| `AI.MSG.*`、`AI.MEMORY.*`、`AI.SUMMARY.*`、`AI.CONTEXT.*` | 未实现 |
+| RESP3 和流式响应 | 未实现 |
+| `AI.MEMORY.*`、未纳入 R2 的 `AI.SUMMARY.*` / `AI.CONTEXT.*` 命令 | 未实现 |
 | `AiValue`、Message、Memory、Summary、Cache、RunState 等专用类型 | 未实现 |
 | Lease、fencing token、Idempotency、Run State、Token Bucket | 未实现 |
 | AI 事件、Cost、SLS、Eval 信号和窗口聚合 | 未实现 |
 | AUTH、ACL、TLS 和 Namespace ACL | 未实现 |
-| AI 扩展命令的 AOF 重放和 Rewrite 语义 | 未实现 |
+| 通用 AI 扩展命令的 AOF 重放和 Rewrite 语义 | 未实现，R2 Context 内置命令已支持 |
 | 复制、迁移、故障切换和多节点租约 | 未实现 |
 
 ### 0.3 现状修订原则
