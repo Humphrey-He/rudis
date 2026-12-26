@@ -24,6 +24,7 @@ use tokio::{net::TcpListener, sync::watch};
 use crate::{
     cmd::Dispatcher,
     metrics::{MetricsRegistry, ShardSnapshot},
+    namespace::is_system_key,
     protocol::Frame,
     storage::{DataValue, KeyScanPage, KeySnapshot, ShardedDb},
     CommandExecutor,
@@ -512,6 +513,7 @@ async fn get_key(
     State(state): State<AdminState>,
     Path(key): Path<String>,
 ) -> Result<Json<KeyRecord>, ApiError> {
+    reject_reserved_key(&key)?;
     let snapshot = state
         .database
         .key_snapshot(&Bytes::from(key.clone()))
@@ -532,6 +534,7 @@ async fn put_key(
     Path(key): Path<String>,
     Json(edit): Json<KeyEditRequest>,
 ) -> Result<Json<KeyRecord>, ApiError> {
+    reject_reserved_key(&key)?;
     let value = parse_data_value(&edit.value_type, edit.value)?;
     let ttl = match edit.ttl_ms {
         None | Some(-1) => None,
@@ -642,6 +645,7 @@ async fn delete_key(
     State(state): State<AdminState>,
     Path(key): Path<String>,
 ) -> Result<Json<DeleteResponse>, ApiError> {
+    reject_reserved_key(&key)?;
     let deleted = if state.aof_enabled {
         let response = execute_admin_commands(
             &state.dispatcher,
@@ -657,6 +661,13 @@ async fn delete_key(
         state.database.delete_key(&Bytes::from(key))
     };
     Ok(Json(DeleteResponse { deleted }))
+}
+
+fn reject_reserved_key(key: &str) -> Result<(), ApiError> {
+    if is_system_key(key.as_bytes()) {
+        return Err(ApiError::bad_request("reserved Rudis system key"));
+    }
+    Ok(())
 }
 
 fn admin_edit_commands(

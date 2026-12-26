@@ -1,3 +1,4 @@
+use crate::namespace::is_system_key;
 use ahash::RandomState;
 use bytes::Bytes;
 use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -824,7 +825,8 @@ impl ShardedDb {
                     .entries
                     .iter()
                     .filter(|(key, entry)| {
-                        entry.expires_at.is_none_or(|deadline| deadline > now)
+                        !is_system_key(key.as_ref())
+                            && entry.expires_at.is_none_or(|deadline| deadline > now)
                             && glob_matches(pattern, key.as_ref())
                     })
                     .map(|(key, _)| key.clone()),
@@ -865,6 +867,9 @@ impl ShardedDb {
                 visited = visited.saturating_add(1);
                 scanned = scanned.saturating_add(1);
                 if entry.expires_at.is_some_and(|expires_at| expires_at <= now) {
+                    continue;
+                }
+                if is_system_key(key.as_ref()) {
                     continue;
                 }
                 if pattern.is_some_and(|pattern| !glob_matches(pattern, key.as_ref())) {
@@ -2778,6 +2783,16 @@ mod tests {
             SetCondition::Always,
         )
         .unwrap();
+        db.set_with_condition(
+            Bytes::from_static(b"__ai__:internal"),
+            Bytes::from_static(b"hidden"),
+            None,
+            SetCondition::Always,
+        )
+        .unwrap();
+
+        assert!(db.keys(b"__ai__*").is_empty());
+        assert!(db.scan_keys(0, Some(b"__ai__*"), None, 10).keys.is_empty());
 
         let first = db.scan_keys(0, Some(b"user:*"), None, 1);
         assert_eq!(first.keys.len(), 1);

@@ -1100,6 +1100,8 @@ Rudis 只有在这些能力都由同一个低延迟内核统一管理时，才�
 - 约束 AI 扩展命令的 Key 长度、字段数量和单次写入大小。
 - 保留普通 Redis 命令当前的 Key 语义，避免无条件改变已有客户端行为。
 
+R1 默认资源上限为 128 个扩展参数、单参数 512 KiB、单次扩展请求 1 MiB、未来写扩展单次载荷 1 MiB。`__ai__` 作为 Rudis 系统键前缀，只允许显式声明 `SystemKey(index)` 的扩展命令使用；普通命令、`KEYS`、`SCAN` 和管理端 Key 编辑器都会拒绝或隐藏该空间。
+
 ### R2，Context 原语
 
 - 先实现 bounded message append/read。

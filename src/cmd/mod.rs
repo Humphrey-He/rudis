@@ -1,4 +1,5 @@
 use crate::metrics::MetricsRegistry;
+use crate::namespace::{classify_key_with_limits, is_system_key, ResourceLimits};
 use crate::persistence::{AofRewriteStatus, AofWriterHandle};
 use crate::protocol::Frame;
 use crate::storage::{
@@ -605,17 +606,27 @@ impl std::error::Error for CommandRegistryError {}
 
 pub struct CommandRegistry {
     extensions: RwLock<HashMap<Vec<u8>, Arc<dyn ExtensionCommand>>>,
+    limits: ResourceLimits,
 }
 
 impl Default for CommandRegistry {
     fn default() -> Self {
-        Self {
-            extensions: RwLock::new(HashMap::new()),
-        }
+        Self::with_limits(ResourceLimits::default())
     }
 }
 
 impl CommandRegistry {
+    pub fn with_limits(limits: ResourceLimits) -> Self {
+        Self {
+            extensions: RwLock::new(HashMap::new()),
+            limits,
+        }
+    }
+
+    pub const fn resource_limits(&self) -> ResourceLimits {
+        self.limits
+    }
+
     pub fn register(&self, command: Arc<dyn ExtensionCommand>) -> Result<(), CommandRegistryError> {
         let metadata = command.metadata();
         let name =
@@ -662,7 +673,7 @@ impl CommandRegistry {
                 metadata.name.to_ascii_lowercase()
             )));
         }
-        if let Err(response) = validate_key_scope(metadata.key_scope, arguments) {
+        if let Err(response) = validate_extension_request(metadata, arguments, self.limits) {
             return Some(response);
         }
         Some(extension.execute(arguments))
@@ -696,13 +707,140 @@ fn normalize_command_bytes(command: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
+fn validate_builtin_reserved_keys(command: &[u8], arguments: &[Frame]) -> Result<(), Frame> {
+    let mut check = |index: usize| -> Result<(), Frame> {
+        let Some(key) = arguments.get(index).and_then(frame_bytes) else {
+            return Ok(());
+        };
+        if is_system_key(key) {
+            return Err(error("ERR reserved Rudis system key"));
+        }
+        Ok(())
+    };
+
+    if matches_ignore_ascii_case(
+        command,
+        &[
+            b"GET",
+            b"SET",
+            b"DELIFEQ",
+            b"SETIFEQ",
+            b"HSET",
+            b"HGET",
+            b"HDEL",
+            b"HGETALL",
+            b"LPUSH",
+            b"RPUSH",
+            b"LPOP",
+            b"RPOP",
+            b"LRANGE",
+            b"SADD",
+            b"SREM",
+            b"SMEMBERS",
+            b"SISMEMBER",
+            b"ZADD",
+            b"ZREM",
+            b"ZSCORE",
+            b"ZRANK",
+            b"ZRANGE",
+            b"ZRANGEBYSCORE",
+            b"ZREMRANGEBYSCORE",
+            b"ZCARD",
+            b"XADD",
+            b"XLEN",
+            b"XRANGE",
+            b"EXPIRE",
+            b"PEXPIREAT",
+            b"TTL",
+            b"PTTL",
+            b"INCR",
+            b"DECR",
+            b"INCRBY",
+            b"TYPE",
+            b"PEXPIRE",
+            b"PERSIST",
+        ],
+    ) {
+        check(1)?;
+    } else if command.eq_ignore_ascii_case(b"MGET")
+        || command.eq_ignore_ascii_case(b"DEL")
+        || command.eq_ignore_ascii_case(b"EXISTS")
+    {
+        for index in 1..arguments.len() {
+            check(index)?;
+        }
+    } else if command.eq_ignore_ascii_case(b"MSET") {
+        for index in (1..arguments.len()).step_by(2) {
+            check(index)?;
+        }
+    } else if command.eq_ignore_ascii_case(b"XREAD") {
+        let Some(streams_index) = arguments.iter().position(|argument| {
+            frame_bytes(argument).is_some_and(|value| value.eq_ignore_ascii_case(b"STREAMS"))
+        }) else {
+            return Ok(());
+        };
+        let remaining = arguments.len().saturating_sub(streams_index + 1);
+        let key_count = remaining / 2;
+        for index in (streams_index + 1)..=(streams_index + key_count) {
+            check(index)?;
+        }
+    }
+    Ok(())
+}
+
+fn matches_ignore_ascii_case(value: &[u8], choices: &[&[u8]]) -> bool {
+    choices
+        .iter()
+        .any(|choice| value.eq_ignore_ascii_case(choice))
+}
+
 fn is_builtin_name(command: &[u8]) -> bool {
     built_in_command_metadata()
         .iter()
         .any(|metadata| metadata.name.as_bytes() == command)
 }
 
-fn validate_key_scope(scope: CommandKeyScope, arguments: &[Frame]) -> Result<(), Frame> {
+fn validate_extension_request(
+    metadata: &CommandMeta,
+    arguments: &[Frame],
+    limits: ResourceLimits,
+) -> Result<(), Frame> {
+    let argument_count = arguments.len().saturating_sub(1);
+    if argument_count > limits.max_extension_arguments {
+        return Err(error(
+            "ERR extension request exceeds maximum argument count",
+        ));
+    }
+
+    let mut request_bytes = 0usize;
+    let mut write_bytes = 0usize;
+    for argument in arguments.iter().skip(1) {
+        let Some(bytes) = frame_bytes(argument) else {
+            continue;
+        };
+        if bytes.len() > limits.max_extension_argument_bytes {
+            return Err(error("ERR extension argument exceeds maximum size"));
+        }
+        request_bytes = request_bytes.saturating_add(bytes.len());
+        if !metadata.read_only {
+            write_bytes = write_bytes.saturating_add(bytes.len());
+        }
+        if request_bytes > limits.max_extension_request_bytes {
+            return Err(error("ERR extension request exceeds maximum size"));
+        }
+        if !metadata.read_only && write_bytes > limits.max_extension_write_bytes {
+            return Err(error("ERR extension write exceeds maximum size"));
+        }
+    }
+
+    validate_key_scope(metadata.key_scope, arguments, limits)
+}
+
+fn validate_key_scope(
+    scope: CommandKeyScope,
+    arguments: &[Frame],
+    limits: ResourceLimits,
+) -> Result<(), Frame> {
     let (index, require_system) = match scope {
         CommandKeyScope::None => return Ok(()),
         CommandKeyScope::NamespaceKey(index) => (index, false),
@@ -711,7 +849,7 @@ fn validate_key_scope(scope: CommandKeyScope, arguments: &[Frame]) -> Result<(),
     let Some(key) = arguments.get(index).and_then(frame_bytes) else {
         return Err(error("ERR invalid namespace key argument"));
     };
-    let classified = crate::namespace::classify_key(key)
+    let classified = classify_key_with_limits(key, limits)
         .map_err(|reason| error(&format!("ERR invalid namespace key: {reason}")))?;
     if require_system && !classified.is_system() {
         return Err(error("ERR key is not in the Rudis system namespace"));
@@ -750,12 +888,25 @@ impl Dispatcher {
     }
 
     pub fn with_metrics(database: Arc<ShardedDb>, metrics: Arc<MetricsRegistry>) -> Self {
+        Self::with_metrics_and_resource_limits(database, metrics, ResourceLimits::default())
+    }
+
+    pub fn with_resource_limits(database: Arc<ShardedDb>, limits: ResourceLimits) -> Self {
+        let metrics = Arc::new(MetricsRegistry::new(database.shard_count()));
+        Self::with_metrics_and_resource_limits(database, metrics, limits)
+    }
+
+    pub fn with_metrics_and_resource_limits(
+        database: Arc<ShardedDb>,
+        metrics: Arc<MetricsRegistry>,
+        limits: ResourceLimits,
+    ) -> Self {
         Self {
             database,
             metrics,
             aof: None,
             write_order: Arc::new(Mutex::new(())),
-            registry: CommandRegistry::default(),
+            registry: CommandRegistry::with_limits(limits),
         }
     }
 
@@ -769,13 +920,27 @@ impl Dispatcher {
         aof: AofWriterHandle,
         metrics: Arc<MetricsRegistry>,
     ) -> Self {
+        Self::with_aof_and_metrics_and_resource_limits(
+            database,
+            aof,
+            metrics,
+            ResourceLimits::default(),
+        )
+    }
+
+    pub fn with_aof_and_metrics_and_resource_limits(
+        database: Arc<ShardedDb>,
+        aof: AofWriterHandle,
+        metrics: Arc<MetricsRegistry>,
+        limits: ResourceLimits,
+    ) -> Self {
         database.enable_aof_eviction_tracking();
         Self {
             database,
             metrics,
             aof: Some(aof),
             write_order: Arc::new(Mutex::new(())),
-            registry: CommandRegistry::default(),
+            registry: CommandRegistry::with_limits(limits),
         }
     }
 
@@ -788,6 +953,10 @@ impl Dispatcher {
 
     pub fn command_metadata(&self, command: &[u8]) -> Option<CommandMeta> {
         self.registry.metadata(command)
+    }
+
+    pub const fn resource_limits(&self) -> ResourceLimits {
+        self.registry.resource_limits()
     }
 
     pub fn aof_rewrite_status(&self) -> AofRewriteStatus {
@@ -869,6 +1038,10 @@ impl Dispatcher {
         let Some(command_bytes) = arguments.first().and_then(frame_bytes) else {
             return error("ERR empty command");
         };
+
+        if let Err(response) = validate_builtin_reserved_keys(command_bytes, &arguments) {
+            return response;
+        }
 
         if command_bytes.eq_ignore_ascii_case(b"PING") {
             return self.ping(&arguments);
@@ -3098,6 +3271,65 @@ mod tests {
         assert_eq!(
             dispatcher.register_extension(builtin),
             Err(super::CommandRegistryError::BuiltinName)
+        );
+    }
+
+    #[test]
+    fn reserved_system_keys_are_hidden_from_builtin_commands() {
+        let dispatcher = dispatcher();
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"SET", b"__ai__:internal", b"value"])),
+            Frame::Error(Bytes::from_static(b"ERR reserved Rudis system key"))
+        );
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"GET", b"__ai__:internal"])),
+            Frame::Error(Bytes::from_static(b"ERR reserved Rudis system key"))
+        );
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"SET", b"ordinary", b"__ai__:value"])),
+            Frame::SimpleString(Bytes::from_static(b"OK"))
+        );
+    }
+
+    #[test]
+    fn extension_requests_enforce_resource_limits() {
+        let limits = ResourceLimits {
+            max_extension_arguments: 1,
+            max_extension_argument_bytes: 4,
+            max_extension_request_bytes: 6,
+            ..ResourceLimits::default()
+        };
+        let dispatcher = Dispatcher::with_resource_limits(
+            Arc::new(ShardedDb::new(8).expect("create database")),
+            limits,
+        );
+        let extension = Arc::new(TestExtension {
+            metadata: CommandMeta {
+                name: "LIMIT.TEST",
+                read_only: true,
+                atomic: false,
+                min_args: 0,
+                max_args: 4,
+                timeout_ms: 0,
+                cost_class: CostClass::Low,
+                key_scope: CommandKeyScope::None,
+            },
+        });
+        dispatcher
+            .register_extension(extension)
+            .expect("register extension");
+
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"LIMIT.TEST", b"one", b"two"])),
+            Frame::Error(Bytes::from_static(
+                b"ERR extension request exceeds maximum argument count",
+            ))
+        );
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"LIMIT.TEST", b"12345"])),
+            Frame::Error(Bytes::from_static(
+                b"ERR extension argument exceeds maximum size",
+            ))
         );
     }
 

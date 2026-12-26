@@ -11,7 +11,8 @@ pub mod server;
 pub mod storage;
 
 pub use namespace::{
-    classify_key, is_system_key, parse_namespace, KeyScope, NamespaceError, ValidatedKey,
+    classify_key, classify_key_with_limits, is_system_key, parse_namespace,
+    parse_namespace_with_limits, KeyScope, NamespaceError, ResourceLimits, ValidatedKey,
 };
 pub use protocol::Frame;
 

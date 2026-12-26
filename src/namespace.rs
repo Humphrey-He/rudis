@@ -10,6 +10,41 @@ pub const NAMESPACE_FIELD_COUNT: usize = 7;
 pub const MAX_FIELD_LENGTH: usize = 64;
 /// Maximum length of a structured or system key in bytes.
 pub const MAX_KEY_LENGTH: usize = 512;
+/// Maximum number of arguments accepted by one extension command request.
+pub const DEFAULT_MAX_EXTENSION_ARGUMENTS: usize = 128;
+/// Maximum size of one extension command argument in bytes.
+pub const DEFAULT_MAX_EXTENSION_ARGUMENT_BYTES: usize = 512 * 1024;
+/// Maximum aggregate byte size of one extension command request.
+pub const DEFAULT_MAX_EXTENSION_REQUEST_BYTES: usize = 1024 * 1024;
+/// Maximum payload size reserved for a future write extension.
+pub const DEFAULT_MAX_EXTENSION_WRITE_BYTES: usize = 1024 * 1024;
+
+/// Resource limits shared by Namespace validation and extension commands.
+///
+/// Ordinary Redis-compatible commands continue to use their existing argument
+/// semantics. These limits are applied to Rudis extension commands only.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResourceLimits {
+    pub max_namespace_key_bytes: usize,
+    pub max_namespace_field_bytes: usize,
+    pub max_extension_arguments: usize,
+    pub max_extension_argument_bytes: usize,
+    pub max_extension_request_bytes: usize,
+    pub max_extension_write_bytes: usize,
+}
+
+impl Default for ResourceLimits {
+    fn default() -> Self {
+        Self {
+            max_namespace_key_bytes: MAX_KEY_LENGTH,
+            max_namespace_field_bytes: MAX_FIELD_LENGTH,
+            max_extension_arguments: DEFAULT_MAX_EXTENSION_ARGUMENTS,
+            max_extension_argument_bytes: DEFAULT_MAX_EXTENSION_ARGUMENT_BYTES,
+            max_extension_request_bytes: DEFAULT_MAX_EXTENSION_REQUEST_BYTES,
+            max_extension_write_bytes: DEFAULT_MAX_EXTENSION_WRITE_BYTES,
+        }
+    }
+}
 
 /// Errors returned while validating a structured or reserved key.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
@@ -136,7 +171,15 @@ impl<'a> KeyScope<'a> {
 
 /// Parses and validates a standard `ai:` namespace key.
 pub fn parse_namespace(key: &[u8]) -> Result<ValidatedKey<'_>, NamespaceError> {
-    validate_key_length(key)?;
+    parse_namespace_with_limits(key, ResourceLimits::default())
+}
+
+/// Parses a namespace key using explicit resource limits.
+pub fn parse_namespace_with_limits(
+    key: &[u8],
+    limits: ResourceLimits,
+) -> Result<ValidatedKey<'_>, NamespaceError> {
+    validate_key_length(key, limits.max_namespace_key_bytes)?;
 
     let mut parts = key.split(|byte| *byte == b':');
     let prefix = parts.next().unwrap_or_default();
@@ -160,7 +203,7 @@ pub fn parse_namespace(key: &[u8]) -> Result<ValidatedKey<'_>, NamespaceError> {
     let mut fields = [&[][..]; NAMESPACE_FIELD_COUNT];
     for (index, field) in fields.iter_mut().enumerate() {
         let value = parts.next().unwrap_or_default();
-        validate_field(index, value)?;
+        validate_field(index, value, limits.max_namespace_field_bytes)?;
         *field = value;
     }
 
@@ -182,6 +225,14 @@ pub fn parse_namespace(key: &[u8]) -> Result<ValidatedKey<'_>, NamespaceError> {
 /// format. Keys beginning with `__ai__` are reserved for Rudis system use.
 /// Other keys remain plain keys and are returned without field validation.
 pub fn classify_key(key: &[u8]) -> Result<KeyScope<'_>, NamespaceError> {
+    classify_key_with_limits(key, ResourceLimits::default())
+}
+
+/// Classifies a key using explicit Namespace resource limits.
+pub fn classify_key_with_limits(
+    key: &[u8],
+    limits: ResourceLimits,
+) -> Result<KeyScope<'_>, NamespaceError> {
     if key.is_empty() {
         return Err(NamespaceError::EmptyKey);
     }
@@ -191,12 +242,12 @@ pub fn classify_key(key: &[u8]) -> Result<KeyScope<'_>, NamespaceError> {
     }
 
     if key.starts_with(b"__ai__") {
-        validate_system_key(key)?;
+        validate_system_key(key, limits)?;
         return Ok(KeyScope::System(key));
     }
 
     if key.starts_with(b"ai:") {
-        return parse_namespace(key).map(KeyScope::Namespace);
+        return parse_namespace_with_limits(key, limits).map(KeyScope::Namespace);
     }
 
     Ok(KeyScope::Plain(key))
@@ -204,23 +255,23 @@ pub fn classify_key(key: &[u8]) -> Result<KeyScope<'_>, NamespaceError> {
 
 /// Returns whether a key is in the reserved Rudis system namespace.
 pub fn is_system_key(key: &[u8]) -> bool {
-    key == SYSTEM_PREFIX || key.starts_with(b"__ai__:")
+    key == SYSTEM_PREFIX || key.starts_with(SYSTEM_PREFIX)
 }
 
-fn validate_key_length(key: &[u8]) -> Result<(), NamespaceError> {
+fn validate_key_length(key: &[u8], max_key_bytes: usize) -> Result<(), NamespaceError> {
     if key.is_empty() {
         return Err(NamespaceError::EmptyKey);
     }
-    if key.len() > MAX_KEY_LENGTH {
+    if key.len() > max_key_bytes {
         return Err(NamespaceError::KeyTooLong {
-            limit: MAX_KEY_LENGTH,
+            limit: max_key_bytes,
         });
     }
     Ok(())
 }
 
-fn validate_system_key(key: &[u8]) -> Result<(), NamespaceError> {
-    validate_key_length(key).map_err(|error| match error {
+fn validate_system_key(key: &[u8], limits: ResourceLimits) -> Result<(), NamespaceError> {
+    validate_key_length(key, limits.max_namespace_key_bytes).map_err(|error| match error {
         NamespaceError::EmptyKey | NamespaceError::KeyTooLong { .. } => error,
         _ => NamespaceError::MalformedSystemKey,
     })?;
@@ -233,19 +284,24 @@ fn validate_system_key(key: &[u8]) -> Result<(), NamespaceError> {
     }
 
     for (index, field) in suffix.split(|byte| *byte == b':').enumerate() {
-        validate_field(index, field).map_err(|_| NamespaceError::MalformedSystemKey)?;
+        validate_field(index, field, limits.max_namespace_field_bytes)
+            .map_err(|_| NamespaceError::MalformedSystemKey)?;
     }
     Ok(())
 }
 
-fn validate_field(index: usize, field: &[u8]) -> Result<(), NamespaceError> {
+fn validate_field(
+    index: usize,
+    field: &[u8],
+    max_field_bytes: usize,
+) -> Result<(), NamespaceError> {
     if field.is_empty() {
         return Err(NamespaceError::EmptyField { field: index });
     }
-    if field.len() > MAX_FIELD_LENGTH {
+    if field.len() > max_field_bytes {
         return Err(NamespaceError::FieldTooLong {
             field: index,
-            limit: MAX_FIELD_LENGTH,
+            limit: max_field_bytes,
         });
     }
     for byte in field {
@@ -358,6 +414,28 @@ mod tests {
             Err(NamespaceError::KeyTooLong {
                 limit: MAX_KEY_LENGTH
             })
+        );
+        assert!(is_system_key(b"__ai__malformed"));
+    }
+
+    #[test]
+    fn applies_explicit_namespace_resource_limits() {
+        let limits = ResourceLimits {
+            max_namespace_key_bytes: 24,
+            max_namespace_field_bytes: 3,
+            ..ResourceLimits::default()
+        };
+        assert_eq!(
+            parse_namespace_with_limits(b"ai:ten:app:agt:act:sess:res:v1", limits),
+            Err(NamespaceError::KeyTooLong { limit: 24 })
+        );
+        let field_limits = ResourceLimits {
+            max_namespace_field_bytes: 3,
+            ..ResourceLimits::default()
+        };
+        assert_eq!(
+            classify_key_with_limits(b"ai:tenant:app:agt:act:sess:res:v1", field_limits),
+            Err(NamespaceError::FieldTooLong { field: 0, limit: 3 })
         );
     }
 }

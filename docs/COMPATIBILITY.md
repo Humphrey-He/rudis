@@ -190,6 +190,10 @@ R0 只接受只读扩展命令。写扩展命令必须先提供 AOF Replay 和 R
 - System Key 使用 `__ai__:` 前缀，并通过同样的长度和字符限制。
 - 校验过程借用原始字节切片，不复制 Key 内容。
 
+R1 资源边界固定为以下默认值。扩展命令最多接收 128 个参数，单个参数最多 512 KiB，单次请求参数总量最多 1 MiB。未来允许写扩展命令时，单次写入载荷上限同样为 1 MiB。超限请求返回稳定的 RESP2 Error，并且扩展命令不会执行。
+
+`__ai__` 是 Rudis 保留系统键空间。普通 RESP2 命令和管理端 Key 编辑器不能读取、写入、删除或通过 `KEYS`/`SCAN` 暴露该空间，违规访问返回 `ERR reserved Rudis system key`。扩展命令只有显式声明 `SystemKey(index)` 才能接收经过校验的系统键。普通键和值仍可包含 `__ai__` 字节序列，只要它们不是键参数。
+
 ## 明确不支持的边界（Non-Goals）
 
 1. **协议/拓扑**：RESP3、HELLO 协商、Redis Cluster/CLUSTER、Replication/REPLICAOF/SLAVEOF/PSYNC、Sentinel、自动故障切换、跨节点一致性或高可用。
