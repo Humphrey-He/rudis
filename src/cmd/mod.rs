@@ -3121,6 +3121,7 @@ mod tests {
     use crate::persistence::{replay, AofWriter, AppendFsync};
     use crate::protocol::Frame;
     use crate::storage::ShardedDb;
+    use crate::ResourceLimits;
     use crate::{CommandExecution, CommandExecutor};
     use bytes::Bytes;
     use std::path::PathBuf;

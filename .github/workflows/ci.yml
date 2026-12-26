@@ -55,17 +55,7 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy
-        shell: bash
-        run: |
-          set +e
-          cargo clippy --all-targets -- -D warnings > clippy-output.log 2>&1
-          status=$?
-          if [ "$status" -ne 0 ]; then
-            head -n 120 clippy-output.log | while IFS= read -r line; do
-              printf '::error title=Clippy::%s\n' "$line"
-            done
-            exit "$status"
-          fi
+        run: cargo clippy --all-targets -- -D warnings
       - name: Run tests
         run: cargo test --all-targets -- --nocapture
       - name: Build release binary for Go compatibility tests
