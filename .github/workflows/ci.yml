@@ -69,6 +69,13 @@ jobs:
             done
           fi
           exit "$status"
+      - name: Upload Clippy diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rudis-clippy-diagnostics
+          path: /tmp/rudis-clippy.log
+          if-no-files-found: error
       - name: Run tests
         run: cargo test --all-targets -- --nocapture
       - name: Build release binary for Go compatibility tests
