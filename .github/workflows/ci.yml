@@ -60,6 +60,10 @@ jobs:
           cargo clippy --all-targets -- -D warnings 2>&1 | tee /tmp/rudis-clippy.log
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then
+            {
+              echo '### Clippy diagnostics'
+              sed -n '/error\|warning/,+8p' /tmp/rudis-clippy.log | head -80
+            } >> "$GITHUB_STEP_SUMMARY"
             grep -E '(^|:)(error|warning)' /tmp/rudis-clippy.log | head -20 | while IFS= read -r line; do
               echo "::error title=clippy::${line}"
             done
