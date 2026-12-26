@@ -139,6 +139,21 @@ INFO 不冒充完整 Redis 的 memory/stats/replication 等信息集。管理观
 
 非 Stream 存活键返回 WRONGTYPE。阻塞读取采用 Tokio 通知，分片锁不跨 await；断连注销 waiter。正常等待时间不记入 Slowlog 执行耗时。详细限制见事件总线契约；不支持消费者组/ACK、Pub/Sub、XTRIM/MINID 等未列出的命令或选项。
 
+## Sorted Set
+
+| 命令 | 支持的形式/选项 | 返回值与语义 |
+| --- | --- | --- |
+| `ZADD` | `ZADD key [NX \| XX] [GT \| LT] [CH] score member [score member ...]` | Integer。默认返回新增 member 数，`CH` 返回新增或分数变化的 member 数。`NX` 与 `XX` 冲突，`GT` 与 `LT` 冲突，`NX` 不能与 `GT`/`LT` 组合，`XX` 不创建新 key |
+| `ZREM` | `ZREM key member [member ...]` | Integer，实际删除数。删空后移除 key |
+| `ZSCORE` | `ZSCORE key member` | Bulk String 分数。member 或 key 不存在时返回 Null Bulk String |
+| `ZRANK` | `ZRANK key member` | 升序的零基整数排名。member 或 key 不存在时返回 Null Bulk String |
+| `ZRANGE` | `ZRANGE key start stop [WITHSCORES]` | 按升序排名返回成员。支持包含式、负下标边界和 `WITHSCORES` |
+| `ZRANGEBYSCORE` | `ZRANGEBYSCORE key min max [WITHSCORES] [LIMIT offset count]` | 按包含式分数范围返回成员，支持 `-inf`、`+inf`、`WITHSCORES` 和范围过滤后的 `LIMIT` |
+| `ZREMRANGEBYSCORE` | `ZREMRANGEBYSCORE key min max` | Integer，分数范围内实际删除数，支持 `-inf`、`+inf` |
+| `ZCARD` | `ZCARD key` | Integer，成员数量。缺失 key 返回 0 |
+
+成员按 `(score, member bytes)` 排序。分数接受有限值和正负无穷，拒绝 NaN，并将负零规范化为正零。缺失 key 的读取和删除按空 Sorted Set 处理。`TYPE` 返回 `zset`，`DEL`、TTL 和惰性过期与其他数据类型一致。对其他类型的 key 执行 Sorted Set 命令返回 WRONGTYPE。未列出的 Sorted Set 命令和选项不属于当前兼容范围。
+
 ## Pipeline
 
 | 场景 | 验收语义 |
@@ -158,7 +173,7 @@ Pipeline 不是事务，不提供 MULTI/EXEC、回滚或跨连接多命令原子
 - AOF 支持 always/everysec/no；always 在成功响应前等待写入确认，其他策略遵循其耐久性边界。期限规范化为绝对 PXAT/PEXPIREAT（或删除），不能重启后重新延长相对 TTL；成功 PERSIST 要能恢复为无 TTL。
 - Stream AOF 保存具体 ID，不保存 `*`；错误、只读命令和无效果的变更不能冒充成功写入。
 - 重放接受完整有效前缀，修复 EOF 不完整尾帧；协议损坏或重放命令失败不伪装恢复成功。
-- 当前开发线的 `BGREWRITEAOF` 逐分片快照有效 key，将并发写操作合并到临时 RESP AOF 后 fsync 并原子替换。首次修改的 key 写入前态基线，随后追加有序命令，可保留 `INCR`、List、Stream ID、删除、类型替换和绝对 TTL 语义。Admin `/api/overview` 提供 `aof_enabled`、`aof_file_size_bytes`、`aof_rewriting` 和 `last_aof_rewrite_duration_ms`。该实现尚待本分支云端门禁验证；RDB 快照和复制恢复不在范围内。
+- 当前主线的 `BGREWRITEAOF` 已通过 GitHub Actions run `47518968635` 的 CI、Linux release 和 benchmark-smoke 门禁。实现逐分片快照有效 key，将并发写操作合并到临时 RESP AOF 后 fsync 并原子替换。首次修改的 key 写入前态基线，随后追加有序命令，可保留 `INCR`、List、Stream ID、ZSet、删除、类型替换和绝对 TTL 语义。Admin `/api/overview` 提供 `aof_enabled`、`aof_file_size_bytes`、`aof_rewriting` 和 `last_aof_rewrite_duration_ms`。历史 `2.0.0` 产物不包含此功能，RDB 快照和复制恢复不在范围内。
 - Admin 为单独 loopback listener，提供原子指标、游标 key 浏览、Console 和 Slowlog；不宣称完整 Redis INFO 或跨节点监控。
 
 ## 明确不支持的边界（Non-Goals）
@@ -166,7 +181,7 @@ Pipeline 不是事务，不提供 MULTI/EXEC、回滚或跨连接多命令原子
 1. **协议/拓扑**：RESP3、HELLO 协商、Redis Cluster/CLUSTER、Replication/REPLICAOF/SLAVEOF/PSYNC、Sentinel、自动故障切换、跨节点一致性或高可用。
 2. **执行能力**：Lua/EVAL/EVALSHA/SCRIPT、Functions/FCALL、MULTI/EXEC/DISCARD/WATCH/UNWATCH 事务，不以 Pipeline 替代事务。
 3. **认证与管理兼容**：AUTH/ACL/TLS、多数据库、CLIENT LIST/GETNAME/TRACKING、CONFIG、完整 INFO sections、MONITOR、FLUSHDB/FLUSHALL，以及未列出的管理命令。
-4. **数据类型与消费模型**：Sorted Set、Bitmap、HyperLogLog、Geo、Pub/Sub、Stream XGROUP/XREADGROUP/XACK/XAUTOCLAIM 等消费者组能力。
+4. **数据类型与消费模型**：Bitmap、HyperLogLog、Geo、Pub/Sub、Stream XGROUP/XREADGROUP/XACK/XAUTOCLAIM 等消费者组能力。
 5. **命令/选项全集**：表外 String/Hash/List/Set/Key 命令、SET GET/KEEPTTL/EXAT、条件 EXPIRE、批量 POP、阻塞 List、SCAN 的可靠并发一致性导出等。不因为某条命令存在就承诺其所有 Redis 版本选项。
 6. **运维与性能承诺**：RDB/fork 快照、固定硬件 SLA、长期内存稳定或全 Redis benchmark 无回退。CI smoke 只证明所测工作负载可运行，不冒充完整兼容认证。
 
