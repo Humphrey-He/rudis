@@ -174,7 +174,21 @@ Pipeline 不是事务，不提供 MULTI/EXEC、回滚或跨连接多命令原子
 - Stream AOF 保存具体 ID，不保存 `*`；错误、只读命令和无效果的变更不能冒充成功写入。
 - 重放接受完整有效前缀，修复 EOF 不完整尾帧；协议损坏或重放命令失败不伪装恢复成功。
 - 当前主线的 `BGREWRITEAOF` 已通过 GitHub Actions run `47518968635` 的 CI、Linux release 和 benchmark-smoke 门禁。实现逐分片快照有效 key，将并发写操作合并到临时 RESP AOF 后 fsync 并原子替换。首次修改的 key 写入前态基线，随后追加有序命令，可保留 `INCR`、List、Stream ID、ZSet、删除、类型替换和绝对 TTL 语义。Admin `/api/overview` 提供 `aof_enabled`、`aof_file_size_bytes`、`aof_rewriting` 和 `last_aof_rewrite_duration_ms`。历史 `2.0.0` 产物不包含此功能，RDB 快照和复制恢复不在范围内。
-- Admin 为单独 loopback listener，提供原子指标、游标 key 浏览、Console 和 Slowlog；不宣称完整 Redis INFO 或跨节点监控。
+- Admin 为单独 loopback listener，提供原子指标、Prometheus 文本格式 `/metrics`、游标 key 浏览、Console 和 Slowlog；不宣称完整 Redis INFO 或跨节点监控。`/metrics` 导出命令总数、按命令调用次数与平均耗时、连接数、命中未命中、内存、分片和 AOF 开关状态。
+
+## 扩展命令注册与 Namespace 校验
+
+Rudis 提供进程内扩展命令注册接口。命令元数据包含名称、读写属性、原子性、参数范围、超时、成本类别和 Key 作用域。注册器拒绝非法名称、内置命令名和重复名称，命令查找按 ASCII 大小写不敏感处理。
+
+R0 只接受只读扩展命令。写扩展命令必须先提供 AOF Replay 和 Rewrite 契约，避免执行结果无法恢复。普通命令仍由现有分派路径处理，不受扩展 Namespace 规则影响。
+
+扩展命令声明 `NamespaceKey(index)` 或 `SystemKey(index)` 时，指定参数必须满足以下规则：
+
+- Namespace Key 使用 `ai:tenant:application:agent:actor:session:resource:version` 格式。
+- 每个字段非空，最多 64 字节，只允许 ASCII 字母、数字、下划线、短横线和点号。
+- 完整 Key 最多 512 字节。
+- System Key 使用 `__ai__:` 前缀，并通过同样的长度和字符限制。
+- 校验过程借用原始字节切片，不复制 Key 内容。
 
 ## 明确不支持的边界（Non-Goals）
 

@@ -1,4 +1,5 @@
 use std::{
+    fmt::Write as _,
     io,
     net::SocketAddr,
     sync::Arc,
@@ -93,6 +94,7 @@ fn router(state: AdminState) -> Router {
     Router::new()
         .route("/api/overview", get(get_overview))
         .route("/api/metrics", get(get_metrics))
+        .route("/metrics", get(get_prometheus_metrics))
         .route("/api/keys", get(list_keys))
         .route(
             "/api/keys/{key}",
@@ -219,6 +221,109 @@ async fn get_metrics(State(state): State<AdminState>) -> Json<MetricsResponse> {
         },
         shards,
     })
+}
+
+async fn get_prometheus_metrics(State(state): State<AdminState>) -> Response {
+    let body = render_prometheus_metrics(&state);
+
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+        )],
+        body,
+    )
+        .into_response()
+}
+
+fn render_prometheus_metrics(state: &AdminState) -> String {
+    let snapshots = state
+        .database
+        .shard_snapshots()
+        .into_iter()
+        .map(|shard| ShardSnapshot {
+            keys: u64::try_from(shard.keys).unwrap_or(u64::MAX),
+            memory_bytes: u64::try_from(shard.memory_bytes).unwrap_or(u64::MAX),
+        })
+        .collect::<Vec<_>>();
+    state.metrics.update_shards(&snapshots);
+
+    let mut body = String::new();
+    body.push_str("# HELP rudis_commands_total Total commands executed by Rudis.\n");
+    body.push_str("# TYPE rudis_commands_total counter\n");
+    let _ = writeln!(
+        body,
+        "rudis_commands_total {}",
+        state.metrics.total_commands()
+    );
+
+    body.push_str("# HELP rudis_command_calls_total Commands executed by command name.\n");
+    body.push_str("# TYPE rudis_command_calls_total counter\n");
+    body.push_str(
+        "# HELP rudis_command_duration_average_microseconds Average command execution time in microseconds.\n",
+    );
+    body.push_str("# TYPE rudis_command_duration_average_microseconds gauge\n");
+    for stat in state.metrics.command_stats() {
+        let _ = writeln!(
+            body,
+            "rudis_command_calls_total{{command=\"{}\"}} {}",
+            stat.command, stat.calls
+        );
+        let _ = writeln!(
+            body,
+            "rudis_command_duration_average_microseconds{{command=\"{}\"}} {}",
+            stat.command, stat.average_duration_micros
+        );
+    }
+
+    body.push_str("# HELP rudis_connections_active Active client connections.\n");
+    body.push_str("# TYPE rudis_connections_active gauge\n");
+    let _ = writeln!(
+        body,
+        "rudis_connections_active {}",
+        state.metrics.active_connections()
+    );
+
+    body.push_str("# HELP rudis_keyspace_hits_total Successful keyspace lookups.\n");
+    body.push_str("# TYPE rudis_keyspace_hits_total counter\n");
+    let _ = writeln!(
+        body,
+        "rudis_keyspace_hits_total {}",
+        state.metrics.keyspace_hits()
+    );
+    body.push_str("# HELP rudis_keyspace_misses_total Failed keyspace lookups.\n");
+    body.push_str("# TYPE rudis_keyspace_misses_total counter\n");
+    let _ = writeln!(
+        body,
+        "rudis_keyspace_misses_total {}",
+        state.metrics.keyspace_misses()
+    );
+
+    body.push_str("# HELP rudis_memory_bytes Estimated memory used by stored values.\n");
+    body.push_str("# TYPE rudis_memory_bytes gauge\n");
+    let _ = writeln!(
+        body,
+        "rudis_memory_bytes {}",
+        state.metrics.total_memory_bytes()
+    );
+    body.push_str("# HELP rudis_shard_keys Number of live keys per shard.\n");
+    body.push_str("# TYPE rudis_shard_keys gauge\n");
+    body.push_str("# HELP rudis_shard_memory_bytes Estimated memory per shard.\n");
+    body.push_str("# TYPE rudis_shard_memory_bytes gauge\n");
+    for (index, shard) in state.metrics.shard_snapshots().into_iter().enumerate() {
+        let _ = writeln!(body, "rudis_shard_keys{{shard=\"{index}\"}} {}", shard.keys);
+        let _ = writeln!(
+            body,
+            "rudis_shard_memory_bytes{{shard=\"{index}\"}} {}",
+            shard.memory_bytes
+        );
+    }
+
+    body.push_str("# HELP rudis_aof_enabled Whether AOF is enabled.\n");
+    body.push_str("# TYPE rudis_aof_enabled gauge\n");
+    let _ = writeln!(body, "rudis_aof_enabled {}", u8::from(state.aof_enabled));
+
+    body
 }
 
 #[derive(Deserialize)]
@@ -889,6 +994,7 @@ mod tests {
     use std::collections::{BTreeMap, HashSet};
     use std::net::SocketAddr;
     use std::sync::Arc;
+    use std::time::Duration;
 
     #[tokio::test]
     async fn overview_exposes_build_info_and_aof_state() {
@@ -916,6 +1022,30 @@ mod tests {
                 "last_aof_rewrite_duration_ms": null,
             })
         );
+    }
+
+    #[test]
+    fn prometheus_metrics_emit_stable_types_and_samples() {
+        let database = Arc::new(ShardedDb::new(4).unwrap());
+        let metrics = Arc::new(MetricsRegistry::new(4));
+        metrics.record_command(b"GET", Duration::from_micros(12), Some(0), None);
+        metrics.record_keyspace_access(1, 2);
+        let dispatcher = Arc::new(Dispatcher::with_metrics(
+            Arc::clone(&database),
+            Arc::clone(&metrics),
+        ));
+        let state = AdminState::new(database, dispatcher, metrics, true);
+
+        let body = super::render_prometheus_metrics(&state);
+
+        assert!(body.contains("# TYPE rudis_commands_total counter\n"));
+        assert!(body.contains("rudis_commands_total 1\n"));
+        assert!(body.contains("rudis_command_calls_total{command=\"GET\"} 1\n"));
+        assert!(body.contains("rudis_command_duration_average_microseconds{command=\"GET\"} 12\n"));
+        assert!(body.contains("rudis_keyspace_hits_total 1\n"));
+        assert!(body.contains("rudis_keyspace_misses_total 2\n"));
+        assert!(body.contains("rudis_aof_enabled 1\n"));
+        assert!(body.contains("rudis_shard_keys{shard=\"0\"} 0\n"));
     }
 
     #[test]

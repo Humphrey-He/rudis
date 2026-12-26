@@ -4,11 +4,15 @@ use std::{future::Future, net::SocketAddr, pin::Pin};
 pub mod admin;
 pub mod cmd;
 pub mod metrics;
+pub mod namespace;
 pub mod persistence;
 pub mod protocol;
 pub mod server;
 pub mod storage;
 
+pub use namespace::{
+    classify_key, is_system_key, parse_namespace, KeyScope, NamespaceError, ValidatedKey,
+};
 pub use protocol::Frame;
 
 /// Immutable metadata embedded by `build.rs`; no runtime Git or clock access.

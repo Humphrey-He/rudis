@@ -17,7 +17,7 @@ The deployed build was updated on 2026-12-05 to commit `82144f985f00` with ZSet 
 - Commit `82144f985f00` adds ZSet commands, single-key `DELIFEQ`/`SETIFEQ`, deterministic AOF recovery, and ZSet browsing in Admin. Supported options and TTL semantics are defined in [the command contract](docs/contracts/zset-and-atomic-cas.md).
 - Asynchronous AOF writer with `always`, `everysec`, and `no` fsync policies, plus startup replay of complete RESP frames.
 - Version 2.1.0 adds asynchronous `BGREWRITEAOF`, restoring the live keyspace and concurrent writes through a temporary RESP command stream. Recovery and concurrent-write coverage passed cloud CI. Historical 2.0.0 artifacts do not include this feature.
-- Optional embedded web administration UI with metrics, cursor-based key browsing, command console, and slowlog. The admin listener defaults to loopback and only accepts loopback addresses.
+- Optional embedded web administration UI with metrics, cursor-based key browsing, command console, slowlog, and a Prometheus-compatible `/metrics` endpoint. The admin listener defaults to loopback and only accepts loopback addresses.
 - GitHub Actions CI for frontend build, formatting, Clippy, tests, and `redis-benchmark` smoke runs.
 
 ## Compatibility boundary

@@ -7,6 +7,9 @@ use crate::storage::{
 };
 use crate::{CommandExecution, CommandExecutor};
 use bytes::Bytes;
+use parking_lot::RwLock;
+use std::collections::HashMap;
+use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -14,11 +17,717 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CostClass {
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandKeyScope {
+    None,
+    /// The command argument at this index must be a valid `ai:` key.
+    NamespaceKey(usize),
+    /// The command argument at this index must be a reserved `__ai__` key.
+    SystemKey(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandMeta {
+    pub name: &'static str,
+    pub read_only: bool,
+    pub atomic: bool,
+    pub min_args: usize,
+    pub max_args: usize,
+    pub timeout_ms: u64,
+    pub cost_class: CostClass,
+    pub key_scope: CommandKeyScope,
+}
+
+const BUILTIN_COMMAND_METADATA: &[CommandMeta] = &[
+    CommandMeta {
+        name: "PING",
+        read_only: true,
+        atomic: false,
+        min_args: 0,
+        max_args: 1,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "QUIT",
+        read_only: true,
+        atomic: false,
+        min_args: 0,
+        max_args: 0,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "SELECT",
+        read_only: true,
+        atomic: false,
+        min_args: 1,
+        max_args: 1,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "CLIENT",
+        read_only: true,
+        atomic: false,
+        min_args: 1,
+        max_args: 3,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "ECHO",
+        read_only: true,
+        atomic: false,
+        min_args: 1,
+        max_args: 1,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "GET",
+        read_only: true,
+        atomic: false,
+        min_args: 1,
+        max_args: 1,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "SET",
+        read_only: false,
+        atomic: true,
+        min_args: 2,
+        max_args: 6,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "DELIFEQ",
+        read_only: false,
+        atomic: true,
+        min_args: 2,
+        max_args: 2,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "SETIFEQ",
+        read_only: false,
+        atomic: true,
+        min_args: 3,
+        max_args: 5,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "HSET",
+        read_only: false,
+        atomic: true,
+        min_args: 3,
+        max_args: usize::MAX,
+        timeout_ms: 0,
+        cost_class: CostClass::Medium,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "HGET",
+        read_only: true,
+        atomic: false,
+        min_args: 2,
+        max_args: 2,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "HDEL",
+        read_only: false,
+        atomic: true,
+        min_args: 2,
+        max_args: usize::MAX,
+        timeout_ms: 0,
+        cost_class: CostClass::Medium,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "HGETALL",
+        read_only: true,
+        atomic: false,
+        min_args: 1,
+        max_args: 1,
+        timeout_ms: 0,
+        cost_class: CostClass::Medium,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "LPUSH",
+        read_only: false,
+        atomic: true,
+        min_args: 2,
+        max_args: usize::MAX,
+        timeout_ms: 0,
+        cost_class: CostClass::Medium,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "RPUSH",
+        read_only: false,
+        atomic: true,
+        min_args: 2,
+        max_args: usize::MAX,
+        timeout_ms: 0,
+        cost_class: CostClass::Medium,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "LPOP",
+        read_only: false,
+        atomic: true,
+        min_args: 1,
+        max_args: 1,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "RPOP",
+        read_only: false,
+        atomic: true,
+        min_args: 1,
+        max_args: 1,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "LRANGE",
+        read_only: true,
+        atomic: false,
+        min_args: 3,
+        max_args: 3,
+        timeout_ms: 0,
+        cost_class: CostClass::Medium,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "SADD",
+        read_only: false,
+        atomic: true,
+        min_args: 2,
+        max_args: usize::MAX,
+        timeout_ms: 0,
+        cost_class: CostClass::Medium,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "SREM",
+        read_only: false,
+        atomic: true,
+        min_args: 2,
+        max_args: usize::MAX,
+        timeout_ms: 0,
+        cost_class: CostClass::Medium,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "SMEMBERS",
+        read_only: true,
+        atomic: false,
+        min_args: 1,
+        max_args: 1,
+        timeout_ms: 0,
+        cost_class: CostClass::Medium,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "SISMEMBER",
+        read_only: true,
+        atomic: false,
+        min_args: 2,
+        max_args: 2,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "ZADD",
+        read_only: false,
+        atomic: true,
+        min_args: 3,
+        max_args: usize::MAX,
+        timeout_ms: 0,
+        cost_class: CostClass::Medium,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "ZREM",
+        read_only: false,
+        atomic: true,
+        min_args: 2,
+        max_args: usize::MAX,
+        timeout_ms: 0,
+        cost_class: CostClass::Medium,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "ZSCORE",
+        read_only: true,
+        atomic: false,
+        min_args: 2,
+        max_args: 2,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "ZRANK",
+        read_only: true,
+        atomic: false,
+        min_args: 2,
+        max_args: 2,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "ZRANGE",
+        read_only: true,
+        atomic: false,
+        min_args: 3,
+        max_args: 4,
+        timeout_ms: 0,
+        cost_class: CostClass::Medium,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "ZRANGEBYSCORE",
+        read_only: true,
+        atomic: false,
+        min_args: 3,
+        max_args: usize::MAX,
+        timeout_ms: 0,
+        cost_class: CostClass::Medium,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "ZREMRANGEBYSCORE",
+        read_only: false,
+        atomic: true,
+        min_args: 3,
+        max_args: 3,
+        timeout_ms: 0,
+        cost_class: CostClass::Medium,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "ZCARD",
+        read_only: true,
+        atomic: false,
+        min_args: 1,
+        max_args: 1,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "XADD",
+        read_only: false,
+        atomic: true,
+        min_args: 4,
+        max_args: usize::MAX,
+        timeout_ms: 0,
+        cost_class: CostClass::Medium,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "XLEN",
+        read_only: true,
+        atomic: false,
+        min_args: 1,
+        max_args: 1,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "XRANGE",
+        read_only: true,
+        atomic: false,
+        min_args: 3,
+        max_args: 5,
+        timeout_ms: 0,
+        cost_class: CostClass::Medium,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "XREAD",
+        read_only: true,
+        atomic: false,
+        min_args: 3,
+        max_args: usize::MAX,
+        timeout_ms: 0,
+        cost_class: CostClass::High,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "DEL",
+        read_only: false,
+        atomic: true,
+        min_args: 1,
+        max_args: usize::MAX,
+        timeout_ms: 0,
+        cost_class: CostClass::Medium,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "EXISTS",
+        read_only: true,
+        atomic: false,
+        min_args: 1,
+        max_args: usize::MAX,
+        timeout_ms: 0,
+        cost_class: CostClass::Medium,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "EXPIRE",
+        read_only: false,
+        atomic: true,
+        min_args: 2,
+        max_args: 2,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "PEXPIREAT",
+        read_only: false,
+        atomic: true,
+        min_args: 2,
+        max_args: 2,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "TTL",
+        read_only: true,
+        atomic: false,
+        min_args: 1,
+        max_args: 1,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "PTTL",
+        read_only: true,
+        atomic: false,
+        min_args: 1,
+        max_args: 1,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "INCR",
+        read_only: false,
+        atomic: true,
+        min_args: 1,
+        max_args: 1,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "DECR",
+        read_only: false,
+        atomic: true,
+        min_args: 1,
+        max_args: 1,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "INCRBY",
+        read_only: false,
+        atomic: true,
+        min_args: 2,
+        max_args: 2,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "TYPE",
+        read_only: true,
+        atomic: false,
+        min_args: 1,
+        max_args: 1,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "MGET",
+        read_only: true,
+        atomic: false,
+        min_args: 1,
+        max_args: usize::MAX,
+        timeout_ms: 0,
+        cost_class: CostClass::Medium,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "MSET",
+        read_only: false,
+        atomic: true,
+        min_args: 2,
+        max_args: usize::MAX,
+        timeout_ms: 0,
+        cost_class: CostClass::Medium,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "INFO",
+        read_only: true,
+        atomic: false,
+        min_args: 0,
+        max_args: 1,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "BGREWRITEAOF",
+        read_only: false,
+        atomic: false,
+        min_args: 0,
+        max_args: 0,
+        timeout_ms: 0,
+        cost_class: CostClass::High,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "PEXPIRE",
+        read_only: false,
+        atomic: true,
+        min_args: 2,
+        max_args: 2,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "PERSIST",
+        read_only: false,
+        atomic: true,
+        min_args: 1,
+        max_args: 1,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "KEYS",
+        read_only: true,
+        atomic: false,
+        min_args: 1,
+        max_args: 1,
+        timeout_ms: 0,
+        cost_class: CostClass::High,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "SCAN",
+        read_only: true,
+        atomic: false,
+        min_args: 1,
+        max_args: 7,
+        timeout_ms: 0,
+        cost_class: CostClass::High,
+        key_scope: CommandKeyScope::None,
+    },
+];
+
+pub fn built_in_command_metadata() -> &'static [CommandMeta] {
+    BUILTIN_COMMAND_METADATA
+}
+
+pub trait ExtensionCommand: Send + Sync {
+    fn metadata(&self) -> &CommandMeta;
+    fn execute(&self, arguments: &[Frame]) -> Frame;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CommandRegistryError {
+    InvalidName,
+    BuiltinName,
+    DuplicateName,
+    InvalidArity,
+    WriteCommandRequiresPersistenceContract,
+}
+
+impl fmt::Display for CommandRegistryError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::InvalidName => "invalid command name",
+            Self::BuiltinName => "command name is reserved by a built-in command",
+            Self::DuplicateName => "command name is already registered",
+            Self::InvalidArity => "invalid command arity",
+            Self::WriteCommandRequiresPersistenceContract => {
+                "write extension requires an AOF persistence contract"
+            }
+        };
+        formatter.write_str(message)
+    }
+}
+
+impl std::error::Error for CommandRegistryError {}
+
+pub struct CommandRegistry {
+    extensions: RwLock<HashMap<Vec<u8>, Arc<dyn ExtensionCommand>>>,
+}
+
+impl Default for CommandRegistry {
+    fn default() -> Self {
+        Self {
+            extensions: RwLock::new(HashMap::new()),
+        }
+    }
+}
+
+impl CommandRegistry {
+    pub fn register(&self, command: Arc<dyn ExtensionCommand>) -> Result<(), CommandRegistryError> {
+        let metadata = command.metadata();
+        let name =
+            normalize_extension_name(metadata.name).ok_or(CommandRegistryError::InvalidName)?;
+        if metadata.min_args > metadata.max_args {
+            return Err(CommandRegistryError::InvalidArity);
+        }
+        if !metadata.read_only {
+            return Err(CommandRegistryError::WriteCommandRequiresPersistenceContract);
+        }
+        if is_builtin_name(&name) {
+            return Err(CommandRegistryError::BuiltinName);
+        }
+        let mut extensions = self.extensions.write();
+        if extensions.contains_key(&name) {
+            return Err(CommandRegistryError::DuplicateName);
+        }
+        extensions.insert(name, command);
+        Ok(())
+    }
+
+    pub fn metadata(&self, command: &[u8]) -> Option<CommandMeta> {
+        let name = normalize_command_bytes(command)?;
+        built_in_command_metadata()
+            .iter()
+            .find(|metadata| metadata.name.as_bytes() == name.as_slice())
+            .copied()
+            .or_else(|| {
+                self.extensions
+                    .read()
+                    .get(&name)
+                    .map(|command| *command.metadata())
+            })
+    }
+
+    fn execute(&self, command: &[u8], arguments: &[Frame]) -> Option<Frame> {
+        let name = normalize_command_bytes(command)?;
+        let extension = self.extensions.read().get(&name).cloned()?;
+        let metadata = extension.metadata();
+        let argument_count = arguments.len().saturating_sub(1);
+        if argument_count < metadata.min_args || argument_count > metadata.max_args {
+            return Some(error(&format!(
+                "ERR wrong number of arguments for '{}' command",
+                metadata.name.to_ascii_lowercase()
+            )));
+        }
+        if let Err(response) = validate_key_scope(metadata.key_scope, arguments) {
+            return Some(response);
+        }
+        Some(extension.execute(arguments))
+    }
+}
+
+fn normalize_extension_name(name: &str) -> Option<Vec<u8>> {
+    if name.is_empty() || !name.is_ascii() {
+        return None;
+    }
+    let bytes = name.as_bytes();
+    if bytes.iter().any(|byte| {
+        !byte.is_ascii_uppercase()
+            && !byte.is_ascii_lowercase()
+            && !byte.is_ascii_digit()
+            && *byte != b'.'
+            && *byte != b'-'
+            && *byte != b'_'
+    }) {
+        return None;
+    }
+    Some(bytes.iter().map(|byte| byte.to_ascii_uppercase()).collect())
+}
+
+fn normalize_command_bytes(command: &[u8]) -> Option<Vec<u8>> {
+    command.iter().all(|byte| byte.is_ascii()).then(|| {
+        command
+            .iter()
+            .map(|byte| byte.to_ascii_uppercase())
+            .collect()
+    })
+}
+
+fn is_builtin_name(command: &[u8]) -> bool {
+    built_in_command_metadata()
+        .iter()
+        .any(|metadata| metadata.name.as_bytes() == command)
+}
+
+fn validate_key_scope(scope: CommandKeyScope, arguments: &[Frame]) -> Result<(), Frame> {
+    let (index, require_system) = match scope {
+        CommandKeyScope::None => return Ok(()),
+        CommandKeyScope::NamespaceKey(index) => (index, false),
+        CommandKeyScope::SystemKey(index) => (index, true),
+    };
+    let Some(key) = arguments.get(index).and_then(frame_bytes) else {
+        return Err(error("ERR invalid namespace key argument"));
+    };
+    let classified = crate::namespace::classify_key(key)
+        .map_err(|reason| error(&format!("ERR invalid namespace key: {reason}")))?;
+    if require_system && !classified.is_system() {
+        return Err(error("ERR key is not in the Rudis system namespace"));
+    }
+    if !require_system && !classified.is_namespace() {
+        return Err(error("ERR key is not in the AI namespace"));
+    }
+    Ok(())
+}
+
 pub struct Dispatcher {
     database: Arc<ShardedDb>,
     metrics: Arc<MetricsRegistry>,
     aof: Option<AofWriterHandle>,
     write_order: Arc<Mutex<()>>,
+    registry: CommandRegistry,
 }
 
 #[derive(Clone, Copy)]
@@ -46,6 +755,7 @@ impl Dispatcher {
             metrics,
             aof: None,
             write_order: Arc::new(Mutex::new(())),
+            registry: CommandRegistry::default(),
         }
     }
 
@@ -65,7 +775,19 @@ impl Dispatcher {
             metrics,
             aof: Some(aof),
             write_order: Arc::new(Mutex::new(())),
+            registry: CommandRegistry::default(),
         }
+    }
+
+    pub fn register_extension(
+        &self,
+        command: Arc<dyn ExtensionCommand>,
+    ) -> Result<(), CommandRegistryError> {
+        self.registry.register(command)
+    }
+
+    pub fn command_metadata(&self, command: &[u8]) -> Option<CommandMeta> {
+        self.registry.metadata(command)
     }
 
     pub fn aof_rewrite_status(&self) -> AofRewriteStatus {
@@ -310,6 +1032,10 @@ impl Dispatcher {
         }
         if command_bytes.eq_ignore_ascii_case(b"SCAN") {
             return self.scan(&arguments);
+        }
+
+        if let Some(response) = self.registry.execute(command_bytes, &arguments) {
+            return response;
         }
 
         let command = String::from_utf8_lossy(command_bytes);
@@ -2218,7 +2944,7 @@ fn wrong_arity(command: &str) -> Frame {
 
 #[cfg(test)]
 mod tests {
-    use super::Dispatcher;
+    use super::{CommandKeyScope, CommandMeta, CostClass, Dispatcher, ExtensionCommand};
     use crate::persistence::{replay, AofWriter, AppendFsync};
     use crate::protocol::Frame;
     use crate::storage::ShardedDb;
@@ -2250,6 +2976,129 @@ mod tests {
                 .map(|part| Frame::BulkString(Some(Bytes::copy_from_slice(part))))
                 .collect(),
         ))
+    }
+
+    struct TestExtension {
+        metadata: CommandMeta,
+    }
+
+    impl ExtensionCommand for TestExtension {
+        fn metadata(&self) -> &CommandMeta {
+            &self.metadata
+        }
+
+        fn execute(&self, _arguments: &[Frame]) -> Frame {
+            Frame::SimpleString(Bytes::from_static(b"EXTENSION_OK"))
+        }
+    }
+
+    fn namespace_extension() -> Arc<TestExtension> {
+        Arc::new(TestExtension {
+            metadata: CommandMeta {
+                name: "AI.TEST",
+                read_only: true,
+                atomic: true,
+                min_args: 1,
+                max_args: 1,
+                timeout_ms: 10,
+                cost_class: CostClass::Low,
+                key_scope: CommandKeyScope::NamespaceKey(1),
+            },
+        })
+    }
+
+    #[test]
+    fn extension_registry_validates_namespace_and_dispatches_registered_command() {
+        let dispatcher = dispatcher();
+        assert_eq!(dispatcher.command_metadata(b"get").unwrap().name, "GET");
+        dispatcher
+            .register_extension(namespace_extension())
+            .expect("register extension");
+        assert_eq!(
+            dispatcher.command_metadata(b"ai.test").unwrap().timeout_ms,
+            10
+        );
+
+        assert_eq!(
+            dispatcher.execute_sync(command(&[
+                b"ai.test",
+                b"ai:tenant:application:agent:actor:session:resource:v1",
+            ])),
+            Frame::SimpleString(Bytes::from_static(b"EXTENSION_OK"))
+        );
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"AI.TEST", b"plain-key"])),
+            Frame::Error(Bytes::from_static(b"ERR key is not in the AI namespace"))
+        );
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"AI.TEST"])),
+            Frame::Error(Bytes::from_static(
+                b"ERR wrong number of arguments for 'ai.test' command",
+            ))
+        );
+    }
+
+    #[test]
+    fn extension_registry_rejects_invalid_duplicate_and_builtin_names() {
+        let dispatcher = dispatcher();
+        let invalid = Arc::new(TestExtension {
+            metadata: CommandMeta {
+                name: "INVALID",
+                read_only: true,
+                atomic: false,
+                min_args: 0,
+                max_args: 0,
+                timeout_ms: 0,
+                cost_class: CostClass::Low,
+                key_scope: CommandKeyScope::None,
+            },
+        });
+        assert_eq!(
+            dispatcher.register_extension(invalid),
+            Err(super::CommandRegistryError::InvalidName)
+        );
+
+        let write_extension = Arc::new(TestExtension {
+            metadata: CommandMeta {
+                name: "AI.WRITE",
+                read_only: false,
+                atomic: true,
+                min_args: 0,
+                max_args: 0,
+                timeout_ms: 0,
+                cost_class: CostClass::Medium,
+                key_scope: CommandKeyScope::None,
+            },
+        });
+        assert_eq!(
+            dispatcher.register_extension(write_extension),
+            Err(super::CommandRegistryError::WriteCommandRequiresPersistenceContract)
+        );
+
+        dispatcher
+            .register_extension(namespace_extension())
+            .expect("register extension");
+        assert_eq!(
+            dispatcher.register_extension(namespace_extension()),
+            Err(super::CommandRegistryError::DuplicateName)
+        );
+
+        let builtin = Arc::new(TestExtension {
+            metadata: CommandMeta {
+                name: "GET",
+                read_only: true,
+                atomic: false,
+                min_args: 0,
+                max_args: 0,
+                timeout_ms: 0,
+                cost_class: CostClass::Low,
+                key_scope: CommandKeyScope::None,
+            },
+        });
+        assert_eq!(
+            dispatcher.register_extension(builtin),
+            Err(super::CommandRegistryError::BuiltinName)
+        );
     }
 
     fn bulk(frame: Frame) -> Option<Bytes> {
