@@ -708,7 +708,7 @@ fn normalize_command_bytes(command: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn validate_builtin_reserved_keys(command: &[u8], arguments: &[Frame]) -> Result<(), Frame> {
-    let mut check = |index: usize| -> Result<(), Frame> {
+    let check = |index: usize| -> Result<(), Frame> {
         let Some(key) = arguments.get(index).and_then(frame_bytes) else {
             return Ok(());
         };

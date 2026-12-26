@@ -255,7 +255,7 @@ pub fn classify_key_with_limits(
 
 /// Returns whether a key is in the reserved Rudis system namespace.
 pub fn is_system_key(key: &[u8]) -> bool {
-    key == SYSTEM_PREFIX || key.starts_with(SYSTEM_PREFIX)
+    key.starts_with(SYSTEM_PREFIX)
 }
 
 fn validate_key_length(key: &[u8], max_key_bytes: usize) -> Result<(), NamespaceError> {
