@@ -69,6 +69,7 @@ pub fn context_internal_key(session_key: &[u8]) -> Bytes {
     Bytes::from(format!("__ai__:context:{hash:016x}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn append_message(
     context: &mut SessionContext,
     message_id: Bytes,

@@ -2919,7 +2919,11 @@ impl Dispatcher {
             {
                 return Some(request.clone());
             }
-            if arguments.get(7).and_then(frame_bytes)? != b"0" {
+            if !arguments
+                .get(7)
+                .and_then(frame_bytes)
+                .is_some_and(|ttl| ttl.as_ref() == b"0")
+            {
                 let Some(deadline) = self.database.expire_at_unix_ms(&internal_key) else {
                     return Some(request.clone());
                 };
