@@ -1526,7 +1526,7 @@ impl Dispatcher {
         }
         let expiration = if arguments.len() == 5 {
             match parse_context_expiration(arguments, 3) {
-                Ok((expiration, next_index)) if next_index == 5 => expiration,
+                Ok((expiration, 5)) => expiration,
                 Ok(_) => return error("ERR syntax error"),
                 Err(response) => return response,
             }
