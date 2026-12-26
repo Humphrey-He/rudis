@@ -200,7 +200,7 @@ pub fn encode(context: &SessionContext, limits: ResourceLimits) -> Result<Bytes,
             limits.max_message_content_bytes,
         )?;
         push_u64(&mut output, message.token_count);
-        push_u32(&mut output, message.importance_micros)?;
+        push_u32(&mut output, message.importance_micros as usize)?;
         push_bytes_list(
             &mut output,
             &message.evidence_ids,

@@ -1968,6 +1968,12 @@ impl Dispatcher {
             Err(IncrementError::InvalidStreamId | IncrementError::NonIncreasingStreamId) => {
                 error("ERR value is not an integer or out of range")
             }
+            Err(
+                error_value @ (IncrementError::InvalidContext
+                | IncrementError::ContextTooLarge
+                | IncrementError::ContextDuplicateConflict
+                | IncrementError::ContextTokenOverflow),
+            ) => storage_error(error_value),
         }
     }
 
