@@ -3043,7 +3043,7 @@ mod tests {
         let dispatcher = dispatcher();
         let invalid = Arc::new(TestExtension {
             metadata: CommandMeta {
-                name: "INVALID",
+                name: "AI TEST",
                 read_only: true,
                 atomic: false,
                 min_args: 0,
