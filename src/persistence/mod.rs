@@ -66,6 +66,15 @@ pub struct AofRewriteStatus {
     pub last_rewrite_duration_ms: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AofReplayDiagnostics {
+    pub file_size_bytes: u64,
+    pub valid_bytes: u64,
+    pub frame_count: usize,
+    pub repaired_tail_bytes: u64,
+    pub elapsed_ms: u64,
+}
+
 struct AofSharedState {
     rewriting: AtomicBool,
     file_size_bytes: AtomicU64,
@@ -820,9 +829,18 @@ pub async fn replay(
     path: impl AsRef<Path>,
     mut apply: impl FnMut(Frame) -> Frame,
 ) -> Result<usize, AofError> {
+    Ok(replay_with_diagnostics(path, apply).await?.frame_count)
+}
+
+pub async fn replay_with_diagnostics(
+    path: impl AsRef<Path>,
+    mut apply: impl FnMut(Frame) -> Frame,
+) -> Result<AofReplayDiagnostics, AofError> {
     let mut file = match OpenOptions::new().read(true).write(true).open(path).await {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(AofReplayDiagnostics::default())
+        }
         Err(error) => return Err(AofError::Io(error)),
     };
 
@@ -839,7 +857,9 @@ pub async fn replay(
 async fn scan_and_repair_tail(
     file: &mut File,
     mut apply: impl FnMut(Frame, usize) -> Result<(), AofError>,
-) -> Result<usize, AofError> {
+) -> Result<AofReplayDiagnostics, AofError> {
+    let started = Instant::now();
+    let original_file_size = file.metadata().await?.len();
     file.seek(io::SeekFrom::Start(0)).await?;
     let mut buffer = BytesMut::with_capacity(DEFAULT_BUFFER_CAPACITY);
     let mut applied = 0_usize;
@@ -868,12 +888,19 @@ async fn scan_and_repair_tail(
     }
 
     file.seek(io::SeekFrom::End(0)).await?;
-    Ok(applied)
+    let file_size_bytes = file.metadata().await?.len();
+    Ok(AofReplayDiagnostics {
+        file_size_bytes,
+        valid_bytes: valid_length,
+        frame_count: applied,
+        repaired_tail_bytes: original_file_size.saturating_sub(file_size_bytes),
+        elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{replay, AofError, AofWriter, AppendFsync};
+    use super::{replay, replay_with_diagnostics, AofError, AofWriter, AppendFsync};
     use crate::protocol::{Frame, ProtocolError};
     use crate::{cmd::Dispatcher, storage::ShardedDb, CommandExecutor};
     use bytes::{Bytes, BytesMut};
@@ -1119,15 +1146,20 @@ mod tests {
         fs::write(&truncated, contents).await.unwrap();
 
         let mut replayed = Vec::new();
+        let diagnostics = replay_with_diagnostics(&truncated, |frame| {
+            replayed.push(frame);
+            Frame::SimpleString(Bytes::from_static(b"OK"))
+        })
+        .await
+        .unwrap();
+        assert_eq!(diagnostics.frame_count, 1);
+        assert_eq!(diagnostics.valid_bytes, valid_prefix.len() as u64);
+        assert_eq!(diagnostics.file_size_bytes, valid_prefix.len() as u64);
         assert_eq!(
-            replay(&truncated, |frame| {
-                replayed.push(frame);
-                Frame::SimpleString(Bytes::from_static(b"OK"))
-            })
-            .await
-            .unwrap(),
-            1
+            diagnostics.repaired_tail_bytes,
+            (contents.len() - valid_prefix.len()) as u64
         );
+        assert!(diagnostics.elapsed_ms < 10_000);
         assert_eq!(replayed, vec![first]);
         assert_eq!(fs::read(&truncated).await.unwrap(), valid_prefix);
         fs::remove_file(truncated).await.unwrap();

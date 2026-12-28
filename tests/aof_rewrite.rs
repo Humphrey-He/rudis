@@ -1,7 +1,7 @@
 use bytes::{Bytes, BytesMut};
 use rudis::{
     cmd::Dispatcher,
-    persistence::{replay, AofWriter, AppendFsync},
+    persistence::{replay, replay_with_diagnostics, AofWriter, AppendFsync},
     protocol::{Frame, Parser},
     storage::{DataValue, ShardedDb},
     CommandExecutor,
@@ -405,6 +405,90 @@ async fn background_rewrite_compacts_aof_and_restores_concurrent_writes() {
             .map(|snapshot| snapshot.value),
         Some(DataValue::Stream(_))
     ));
+
+    fs::remove_file(&path).await.expect("remove temporary AOF");
+}
+
+#[tokio::test]
+async fn long_aof_cold_start_reports_large_key_recovery_diagnostics() {
+    const HISTORY_WRITE_COUNT: usize = 25_000;
+    const LARGE_VALUE_BYTES: usize = 4 * 1024 * 1024;
+
+    let path = temporary_path();
+    let (writer, writer_task) = AofWriter::start(&path, AppendFsync::No, AOF_QUEUE_CAPACITY)
+        .await
+        .expect("start AOF writer");
+    let database = Arc::new(ShardedDb::new(64).expect("create database"));
+    let dispatcher = Dispatcher::with_aof(Arc::clone(&database), writer.clone());
+    let large_value = Bytes::from(vec![b'x'; LARGE_VALUE_BYTES]);
+
+    assert_success(
+        &dispatcher,
+        owned_command([
+            Bytes::from_static(b"SET"),
+            Bytes::from_static(b"recovery:large"),
+            large_value.clone(),
+        ]),
+    )
+    .await;
+    for index in 0..HISTORY_WRITE_COUNT {
+        assert_success(
+            &dispatcher,
+            owned_command([
+                Bytes::from_static(b"SET"),
+                Bytes::from(format!("recovery:history:{index:05}")),
+                Bytes::from(format!("value-{index}")),
+            ]),
+        )
+        .await;
+    }
+
+    drop(dispatcher);
+    drop(writer);
+    writer_task
+        .await
+        .expect("join AOF writer task")
+        .expect("AOF writer should flush the long log");
+
+    let restored_database = Arc::new(ShardedDb::new(64).expect("create recovery database"));
+    let restored_dispatcher = Dispatcher::new(Arc::clone(&restored_database));
+    let recovery_started = Instant::now();
+    let diagnostics =
+        replay_with_diagnostics(&path, |frame| restored_dispatcher.execute_sync(frame))
+            .await
+            .expect("replay long AOF");
+    let wall_elapsed_ms = u64::try_from(recovery_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let frames_per_second = diagnostics
+        .frame_count
+        .saturating_mul(1_000)
+        .checked_div(diagnostics.elapsed_ms.max(1) as usize)
+        .unwrap_or(0);
+    println!(
+        "R3_AOF_RECOVERY file_size_bytes={} valid_bytes={} frame_count={} repaired_tail_bytes={} replay_elapsed_ms={} wall_elapsed_ms={} frames_per_second={}",
+        diagnostics.file_size_bytes,
+        diagnostics.valid_bytes,
+        diagnostics.frame_count,
+        diagnostics.repaired_tail_bytes,
+        diagnostics.elapsed_ms,
+        wall_elapsed_ms,
+        frames_per_second,
+    );
+
+    assert_eq!(
+        diagnostics.frame_count,
+        HISTORY_WRITE_COUNT + 1,
+        "every historical write and the large value must be replayed"
+    );
+    assert_eq!(diagnostics.file_size_bytes, diagnostics.valid_bytes);
+    assert_eq!(diagnostics.repaired_tail_bytes, 0);
+    assert_eq!(
+        restored_dispatcher.execute_sync(command(&[b"GET", b"recovery:large"])),
+        Frame::BulkString(Some(large_value))
+    );
+    assert_eq!(
+        restored_dispatcher.execute_sync(command(&[b"GET", b"recovery:history:24999",])),
+        Frame::BulkString(Some(Bytes::from_static(b"value-24999")))
+    );
 
     fs::remove_file(&path).await.expect("remove temporary AOF");
 }

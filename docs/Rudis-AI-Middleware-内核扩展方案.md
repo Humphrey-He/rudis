@@ -25,7 +25,7 @@
 | 命令元数据、扩展命令注册和 Namespace 校验 | 已交付并通过云端门禁 |
 | R2 Context 原语、资源上限和 AOF Rewrite 恢复 | 已交付并通过云端门禁 |
 | R3 单机 Lease、fencing token 和 AOF Rewrite 恢复 | 已交付并通过云端门禁 |
-| R3 单机 Idempotency、Run State、TTL 和 AOF Rewrite 恢复 | 当前工作树实现，等待云端门禁 |
+| R3 单机 Idempotency、Run State、TTL 和 AOF Rewrite 恢复 | 已交付并通过云端门禁 |
 
 ### 0.2 设计中但尚未实现的能力
 
@@ -1121,6 +1121,7 @@ R1 默认资源上限为 128 个扩展参数、单参数 512 KiB、单次扩展�
 - 已交付单机 Idempotency，要求正 TTL 并保留首次 fingerprint/result。
 - 已交付单机 Run State 状态机，包含状态迁移、取消和 AOF Rewrite 恢复语义。
 - 为每个状态转换定义过期、重试、重复请求和 AOF 语义。
+- AOF 冷启动提供重放帧数、有效字节、尾部修复字节数和耗时诊断，长日志与大 Key 恢复通过云端集成测试测量。
 
 ### R4，事件、成本和 SLS
 
