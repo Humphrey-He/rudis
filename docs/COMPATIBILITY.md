@@ -253,6 +253,8 @@ Run State 内部键使用 `__ai__:run` 系统键空间，普通命令和管理�
 
 `tests/r4_stability.rs` 额外测量 128 次连接 churn、32 次有限阻塞读取、2,000 次 AOF `everysec` 写入和 Rewrite 期间 1,000 次并发写入。每项结果都包含成功数、错误数、重放帧数或 P50/P95/P99 延迟，并由 CI 发布。
 
+`tests/r4_release_benchmark.py` 直接启动发布二进制，测量实际 TCP 链路上的核心命令延迟，并对 P99 设置回归阈值。`tests/r4_soak.py` 运行 45 秒发布二进制 soak，覆盖计数写入、连接 churn、AOF `everysec`、Rewrite 和重启恢复。
+
 ## 明确不支持的边界（Non-Goals）
 
 1. **协议/拓扑**：RESP3、HELLO 协商、Redis Cluster/CLUSTER、Replication/REPLICAOF/SLAVEOF/PSYNC、Sentinel、自动故障切换、跨节点一致性或高可用。

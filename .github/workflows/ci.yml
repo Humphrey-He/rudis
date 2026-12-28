@@ -174,6 +174,29 @@ jobs:
           sudo apt-get install --yes redis-tools
       - name: Build release binary
         run: cargo build --release
+      - name: Run release R4 performance baseline
+        run: python tests/r4_release_benchmark.py --binary target/release/rudis | tee /tmp/rudis-release-r4.log
+      - name: Run release R4 soak
+        run: python tests/r4_soak.py --binary target/release/rudis --duration-seconds 45 | tee -a /tmp/rudis-release-r4.log
+      - name: Publish release R4 diagnostics
+        run: |
+          baseline=$(grep -E 'R4_RELEASE_PERFORMANCE ' /tmp/rudis-release-r4.log | tail -n 1 || true)
+          soak=$(grep -E 'R4_RELEASE_SOAK ' /tmp/rudis-release-r4.log | tail -n 1 || true)
+          if [ -z "$baseline" ] || [ -z "$soak" ]; then
+            echo "release R4 diagnostics were not emitted" >&2
+            exit 1
+          fi
+          {
+            echo "### Release R4 performance baseline"
+            echo
+            echo "\`$baseline\`"
+            echo
+            echo "### Release R4 soak"
+            echo
+            echo "\`$soak\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice file=tests/r4_release_benchmark.py,line=1,title=Release R4 performance::$baseline"
+          echo "::notice file=tests/r4_soak.py,line=1,title=Release R4 soak::$soak"
       - name: Run cloud benchmark smoke tests
         run: python tests/admin_listener_benchmark.py
       - name: Download Go compatibility dependencies
