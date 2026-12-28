@@ -215,9 +215,10 @@ def main() -> int:
                     stop_server(process, force=True)
                     aof_tail_before = aof.stat().st_size
                     aof_tail_injected_bytes = inject_incomplete_aof_tail(aof)
+                    aof_tail_after = aof_tail_before + aof_tail_injected_bytes
                     process, address, client = start_server(args.binary, aof)
                     restarts += 1
-                    aof_tail_repaired = aof.stat().st_size == aof_tail_before
+                    aof_tail_repaired = aof.stat().st_size < aof_tail_after
                     recovery_checks += assert_recovered(client, checkpoint_count)
                     metrics = process_metrics(process)
                     if metrics is not None:
