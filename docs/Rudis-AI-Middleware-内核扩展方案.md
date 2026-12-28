@@ -24,6 +24,7 @@
 | Prometheus `/metrics` 源码端点 | 已交付并通过云端门禁 |
 | 命令元数据、扩展命令注册和 Namespace 校验 | 已交付并通过云端门禁 |
 | R2 Context 原语、资源上限和 AOF Rewrite 恢复 | 已交付并通过云端门禁 |
+| R3 单机 Lease、fencing token 和 AOF Rewrite 恢复 | 已交付并通过云端门禁 |
 
 ### 0.2 设计中但尚未实现的能力
 
@@ -32,7 +33,7 @@
 | RESP3 和流式响应 | 未实现 |
 | `AI.MEMORY.*`、未纳入 R2 的 `AI.SUMMARY.*` / `AI.CONTEXT.*` 命令 | 未实现 |
 | `AiValue`、Message、Memory、Summary、Cache、RunState 等专用类型 | 未实现 |
-| Lease、fencing token、Idempotency、Run State、Token Bucket | 未实现 |
+| Idempotency、Run State、Token Bucket | 未实现 |
 | AI 事件、Cost、SLS、Eval 信号和窗口聚合 | 未实现 |
 | AUTH、ACL、TLS 和 Namespace ACL | 未实现 |
 | 通用 AI 扩展命令的 AOF 重放和 Rewrite 语义 | 未实现，R2 Context 内置命令已支持 |
@@ -1115,7 +1116,8 @@ R1 默认资源上限为 128 个扩展参数、单参数 512 KiB、单次扩展�
 ### R3，Agent 原子原语
 
 - 复用现有单键 CAS 的原子写入路径，补充版本字段语义。
-- 独立实现 Lease、Fence Token、Idempotency 和 Run State 状态机。
+- 已交付单机 Lease、Fence Token 及其 AOF Rewrite 恢复语义。
+- 后续独立实现 Idempotency 和 Run State 状态机。
 - 为每个状态转换定义过期、重试、重复请求和 AOF 语义。
 
 ### R4，事件、成本和 SLS

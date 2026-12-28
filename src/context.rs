@@ -3,8 +3,25 @@ use bytes::Bytes;
 use thiserror::Error;
 
 const MAGIC: &[u8; 5] = b"RCTX2";
+const LEASE_MAGIC: &[u8; 4] = b"RLS1";
 const IMPORTANCE_SCALE: u32 = 1_000_000;
 const MAX_ENCODED_COUNT: usize = 65_536;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaseValue {
+    pub owner: Bytes,
+    pub fence_token: u64,
+    pub acquired_at_unix_ms: u64,
+    pub expires_at_unix_ms: u64,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum LeaseError {
+    #[error("lease encoding is malformed")]
+    Malformed,
+    #[error("lease value exceeds the configured resource limit")]
+    TooLarge,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContextMessage {
@@ -61,12 +78,93 @@ pub enum ContextError {
 }
 
 pub fn context_internal_key(session_key: &[u8]) -> Bytes {
+    internal_key(b"__ai__:context:", session_key)
+}
+
+pub fn lease_internal_key(resource: &[u8]) -> Bytes {
+    internal_key(b"__ai__:lease:", resource)
+}
+
+pub fn lease_sequence_internal_key(resource: &[u8]) -> Bytes {
+    internal_key(b"__ai__:lease-seq:", resource)
+}
+
+fn internal_key(prefix: &[u8], value: &[u8]) -> Bytes {
     let mut hash = 0xcbf29ce484222325u64;
-    for byte in session_key {
+    for byte in value {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    Bytes::from(format!("__ai__:context:{hash:016x}"))
+    let prefix = std::str::from_utf8(prefix).unwrap_or("__ai__:internal:");
+    Bytes::from(format!("{prefix}{hash:016x}"))
+}
+
+pub fn encode_lease(value: &LeaseValue, limits: ResourceLimits) -> Result<Bytes, LeaseError> {
+    if value.owner.is_empty() || value.owner.len() > limits.max_context_identifier_bytes {
+        return Err(LeaseError::TooLarge);
+    }
+    let mut output = Vec::new();
+    output.extend_from_slice(LEASE_MAGIC);
+    push_bytes(
+        &mut output,
+        &value.owner,
+        limits.max_context_identifier_bytes,
+    )
+    .map_err(|_| LeaseError::TooLarge)?;
+    push_u64(&mut output, value.fence_token);
+    push_u64(&mut output, value.acquired_at_unix_ms);
+    push_u64(&mut output, value.expires_at_unix_ms);
+    if output.len() > limits.max_session_context_bytes {
+        return Err(LeaseError::TooLarge);
+    }
+    Ok(Bytes::from(output))
+}
+
+pub fn decode_lease(value: &[u8], limits: ResourceLimits) -> Result<LeaseValue, LeaseError> {
+    if value.len() > limits.max_session_context_bytes || value.len() < LEASE_MAGIC.len() {
+        return Err(LeaseError::TooLarge);
+    }
+    let mut cursor = Cursor::new(value);
+    if cursor
+        .take(LEASE_MAGIC.len())
+        .map_err(|_| LeaseError::Malformed)?
+        != LEASE_MAGIC
+    {
+        return Err(LeaseError::Malformed);
+    }
+    let owner = cursor
+        .bytes(limits.max_context_identifier_bytes)
+        .map_err(|error| {
+            if error == ContextError::TooLarge {
+                LeaseError::TooLarge
+            } else {
+                LeaseError::Malformed
+            }
+        })?;
+    let lease = LeaseValue {
+        owner,
+        fence_token: cursor.u64().map_err(|_| LeaseError::Malformed)?,
+        acquired_at_unix_ms: cursor.u64().map_err(|_| LeaseError::Malformed)?,
+        expires_at_unix_ms: cursor.u64().map_err(|_| LeaseError::Malformed)?,
+    };
+    if !cursor.is_empty() || lease.owner.is_empty() {
+        return Err(LeaseError::Malformed);
+    }
+    Ok(lease)
+}
+
+pub fn encode_lease_sequence(sequence: u64) -> Bytes {
+    Bytes::from(sequence.to_string())
+}
+
+pub fn decode_lease_sequence(value: &[u8]) -> Result<u64, LeaseError> {
+    if value.is_empty() {
+        return Err(LeaseError::Malformed);
+    }
+    std::str::from_utf8(value)
+        .map_err(|_| LeaseError::Malformed)?
+        .parse::<u64>()
+        .map_err(|_| LeaseError::Malformed)
 }
 
 #[allow(clippy::too_many_arguments)]

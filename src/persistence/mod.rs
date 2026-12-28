@@ -688,6 +688,7 @@ fn snapshot_commands(entry: AofSnapshotEntry) -> Vec<Frame> {
     let mut commands = Vec::new();
     let key = entry.key;
     let is_context_key = key.starts_with(b"__ai__:context:");
+    let is_lease_key = key.starts_with(b"__ai__:lease:") || key.starts_with(b"__ai__:lease-seq:");
     match entry.value {
         DataValue::String(value) => {
             if is_context_key {
@@ -696,6 +697,14 @@ fn snapshot_commands(entry: AofSnapshotEntry) -> Vec<Frame> {
                     key.clone(),
                     value,
                 ];
+                if let Some(deadline) = entry.expires_at_unix_ms {
+                    arguments.push(Bytes::from_static(b"PXAT"));
+                    arguments.push(Bytes::from(deadline.to_string()));
+                }
+                commands.push(command_frame(&arguments));
+            } else if is_lease_key {
+                let mut arguments =
+                    vec![Bytes::from_static(b"AI.LEASE.RESTORE"), key.clone(), value];
                 if let Some(deadline) = entry.expires_at_unix_ms {
                     arguments.push(Bytes::from_static(b"PXAT"));
                     arguments.push(Bytes::from(deadline.to_string()));
@@ -765,7 +774,7 @@ fn snapshot_commands(entry: AofSnapshotEntry) -> Vec<Frame> {
             }
         }
     }
-    if !is_context_key {
+    if !is_context_key && !is_lease_key {
         if let Some(deadline) = entry.expires_at_unix_ms {
             commands.push(command_frame(&[
                 Bytes::from_static(b"PEXPIREAT"),

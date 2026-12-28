@@ -1,7 +1,9 @@
 use crate::context::{
-    append_message, context_internal_key, decode as decode_context, encode as encode_context,
-    parse_id_list, parse_importance, set_summary, ContextError, ContextMessage, ContextSummary,
-    SessionContext, SummaryOutcome,
+    append_message, context_internal_key, decode as decode_context, decode_lease,
+    decode_lease_sequence, encode as encode_context, encode_lease, encode_lease_sequence,
+    lease_internal_key, lease_sequence_internal_key, parse_id_list, parse_importance, set_summary,
+    ContextError, ContextMessage, ContextSummary, LeaseError, LeaseValue, SessionContext,
+    SummaryOutcome,
 };
 use crate::metrics::MetricsRegistry;
 use crate::namespace::{classify_key_with_limits, is_system_key, ResourceLimits};
@@ -604,6 +606,46 @@ const BUILTIN_COMMAND_METADATA: &[CommandMeta] = &[
     },
     CommandMeta {
         name: "AI.CONTEXT.RESTORE",
+        read_only: false,
+        atomic: true,
+        min_args: 2,
+        max_args: 4,
+        timeout_ms: 0,
+        cost_class: CostClass::High,
+        key_scope: CommandKeyScope::SystemKey(1),
+    },
+    CommandMeta {
+        name: "AI.LEASE.ACQUIRE",
+        read_only: false,
+        atomic: true,
+        min_args: 3,
+        max_args: 4,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::NamespaceKey(1),
+    },
+    CommandMeta {
+        name: "AI.LEASE.RENEW",
+        read_only: false,
+        atomic: true,
+        min_args: 4,
+        max_args: 5,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::NamespaceKey(1),
+    },
+    CommandMeta {
+        name: "AI.LEASE.RELEASE",
+        read_only: false,
+        atomic: true,
+        min_args: 3,
+        max_args: 3,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::NamespaceKey(1),
+    },
+    CommandMeta {
+        name: "AI.LEASE.RESTORE",
         read_only: false,
         atomic: true,
         min_args: 2,
@@ -1291,6 +1333,46 @@ impl Dispatcher {
             }
             return self.ai_context_restore(&arguments);
         }
+        if command_bytes.eq_ignore_ascii_case(b"AI.LEASE.ACQUIRE") {
+            if let Err(response) = validate_key_scope(
+                CommandKeyScope::NamespaceKey(1),
+                &arguments,
+                self.resource_limits(),
+            ) {
+                return response;
+            }
+            return self.ai_lease_acquire(&arguments);
+        }
+        if command_bytes.eq_ignore_ascii_case(b"AI.LEASE.RENEW") {
+            if let Err(response) = validate_key_scope(
+                CommandKeyScope::NamespaceKey(1),
+                &arguments,
+                self.resource_limits(),
+            ) {
+                return response;
+            }
+            return self.ai_lease_renew(&arguments);
+        }
+        if command_bytes.eq_ignore_ascii_case(b"AI.LEASE.RELEASE") {
+            if let Err(response) = validate_key_scope(
+                CommandKeyScope::NamespaceKey(1),
+                &arguments,
+                self.resource_limits(),
+            ) {
+                return response;
+            }
+            return self.ai_lease_release(&arguments);
+        }
+        if command_bytes.eq_ignore_ascii_case(b"AI.LEASE.RESTORE") {
+            if let Err(response) = validate_key_scope(
+                CommandKeyScope::SystemKey(1),
+                &arguments,
+                self.resource_limits(),
+            ) {
+                return response;
+            }
+            return self.ai_lease_restore(&arguments);
+        }
 
         if let Some(response) = self.registry.execute(command_bytes, &arguments) {
             return response;
@@ -1540,6 +1622,232 @@ impl Dispatcher {
         ) {
             Ok(()) => simple_string(b"OK"),
             Err(_) => error("ERR context TTL is out of range"),
+        }
+    }
+
+    fn ai_lease_acquire(&self, arguments: &[Frame]) -> Frame {
+        if arguments.len() != 4 && arguments.len() != 5 {
+            return wrong_arity("ai.lease.acquire");
+        }
+        let Some(resource) = arguments.get(1).and_then(frame_bytes) else {
+            return error("ERR invalid namespace key argument");
+        };
+        let Some(owner) = arguments.get(2).and_then(frame_bytes).cloned() else {
+            return error("ERR invalid lease owner");
+        };
+        if owner.is_empty() || owner.len() > self.resource_limits().max_context_identifier_bytes {
+            return error("ERR lease owner exceeds the configured resource limit");
+        }
+        let (expiration, next_index) = match parse_lease_expiration(arguments, 3) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        if next_index != arguments.len() {
+            return error("ERR syntax error");
+        }
+        let Some(expiration) = expiration else {
+            return error("ERR lease ttl must be greater than zero");
+        };
+        let key = lease_internal_key(resource);
+        let current = match self.database.get(&key) {
+            Ok(Some(value)) => match decode_lease(&value, self.resource_limits()) {
+                Ok(value) => Some(value),
+                Err(error_value) => return lease_error_frame(error_value),
+            },
+            Ok(None) => None,
+            Err(error_value) => return storage_error(error_value),
+        };
+        if let Some(current) = current {
+            return lease_status_frame(false, current.fence_token, self.database.pttl(&key));
+        }
+
+        let sequence_key = lease_sequence_internal_key(resource);
+        let fence_token = match self.database.update_string(sequence_key, None, |current| {
+            let previous = current
+                .as_deref()
+                .map(|value| decode_lease_sequence(value).map_err(|_| StorageError::InvalidContext))
+                .transpose()?
+                .unwrap_or(0);
+            let next = previous
+                .checked_add(1)
+                .ok_or(StorageError::ContextTokenOverflow)?;
+            Ok((Some(encode_lease_sequence(next)), next))
+        }) {
+            Ok(value) => value,
+            Err(error_value) => return lease_storage_frame(error_value),
+        };
+        let now = current_unix_time_ms();
+        let Some(ttl_ms) = u64::try_from(expiration.as_millis()).ok() else {
+            return error("ERR lease ttl is out of range");
+        };
+        let Some(expires_at) = now.checked_add(ttl_ms) else {
+            return error("ERR lease ttl is out of range");
+        };
+        let value = match encode_lease(
+            &LeaseValue {
+                owner,
+                fence_token,
+                acquired_at_unix_ms: now,
+                expires_at_unix_ms: expires_at,
+            },
+            self.resource_limits(),
+        ) {
+            Ok(value) => value,
+            Err(error_value) => return lease_error_frame(error_value),
+        };
+        if self
+            .database
+            .set_value_with_ttl(
+                key.clone(),
+                crate::storage::DataValue::String(value),
+                Some(expiration),
+            )
+            .is_err()
+        {
+            return error("ERR lease ttl is out of range");
+        }
+        lease_status_frame(true, fence_token, self.database.pttl(&key))
+    }
+
+    fn ai_lease_renew(&self, arguments: &[Frame]) -> Frame {
+        if arguments.len() != 5 && arguments.len() != 6 {
+            return wrong_arity("ai.lease.renew");
+        }
+        let Some(resource) = arguments.get(1).and_then(frame_bytes) else {
+            return error("ERR invalid namespace key argument");
+        };
+        let Some(owner) = arguments.get(2).and_then(frame_bytes) else {
+            return error("ERR invalid lease owner");
+        };
+        let Some(token) = arguments.get(3).and_then(frame_bytes) else {
+            return error("ERR invalid lease fencing token");
+        };
+        let Ok(token) = parse_nonnegative_integer(token) else {
+            return error("ERR invalid lease fencing token");
+        };
+        let (expiration, next_index) = match parse_lease_expiration(arguments, 4) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        if next_index != arguments.len() {
+            return error("ERR syntax error");
+        }
+        let Some(expiration) = expiration else {
+            return error("ERR lease ttl must be greater than zero");
+        };
+        let key = lease_internal_key(resource);
+        let current = match self.database.get(&key) {
+            Ok(Some(value)) => match decode_lease(&value, self.resource_limits()) {
+                Ok(value) => value,
+                Err(error_value) => return lease_error_frame(error_value),
+            },
+            Ok(None) => return Frame::Integer(0),
+            Err(error_value) => return storage_error(error_value),
+        };
+        if current.owner.as_ref() != owner || current.fence_token != token {
+            return Frame::Integer(0);
+        }
+        let now = current_unix_time_ms();
+        let Some(ttl_ms) = u64::try_from(expiration.as_millis()).ok() else {
+            return error("ERR lease ttl is out of range");
+        };
+        let Some(expires_at) = now.checked_add(ttl_ms) else {
+            return error("ERR lease ttl is out of range");
+        };
+        let value = match encode_lease(
+            &LeaseValue {
+                owner: current.owner,
+                fence_token: current.fence_token,
+                acquired_at_unix_ms: current.acquired_at_unix_ms,
+                expires_at_unix_ms: expires_at,
+            },
+            self.resource_limits(),
+        ) {
+            Ok(value) => value,
+            Err(error_value) => return lease_error_frame(error_value),
+        };
+        if self
+            .database
+            .set_value_with_ttl(
+                key.clone(),
+                crate::storage::DataValue::String(value),
+                Some(expiration),
+            )
+            .is_err()
+        {
+            return error("ERR lease ttl is out of range");
+        }
+        lease_status_frame(true, token, self.database.pttl(&key))
+    }
+
+    fn ai_lease_release(&self, arguments: &[Frame]) -> Frame {
+        if arguments.len() != 4 {
+            return wrong_arity("ai.lease.release");
+        }
+        let Some(resource) = arguments.get(1).and_then(frame_bytes) else {
+            return error("ERR invalid namespace key argument");
+        };
+        let Some(owner) = arguments.get(2).and_then(frame_bytes) else {
+            return error("ERR invalid lease owner");
+        };
+        let Some(token) = arguments.get(3).and_then(frame_bytes) else {
+            return error("ERR invalid lease fencing token");
+        };
+        let Ok(token) = parse_nonnegative_integer(token) else {
+            return error("ERR invalid lease fencing token");
+        };
+        let key = lease_internal_key(resource);
+        let current = match self.database.get(&key) {
+            Ok(Some(value)) => match decode_lease(&value, self.resource_limits()) {
+                Ok(value) => value,
+                Err(error_value) => return lease_error_frame(error_value),
+            },
+            Ok(None) => return Frame::Integer(0),
+            Err(error_value) => return storage_error(error_value),
+        };
+        if current.owner.as_ref() != owner || current.fence_token != token {
+            return Frame::Integer(0);
+        }
+        Frame::Integer(if self.database.delete_key(&key) { 1 } else { 0 })
+    }
+
+    fn ai_lease_restore(&self, arguments: &[Frame]) -> Frame {
+        if arguments.len() != 3 && arguments.len() != 5 {
+            return wrong_arity("ai.lease.restore");
+        }
+        let Some(key) = arguments.get(1).and_then(frame_bytes).cloned() else {
+            return error("ERR invalid system key argument");
+        };
+        let Some(value) = arguments.get(2).and_then(frame_bytes).cloned() else {
+            return error("ERR invalid lease value");
+        };
+        if key.starts_with(b"__ai__:lease-seq:") {
+            if decode_lease_sequence(&value).is_err() {
+                return error("ERR malformed Rudis lease sequence");
+            }
+        } else if key.starts_with(b"__ai__:lease:") {
+            if decode_lease(&value, self.resource_limits()).is_err() {
+                return error("ERR malformed Rudis lease value");
+            }
+        } else {
+            return error("ERR invalid Rudis lease system key");
+        }
+        let expiration = if arguments.len() == 5 {
+            match parse_context_expiration(arguments, 3) {
+                Ok((expiration, 5)) => expiration,
+                Ok(_) => return error("ERR syntax error"),
+                Err(response) => return response,
+            }
+        } else {
+            None
+        };
+        match self.database.set_value_with_ttl(
+            key,
+            crate::storage::DataValue::String(value),
+            expiration,
+        ) {
+            Ok(()) => simple_string(b"OK"),
+            Err(_) => error("ERR lease TTL is out of range"),
         }
     }
 
@@ -2945,6 +3253,31 @@ impl Dispatcher {
             }
             return Some(request.clone());
         }
+        if command.eq_ignore_ascii_case(b"AI.LEASE.ACQUIRE")
+            || command.eq_ignore_ascii_case(b"AI.LEASE.RENEW")
+        {
+            let ttl_index = if command.eq_ignore_ascii_case(b"AI.LEASE.ACQUIRE") {
+                3
+            } else {
+                4
+            };
+            let resource = frame_bytes(arguments.get(1)?)?;
+            if arguments
+                .get(ttl_index)
+                .and_then(frame_bytes)?
+                .eq_ignore_ascii_case(b"PXAT")
+            {
+                return Some(request.clone());
+            }
+            let lease_key = lease_internal_key(resource);
+            let Some(deadline) = self.database.expire_at_unix_ms(&lease_key) else {
+                return Some(request.clone());
+            };
+            let mut canonical_arguments = arguments.clone();
+            *canonical_arguments.get_mut(ttl_index)? = bulk(Bytes::from_static(b"PXAT"));
+            canonical_arguments.insert(ttl_index + 1, bulk(Bytes::from(deadline.to_string())));
+            return Some(Frame::Array(Some(canonical_arguments)));
+        }
         if command.eq_ignore_ascii_case(b"EXPIRE") || command.eq_ignore_ascii_case(b"PEXPIRE") {
             let key = frame_bytes(arguments.get(1)?)?.clone();
             return Some(match self.database.expire_at_unix_ms(&key) {
@@ -3025,6 +3358,20 @@ fn parse_context_expiration(
         return Ok((None, index + 1));
     }
     Ok((Some(Duration::from_secs(seconds)), index + 1))
+}
+
+fn parse_lease_expiration(
+    arguments: &[Frame],
+    index: usize,
+) -> Result<(Option<Duration>, usize), Frame> {
+    parse_context_expiration(arguments, index)
+}
+
+fn current_unix_time_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis().try_into().unwrap_or(u64::MAX))
+        .unwrap_or(0)
 }
 
 fn render_context_window(
@@ -3164,6 +3511,39 @@ fn context_storage_frame(error_value: SetIfEqualError) -> Frame {
     }
 }
 
+fn lease_status_frame(updated: bool, fence_token: u64, ttl_ms: i64) -> Frame {
+    Frame::Array(Some(vec![
+        Frame::Integer(if updated { 1 } else { 0 }),
+        Frame::Integer(i64::try_from(fence_token).unwrap_or(i64::MAX)),
+        Frame::Integer(ttl_ms.max(0)),
+    ]))
+}
+
+fn lease_error_frame(error_value: LeaseError) -> Frame {
+    match error_value {
+        LeaseError::Malformed => error("ERR malformed Rudis lease value"),
+        LeaseError::TooLarge => {
+            error("ERR Rudis lease value exceeds the configured resource limit")
+        }
+    }
+}
+
+fn lease_storage_frame(error_value: SetIfEqualError) -> Frame {
+    match error_value {
+        SetIfEqualError::Storage(StorageError::InvalidContext) => {
+            error("ERR malformed Rudis lease value")
+        }
+        SetIfEqualError::Storage(StorageError::ContextTooLarge) => {
+            error("ERR Rudis lease value exceeds the configured resource limit")
+        }
+        SetIfEqualError::Storage(StorageError::ContextTokenOverflow) => {
+            error("ERR lease fencing token would overflow")
+        }
+        SetIfEqualError::Storage(error_value) => storage_error(error_value),
+        SetIfEqualError::Expiration(_) => error("ERR lease TTL is out of range"),
+    }
+}
+
 fn frame_bytes(frame: &Frame) -> Option<&Bytes> {
     match frame {
         Frame::BulkString(Some(bytes)) | Frame::SimpleString(bytes) => Some(bytes),
@@ -3207,6 +3587,19 @@ fn rewrite_keys(request: &Frame) -> Vec<Bytes> {
             .and_then(frame_bytes)
             .map(|key| vec![context_internal_key(key)])
             .unwrap_or_default();
+    }
+    if command.eq_ignore_ascii_case(b"AI.LEASE.ACQUIRE")
+        || command.eq_ignore_ascii_case(b"AI.LEASE.RENEW")
+        || command.eq_ignore_ascii_case(b"AI.LEASE.RELEASE")
+    {
+        let Some(resource) = arguments.get(1).and_then(frame_bytes) else {
+            return Vec::new();
+        };
+        let mut keys = vec![lease_internal_key(resource)];
+        if command.eq_ignore_ascii_case(b"AI.LEASE.ACQUIRE") {
+            keys.push(lease_sequence_internal_key(resource));
+        }
+        return keys;
     }
     if is_write_command(request) && !command.eq_ignore_ascii_case(b"BGREWRITEAOF") {
         return arguments
@@ -3493,6 +3886,10 @@ fn is_write_command(request: &Frame) -> bool {
         b"AI.MSG.ADD",
         b"AI.SUMMARY.SET",
         b"AI.CONTEXT.RESTORE",
+        b"AI.LEASE.ACQUIRE",
+        b"AI.LEASE.RENEW",
+        b"AI.LEASE.RELEASE",
+        b"AI.LEASE.RESTORE",
         b"BGREWRITEAOF",
     ]
     .iter()
@@ -3544,6 +3941,18 @@ fn is_successful_mutation(request: &Frame, response: &Frame) -> bool {
         return matches!(response, Frame::Integer(1));
     }
     if command.eq_ignore_ascii_case(b"AI.CONTEXT.RESTORE") {
+        return matches!(response, Frame::SimpleString(value) if value.as_ref() == b"OK");
+    }
+    if command.eq_ignore_ascii_case(b"AI.LEASE.ACQUIRE")
+        || command.eq_ignore_ascii_case(b"AI.LEASE.RENEW")
+    {
+        return matches!(response, Frame::Array(Some(values))
+            if values.len() == 3 && values.first() == Some(&Frame::Integer(1)));
+    }
+    if command.eq_ignore_ascii_case(b"AI.LEASE.RELEASE") {
+        return matches!(response, Frame::Integer(1));
+    }
+    if command.eq_ignore_ascii_case(b"AI.LEASE.RESTORE") {
         return matches!(response, Frame::SimpleString(value) if value.as_ref() == b"OK");
     }
     if command.eq_ignore_ascii_case(b"LPOP") || command.eq_ignore_ascii_case(b"RPOP") {
@@ -3675,7 +4084,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     fn dispatcher() -> Dispatcher {
         Dispatcher::new(Arc::new(ShardedDb::new(8).unwrap()))
@@ -4551,6 +4960,88 @@ mod tests {
         assert_eq!(record[0], bulk_frame(b"AI.MSG.ADD"));
         assert_eq!(record[7], bulk_frame(b"PXAT"));
         assert!(matches!(&record[8], Frame::BulkString(Some(_))));
+    }
+
+    #[test]
+    fn r3_lease_lifecycle_fences_and_rejects_stale_owners() {
+        let dispatcher = dispatcher();
+        let key = b"ai:t:a:g:r:s:lease:v1";
+        let acquired =
+            dispatcher.execute_sync(command(&[b"AI.LEASE.ACQUIRE", key, b"owner-1", b"30"]));
+        let Frame::Array(Some(values)) = acquired else {
+            panic!("expected lease acquire response");
+        };
+        assert_eq!(values[0], Frame::Integer(1));
+        let Frame::Integer(token) = values[1] else {
+            panic!("expected lease fencing token");
+        };
+        assert_eq!(token, 1);
+
+        let conflict =
+            dispatcher.execute_sync(command(&[b"AI.LEASE.ACQUIRE", key, b"owner-2", b"30"]));
+        assert!(matches!(
+            conflict,
+            Frame::Array(Some(values)) if values[0] == Frame::Integer(0) && values[1] == Frame::Integer(1)
+        ));
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"AI.LEASE.RENEW", key, b"owner-2", b"1", b"30",])),
+            Frame::Integer(0)
+        );
+        assert!(matches!(
+            dispatcher.execute_sync(command(&[
+                b"AI.LEASE.RENEW",
+                key,
+                b"owner-1",
+                b"1",
+                b"30",
+            ])),
+            Frame::Array(Some(values)) if values[0] == Frame::Integer(1)
+        ));
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"AI.LEASE.RELEASE", key, b"owner-2", b"1",])),
+            Frame::Integer(0)
+        );
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"AI.LEASE.RELEASE", key, b"owner-1", b"1",])),
+            Frame::Integer(1)
+        );
+        let reacquired =
+            dispatcher.execute_sync(command(&[b"AI.LEASE.ACQUIRE", key, b"owner-2", b"1"]));
+        assert!(matches!(
+            reacquired,
+            Frame::Array(Some(values)) if values[0] == Frame::Integer(1) && values[1] == Frame::Integer(2)
+        ));
+
+        std::thread::sleep(Duration::from_millis(1_100));
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"AI.LEASE.RENEW", key, b"owner-2", b"2", b"30",])),
+            Frame::Integer(0)
+        );
+        let after_expiry =
+            dispatcher.execute_sync(command(&[b"AI.LEASE.ACQUIRE", key, b"owner-3", b"30"]));
+        assert!(matches!(
+            after_expiry,
+            Frame::Array(Some(values)) if values[0] == Frame::Integer(1) && values[1] == Frame::Integer(3)
+        ));
+    }
+
+    #[test]
+    fn r3_lease_writes_use_absolute_ttl_records_for_aof() {
+        let dispatcher = dispatcher();
+        let request = command(&[
+            b"AI.LEASE.ACQUIRE",
+            b"ai:t:a:g:r:s:lease:v1",
+            b"owner-1",
+            b"5",
+        ]);
+        let response = dispatcher.execute_sync(request.clone());
+        let Some(Frame::Array(Some(record))) = dispatcher.persistence_record(&request, &response)
+        else {
+            panic!("expected canonical lease AOF record");
+        };
+        assert_eq!(record[0], bulk_frame(b"AI.LEASE.ACQUIRE"));
+        assert_eq!(record[3], bulk_frame(b"PXAT"));
+        assert!(matches!(&record[4], Frame::BulkString(Some(_))));
     }
 
     fn bulk_frame(value: &[u8]) -> Frame {

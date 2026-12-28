@@ -208,6 +208,18 @@ R2 将 Session Context 作为 Rudis 内置命令实现。R0 扩展注册器继�
 
 Context 写入会保持已有 TTL，显式 TTL 会替换旧 TTL。AOF 将相对 TTL 规范化为 `PXAT`，Rewrite 使用内部 `AI.CONTEXT.RESTORE` 命令恢复编码值。`AI.CONTEXT.RESTORE` 只供 AOF 使用，要求 `__ai__` 系统键和已验证的 Context 编码。
 
+## R3 Lease 原语（首个切片）
+
+R3 首先交付单机 Lease 和 fencing token 原语。Lease 资源必须使用 R1 Namespace Key，owner 和 fencing token 只作为 Lease 状态比较字段，不改变普通 Redis 键语义。
+
+| 命令 | 支持的形式 | 返回值与语义 |
+| --- | --- | --- |
+| `AI.LEASE.ACQUIRE` | `AI.LEASE.ACQUIRE namespace_key owner ttl`。AOF 重放接受内部 `PXAT unix_ms` | Array `[acquired, fence_token, ttl_ms]`。首次获取 `acquired=1`，活跃 Lease 已被占用时返回 `acquired=0` 和当前 token，不延长原 Lease。Fence token 从该资源的持久序列递增 |
+| `AI.LEASE.RENEW` | `AI.LEASE.RENEW namespace_key owner fence_token ttl`。AOF 重放接受内部 `PXAT unix_ms` | 成功返回 Array `[1, fence_token, ttl_ms]`。owner 或 token 不匹配、Lease 不存在或已过期返回 Integer `0`，旧 owner 不能续租 |
+| `AI.LEASE.RELEASE` | `AI.LEASE.RELEASE namespace_key owner fence_token` | 成功删除并返回 Integer `1`。owner 或 token 不匹配、Lease 不存在或已过期返回 Integer `0` |
+
+TTL 必须为正整数秒，`PXAT` 只供 AOF 使用。Lease 编码保存 owner、fence token、获取时间和绝对过期时间。内部 Lease 和 token 序列使用 `__ai__` 系统键，普通命令、`KEYS`、`SCAN` 和管理端 Key Browser 不会暴露。AOF 将相对 TTL 规范化为 `PXAT`，Rewrite 使用内部 `AI.LEASE.RESTORE` 恢复 Lease 和持久 token 序列。Lease 错误不会改变已有状态。
+
 ## 明确不支持的边界（Non-Goals）
 
 1. **协议/拓扑**：RESP3、HELLO 协商、Redis Cluster/CLUSTER、Replication/REPLICAOF/SLAVEOF/PSYNC、Sentinel、自动故障切换、跨节点一致性或高可用。
