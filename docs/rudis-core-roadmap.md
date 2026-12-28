@@ -80,7 +80,7 @@
 
 - 已完成 SET、GET、ZSet、Stream 和 1 MiB 大 key 的 P50、P95、P99、P99.9 纳秒基线测量，并由云端 CI 发布结果。
 - 已完成 20,000 次持续写入后的 AOF 冷启动恢复一致性检查，覆盖 String、ZSet、Stream 和大值，最近一轮 67 项检查全部一致。
-- 已加入连接 churn、有限阻塞读取、AOF `everysec` 和 Rewrite 并发稳定性测量。
+- 已完成连接 churn、有限阻塞读取、AOF `everysec` 和 Rewrite 并发稳定性测量，并通过云端 CI。
 - P50、P95、P99、P99.9 和内存曲线
 - 连接 churn、阻塞读取、AOF everysec 和 rewrite 并发稳定性
 - 长时间运行和恢复后数据一致性

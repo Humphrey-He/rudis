@@ -28,6 +28,7 @@
 | R3 单机 Idempotency、Run State、TTL 和 AOF Rewrite 恢复 | 已交付并通过云端门禁 |
 | AOF 文件校验、备份和恢复诊断 | 已交付并通过云端门禁 |
 | R4 核心命令延迟基线和长时间恢复一致性 | 已交付并通过云端门禁 |
+| R4 连接 churn、阻塞读取、AOF everysec 和 Rewrite 并发稳定性 | 已交付并通过云端门禁 |
 
 ### 0.2 设计中但尚未实现的能力
 
