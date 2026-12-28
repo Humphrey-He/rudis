@@ -1947,36 +1947,40 @@ impl Dispatcher {
         };
         let key = idempotency_internal_key(&request_id);
         let limits = self.resource_limits();
-        let result = self.database.update_string(key, expiration, |current| {
-            let existing = match current {
-                Some(value) => {
-                    Some(decode_idempotency(&value, limits).map_err(
+        let result = self
+            .database
+            .update_string(key, Some(expiration), |current| {
+                let existing = match current {
+                    Some(value) => {
+                        Some(decode_idempotency(&value, limits).map_err(|error_value| {
+                            match error_value {
+                                IdempotencyError::Malformed => StorageError::InvalidContext,
+                                IdempotencyError::TooLarge => StorageError::ContextTooLarge,
+                            }
+                        })?)
+                    }
+                    None => None,
+                };
+                if let Some(existing) = existing {
+                    if existing.request_id != request_id || existing.fingerprint != fingerprint {
+                        return Err(StorageError::ContextDuplicateConflict);
+                    }
+                    return Ok((None, (false, existing)));
+                }
+                let value = IdempotencyValue {
+                    request_id,
+                    fingerprint,
+                    result_hash: None,
+                };
+                let encoded =
+                    encode_idempotency(&value, limits).map_err(
                         |error_value| match error_value {
                             IdempotencyError::Malformed => StorageError::InvalidContext,
                             IdempotencyError::TooLarge => StorageError::ContextTooLarge,
                         },
-                    )?)
-                }
-                None => None,
-            };
-            if let Some(existing) = existing {
-                if existing.request_id != request_id || existing.fingerprint != fingerprint {
-                    return Err(StorageError::ContextDuplicateConflict);
-                }
-                return Ok((None, (false, existing)));
-            }
-            let value = IdempotencyValue {
-                request_id,
-                fingerprint,
-                result_hash: None,
-            };
-            let encoded =
-                encode_idempotency(&value, limits).map_err(|error_value| match error_value {
-                    IdempotencyError::Malformed => StorageError::InvalidContext,
-                    IdempotencyError::TooLarge => StorageError::ContextTooLarge,
-                })?;
-            Ok((Some(encoded), (true, value)))
-        });
+                    )?;
+                Ok((Some(encoded), (true, value)))
+            });
         match result {
             Ok((created, value)) => idempotency_status_frame(created, &value),
             Err(error_value) => idempotency_storage_frame(error_value),
@@ -2019,36 +2023,41 @@ impl Dispatcher {
         };
         let key = idempotency_internal_key(&request_id);
         let limits = self.resource_limits();
-        let result = self.database.update_string(key, expiration, |current| {
-            let Some(current) = current else {
-                return Err(StorageError::InvalidContext);
-            };
-            let existing =
-                decode_idempotency(&current, limits).map_err(|error_value| match error_value {
-                    IdempotencyError::Malformed => StorageError::InvalidContext,
-                    IdempotencyError::TooLarge => StorageError::ContextTooLarge,
-                })?;
-            if existing.request_id != request_id {
-                return Err(StorageError::ContextDuplicateConflict);
-            }
-            if let Some(existing_hash) = &existing.result_hash {
-                if existing_hash != &result_hash {
-                    return Err(StorageError::ContextDuplicateConflict);
-                }
-                return Ok((None, (false, existing)));
-            }
-            let value = IdempotencyValue {
-                request_id,
-                fingerprint: existing.fingerprint,
-                result_hash: Some(result_hash),
-            };
-            let encoded =
-                encode_idempotency(&value, limits).map_err(|error_value| match error_value {
-                    IdempotencyError::Malformed => StorageError::InvalidContext,
-                    IdempotencyError::TooLarge => StorageError::ContextTooLarge,
-                })?;
-            Ok((Some(encoded), (true, value)))
-        });
+        let result =
+            self.database
+                .update_string(key, Some(expiration), |current| {
+                    let Some(current) = current else {
+                        return Err(StorageError::InvalidContext);
+                    };
+                    let existing = decode_idempotency(&current, limits).map_err(|error_value| {
+                        match error_value {
+                            IdempotencyError::Malformed => StorageError::InvalidContext,
+                            IdempotencyError::TooLarge => StorageError::ContextTooLarge,
+                        }
+                    })?;
+                    if existing.request_id != request_id {
+                        return Err(StorageError::ContextDuplicateConflict);
+                    }
+                    if let Some(existing_hash) = &existing.result_hash {
+                        if existing_hash != &result_hash {
+                            return Err(StorageError::ContextDuplicateConflict);
+                        }
+                        return Ok((None, (false, existing)));
+                    }
+                    let value = IdempotencyValue {
+                        request_id,
+                        fingerprint: existing.fingerprint,
+                        result_hash: Some(result_hash),
+                    };
+                    let encoded =
+                        encode_idempotency(&value, limits).map_err(
+                            |error_value| match error_value {
+                                IdempotencyError::Malformed => StorageError::InvalidContext,
+                                IdempotencyError::TooLarge => StorageError::ContextTooLarge,
+                            },
+                        )?;
+                    Ok((Some(encoded), (true, value)))
+                });
         match result {
             Ok((updated, value)) => idempotency_status_frame(updated, &value),
             Err(SetIfEqualError::Storage(StorageError::InvalidContext)) => {
