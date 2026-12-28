@@ -1739,15 +1739,19 @@ impl Dispatcher {
         if decode_context(&value, self.resource_limits()).is_err() {
             return error("ERR malformed Rudis context value");
         }
-        let expiration = if arguments.len() == 5 {
-            match parse_context_expiration(arguments, 3) {
-                Ok((expiration, 5)) => expiration,
+        let (expiration, expired) = if arguments.len() == 5 {
+            match parse_restore_expiration(arguments, 3) {
+                Ok((expiration, 5, expired)) => (expiration, expired),
                 Ok(_) => return error("ERR syntax error"),
                 Err(response) => return response,
             }
         } else {
-            None
+            (None, false)
         };
+        if expired {
+            self.database.delete_key(&key);
+            return simple_string(b"OK");
+        }
         match self.database.set_value_with_ttl(
             key,
             crate::storage::DataValue::String(value),
@@ -1965,15 +1969,19 @@ impl Dispatcher {
         } else {
             return error("ERR invalid Rudis lease system key");
         }
-        let expiration = if arguments.len() == 5 {
-            match parse_context_expiration(arguments, 3) {
-                Ok((expiration, 5)) => expiration,
+        let (expiration, expired) = if arguments.len() == 5 {
+            match parse_restore_expiration(arguments, 3) {
+                Ok((expiration, 5, expired)) => (expiration, expired),
                 Ok(_) => return error("ERR syntax error"),
                 Err(response) => return response,
             }
         } else {
-            None
+            (None, false)
         };
+        if expired {
+            self.database.delete_key(&key);
+            return simple_string(b"OK");
+        }
         match self.database.set_value_with_ttl(
             key,
             crate::storage::DataValue::String(value),
@@ -2184,15 +2192,19 @@ impl Dispatcher {
         if decode_idempotency(&value, self.resource_limits()).is_err() {
             return error("ERR malformed Rudis idempotency value");
         }
-        let expiration = if arguments.len() == 5 {
-            match parse_context_expiration(arguments, 3) {
-                Ok((expiration, 5)) => expiration,
+        let (expiration, expired) = if arguments.len() == 5 {
+            match parse_restore_expiration(arguments, 3) {
+                Ok((expiration, 5, expired)) => (expiration, expired),
                 Ok(_) => return error("ERR syntax error"),
                 Err(response) => return response,
             }
         } else {
-            None
+            (None, false)
         };
+        if expired {
+            self.database.delete_key(&key);
+            return simple_string(b"OK");
+        }
         match self.database.set_value_with_ttl(
             key,
             crate::storage::DataValue::String(value),
@@ -2421,15 +2433,19 @@ impl Dispatcher {
         if decode_run_state(&value, self.resource_limits()).is_err() {
             return error("ERR malformed Rudis run value");
         }
-        let expiration = if arguments.len() == 5 {
-            match parse_context_expiration(arguments, 3) {
-                Ok((expiration, 5)) => expiration,
+        let (expiration, expired) = if arguments.len() == 5 {
+            match parse_restore_expiration(arguments, 3) {
+                Ok((expiration, 5, expired)) => (expiration, expired),
                 Ok(_) => return error("ERR syntax error"),
                 Err(response) => return response,
             }
         } else {
-            None
+            (None, false)
         };
+        if expired {
+            self.database.delete_key(&key);
+            return simple_string(b"OK");
+        }
         match self.database.set_value_with_ttl(
             key,
             crate::storage::DataValue::String(value),
@@ -3987,6 +4003,34 @@ fn parse_context_expiration(
         return Ok((None, index + 1));
     }
     Ok((Some(Duration::from_secs(seconds)), index + 1))
+}
+
+fn parse_restore_expiration(
+    arguments: &[Frame],
+    index: usize,
+) -> Result<(Option<Duration>, usize, bool), Frame> {
+    let Some(value) = arguments.get(index).and_then(frame_bytes) else {
+        return Err(error("ERR invalid context TTL"));
+    };
+    if value.eq_ignore_ascii_case(b"PXAT") {
+        let Some(deadline) = arguments.get(index + 1).and_then(frame_bytes) else {
+            return Err(error("ERR invalid context TTL"));
+        };
+        let Ok(deadline) = parse_nonnegative_integer(deadline) else {
+            return Err(error("ERR invalid context TTL"));
+        };
+        let now = current_unix_time_ms();
+        if deadline <= now {
+            return Ok((None, index + 2, true));
+        }
+        return Ok((
+            Some(Duration::from_millis(deadline.saturating_sub(now))),
+            index + 2,
+            false,
+        ));
+    }
+    parse_context_expiration(arguments, index)
+        .map(|(expiration, next_index)| (expiration, next_index, false))
 }
 
 fn parse_lease_expiration(
@@ -6082,6 +6126,36 @@ mod tests {
         assert_eq!(record[0], bulk_frame(b"AI.RUN.START"));
         assert_eq!(record[3], bulk_frame(b"PXAT"));
         assert!(matches!(&record[4], Frame::BulkString(Some(_))));
+    }
+
+    #[test]
+    fn restore_skips_records_that_expired_while_offline() {
+        let dispatcher = dispatcher();
+        assert!(matches!(
+            dispatcher.execute_sync(command(&[b"AI.RUN.START", b"run-expired", b"agent", b"30"])),
+            Frame::Array(Some(_))
+        ));
+        let key = super::run_internal_key(b"run-expired");
+        let value = dispatcher
+            .database
+            .get(&key)
+            .expect("read run value")
+            .expect("run value exists");
+        let deadline = super::current_unix_time_ms().saturating_sub(1).to_string();
+        assert_eq!(
+            dispatcher.execute_sync(command(&[
+                b"AI.RUN.RESTORE",
+                key.as_ref(),
+                value.as_ref(),
+                b"PXAT",
+                deadline.as_bytes(),
+            ])),
+            Frame::SimpleString(Bytes::from_static(b"OK"))
+        );
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"AI.RUN.GET", b"run-expired"])),
+            Frame::Array(None)
+        );
     }
 
     fn bulk_frame(value: &[u8]) -> Frame {
