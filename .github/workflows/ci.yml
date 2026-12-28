@@ -213,6 +213,72 @@ jobs:
           RUDIS_BIN: ${{ github.workspace }}/target/release/rudis
         run: go test -run '^$' -bench '^BenchmarkConcurrentX(Add|Read)$' -benchtime=3s -benchmem ./...
 
+  r4-resilience:
+    name: r4-resilience
+    if: github.event_name != 'pull_request'
+    needs: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install frontend dependencies
+        working-directory: web
+        run: npm ci
+      - name: Build admin UI
+        working-directory: web
+        run: npm run build
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build release binary
+        run: cargo build --release
+      - name: Run R4 one-hour resilience soak
+        run: python tests/r4_resilience.py --binary target/release/rudis --duration-seconds 3600 | tee /tmp/rudis-r4-resilience.log
+      - name: Publish R4 resilience diagnostics
+        if: always()
+        run: |
+          long_soak=$(grep -E 'R4_LONG_SOAK ' /tmp/rudis-r4-resilience.log | tail -n 1 || true)
+          resource=$(grep -E 'R4_RESOURCE_LEAK ' /tmp/rudis-r4-resilience.log | tail -n 1 || true)
+          recovery=$(grep -E 'R4_ABNORMAL_RECOVERY ' /tmp/rudis-r4-resilience.log | tail -n 1 || true)
+          faults=$(grep -E 'R4_FAULT_INJECTION ' /tmp/rudis-r4-resilience.log | tail -n 1 || true)
+          if [ -z "$long_soak" ] || [ -z "$resource" ] || [ -z "$recovery" ] || [ -z "$faults" ]; then
+            echo "R4 resilience diagnostics were not emitted" >&2
+            exit 1
+          fi
+          {
+            echo "### R4 one-hour soak"
+            echo
+            echo "\`$long_soak\`"
+            echo
+            echo "### R4 resource leak gate"
+            echo
+            echo "\`$resource\`"
+            echo
+            echo "### R4 abnormal recovery"
+            echo
+            echo "\`$recovery\`"
+            echo
+            echo "### R4 fault injection"
+            echo
+            echo "\`$faults\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice file=tests/r4_resilience.py,line=1,title=R4 one-hour soak::$long_soak"
+          echo "::notice file=tests/r4_resilience.py,line=1,title=R4 resource leak::$resource"
+          echo "::notice file=tests/r4_resilience.py,line=1,title=R4 abnormal recovery::$recovery"
+          echo "::notice file=tests/r4_resilience.py,line=1,title=R4 fault injection::$faults"
+
   linux-release:
     name: linux-release
     needs: ci
