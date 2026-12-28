@@ -2349,7 +2349,7 @@ impl Dispatcher {
                 return Err(StorageError::InvalidContext);
             };
             let existing = decode_run_state(&current, limits).map_err(run_storage_error)?;
-            if existing.state == b"cancelled" {
+            if existing.state.as_ref() == b"cancelled" {
                 return Ok((None, (false, existing)));
             }
             if !run_state_transition_allowed(&existing.state, b"cancelled") {
