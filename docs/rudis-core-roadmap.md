@@ -92,4 +92,4 @@
 3. 完成 R1 Namespace 与资源边界并通过云端 CI。
 4. 完成 R2 Context 原语、AOF 恢复和 Rewrite 验收。
 5. 完成 R3a 单机 Lease、fencing token 和 Rewrite 恢复切片。
-6. 进入 R3 的长 AOF 与恢复测量，并继续补齐 Idempotency 与 Run State。
+6. 完成 R3b Idempotency 原语后，进入 R3 的长 AOF 与恢复测量，并继续补齐 Run State。

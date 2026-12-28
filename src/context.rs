@@ -4,6 +4,7 @@ use thiserror::Error;
 
 const MAGIC: &[u8; 5] = b"RCTX2";
 const LEASE_MAGIC: &[u8; 4] = b"RLS1";
+const IDEMPOTENCY_MAGIC: &[u8; 4] = b"RID1";
 const IMPORTANCE_SCALE: u32 = 1_000_000;
 const MAX_ENCODED_COUNT: usize = 65_536;
 
@@ -15,11 +16,32 @@ pub struct LeaseValue {
     pub expires_at_unix_ms: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdempotencyValue {
+    pub request_id: Bytes,
+    pub fingerprint: Bytes,
+    pub result_hash: Option<Bytes>,
+}
+
+impl IdempotencyValue {
+    pub fn is_completed(&self) -> bool {
+        self.result_hash.is_some()
+    }
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum LeaseError {
     #[error("lease encoding is malformed")]
     Malformed,
     #[error("lease value exceeds the configured resource limit")]
+    TooLarge,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum IdempotencyError {
+    #[error("idempotency encoding is malformed")]
+    Malformed,
+    #[error("idempotency value exceeds the configured resource limit")]
     TooLarge,
 }
 
@@ -87,6 +109,10 @@ pub fn lease_internal_key(resource: &[u8]) -> Bytes {
 
 pub fn lease_sequence_internal_key(resource: &[u8]) -> Bytes {
     internal_key(b"__ai__:lease-seq:", resource)
+}
+
+pub fn idempotency_internal_key(request_id: &[u8]) -> Bytes {
+    internal_key(b"__ai__:idempotency:", request_id)
 }
 
 fn internal_key(prefix: &[u8], value: &[u8]) -> Bytes {
@@ -165,6 +191,107 @@ pub fn decode_lease_sequence(value: &[u8]) -> Result<u64, LeaseError> {
         .map_err(|_| LeaseError::Malformed)?
         .parse::<u64>()
         .map_err(|_| LeaseError::Malformed)
+}
+
+pub fn encode_idempotency(
+    value: &IdempotencyValue,
+    limits: ResourceLimits,
+) -> Result<Bytes, IdempotencyError> {
+    if value.request_id.is_empty()
+        || value.request_id.len() > limits.max_context_identifier_bytes
+        || value.fingerprint.is_empty()
+        || value.fingerprint.len() > limits.max_context_identifier_bytes
+        || value
+            .result_hash
+            .as_ref()
+            .is_some_and(|hash| hash.is_empty() || hash.len() > limits.max_context_identifier_bytes)
+    {
+        return Err(IdempotencyError::TooLarge);
+    }
+    let mut output = Vec::new();
+    output.extend_from_slice(IDEMPOTENCY_MAGIC);
+    push_bytes(
+        &mut output,
+        &value.request_id,
+        limits.max_context_identifier_bytes,
+    )
+    .map_err(|_| IdempotencyError::TooLarge)?;
+    push_bytes(
+        &mut output,
+        &value.fingerprint,
+        limits.max_context_identifier_bytes,
+    )
+    .map_err(|_| IdempotencyError::TooLarge)?;
+    match &value.result_hash {
+        None => output.push(0),
+        Some(hash) => {
+            output.push(1);
+            push_bytes(&mut output, hash, limits.max_context_identifier_bytes)
+                .map_err(|_| IdempotencyError::TooLarge)?;
+        }
+    }
+    if output.len() > limits.max_session_context_bytes {
+        return Err(IdempotencyError::TooLarge);
+    }
+    Ok(Bytes::from(output))
+}
+
+pub fn decode_idempotency(
+    value: &[u8],
+    limits: ResourceLimits,
+) -> Result<IdempotencyValue, IdempotencyError> {
+    if value.len() > limits.max_session_context_bytes || value.len() < IDEMPOTENCY_MAGIC.len() {
+        return Err(IdempotencyError::TooLarge);
+    }
+    let mut cursor = Cursor::new(value);
+    if cursor
+        .take(IDEMPOTENCY_MAGIC.len())
+        .map_err(|_| IdempotencyError::Malformed)?
+        != IDEMPOTENCY_MAGIC
+    {
+        return Err(IdempotencyError::Malformed);
+    }
+    let request_id = cursor
+        .bytes(limits.max_context_identifier_bytes)
+        .map_err(|error| {
+            if error == ContextError::TooLarge {
+                IdempotencyError::TooLarge
+            } else {
+                IdempotencyError::Malformed
+            }
+        })?;
+    let fingerprint = cursor
+        .bytes(limits.max_context_identifier_bytes)
+        .map_err(|error| {
+            if error == ContextError::TooLarge {
+                IdempotencyError::TooLarge
+            } else {
+                IdempotencyError::Malformed
+            }
+        })?;
+    let result_hash = match cursor.byte().map_err(|_| IdempotencyError::Malformed)? {
+        0 => None,
+        1 => Some(
+            cursor
+                .bytes(limits.max_context_identifier_bytes)
+                .map_err(|error| {
+                    if error == ContextError::TooLarge {
+                        IdempotencyError::TooLarge
+                    } else {
+                        IdempotencyError::Malformed
+                    }
+                })?,
+        ),
+        _ => return Err(IdempotencyError::Malformed),
+    };
+    if !cursor.is_empty() || request_id.is_empty() || fingerprint.is_empty() {
+        return Err(IdempotencyError::Malformed);
+    }
+    Ok(IdempotencyValue {
+        request_id,
+        fingerprint,
+        result_hash,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

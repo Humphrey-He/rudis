@@ -220,6 +220,18 @@ R3 首先交付单机 Lease 和 fencing token 原语。Lease 资源必须使用 
 
 TTL 必须为正整数秒，`PXAT` 只供 AOF 使用。Lease 编码保存 owner、fence token、获取时间和绝对过期时间。内部 Lease 和 token 序列使用 `__ai__` 系统键，普通命令、`KEYS`、`SCAN` 和管理端 Key Browser 不会暴露。AOF 将相对 TTL 规范化为 `PXAT`，Rewrite 使用内部 `AI.LEASE.RESTORE` 恢复 Lease 和持久 token 序列。Lease 错误不会改变已有状态。
 
+## R3 Idempotency 原语（第二个切片）
+
+Idempotency 记录使用 `request_id` 作为稳定标识，记录首次请求的 fingerprint 和执行结果。记录必须有正 TTL，避免无限增长。
+
+| 命令 | 支持的形式 | 返回值与语义 |
+| --- | --- | --- |
+| `AI.IDEMPOTENCY.START` | `AI.IDEMPOTENCY.START request_id fingerprint ttl`。AOF 重放接受内部 `PXAT unix_ms` | 首次返回 `[1, started, fingerprint, null]`。相同 fingerprint 的重复请求返回 `[0, started, fingerprint, null]`，冲突 fingerprint 返回错误 |
+| `AI.IDEMPOTENCY.COMPLETE` | `AI.IDEMPOTENCY.COMPLETE request_id result_hash ttl`。要求 request_id 已经 START，AOF 重放接受内部 `PXAT unix_ms` | 首次完成返回 `[1, completed, fingerprint, result_hash]`。相同 result_hash 的重复完成返回 `[0, completed, fingerprint, result_hash]`，冲突结果返回错误 |
+| `AI.IDEMPOTENCY.GET` | `AI.IDEMPOTENCY.GET request_id` | 已存在返回 `[state, fingerprint, result_hash]`，未找到返回 Null Array |
+
+Idempotency 值和内部键使用稳定编码与 `__ai__` 系统键空间。AOF 将相对 TTL 规范化为 `PXAT`，Rewrite 使用内部 `AI.IDEMPOTENCY.RESTORE` 恢复记录。普通命令和管理端不会暴露这些内部键。
+
 ## 明确不支持的边界（Non-Goals）
 
 1. **协议/拓扑**：RESP3、HELLO 协商、Redis Cluster/CLUSTER、Replication/REPLICAOF/SLAVEOF/PSYNC、Sentinel、自动故障切换、跨节点一致性或高可用。

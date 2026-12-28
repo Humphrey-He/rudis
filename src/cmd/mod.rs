@@ -1,9 +1,10 @@
 use crate::context::{
-    append_message, context_internal_key, decode as decode_context, decode_lease,
-    decode_lease_sequence, encode as encode_context, encode_lease, encode_lease_sequence,
-    lease_internal_key, lease_sequence_internal_key, parse_id_list, parse_importance, set_summary,
-    ContextError, ContextMessage, ContextSummary, LeaseError, LeaseValue, SessionContext,
-    SummaryOutcome,
+    append_message, context_internal_key, decode as decode_context, decode_idempotency,
+    decode_lease, decode_lease_sequence, encode as encode_context, encode_idempotency,
+    encode_lease, encode_lease_sequence, idempotency_internal_key, lease_internal_key,
+    lease_sequence_internal_key, parse_id_list, parse_importance, set_summary, ContextError,
+    ContextMessage, ContextSummary, IdempotencyError, IdempotencyValue, LeaseError, LeaseValue,
+    SessionContext, SummaryOutcome,
 };
 use crate::metrics::MetricsRegistry;
 use crate::namespace::{classify_key_with_limits, is_system_key, ResourceLimits};
@@ -646,6 +647,46 @@ const BUILTIN_COMMAND_METADATA: &[CommandMeta] = &[
     },
     CommandMeta {
         name: "AI.LEASE.RESTORE",
+        read_only: false,
+        atomic: true,
+        min_args: 2,
+        max_args: 4,
+        timeout_ms: 0,
+        cost_class: CostClass::High,
+        key_scope: CommandKeyScope::SystemKey(1),
+    },
+    CommandMeta {
+        name: "AI.IDEMPOTENCY.START",
+        read_only: false,
+        atomic: true,
+        min_args: 3,
+        max_args: 4,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "AI.IDEMPOTENCY.COMPLETE",
+        read_only: false,
+        atomic: true,
+        min_args: 2,
+        max_args: 4,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "AI.IDEMPOTENCY.GET",
+        read_only: true,
+        atomic: false,
+        min_args: 1,
+        max_args: 1,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "AI.IDEMPOTENCY.RESTORE",
         read_only: false,
         atomic: true,
         min_args: 2,
@@ -1373,6 +1414,25 @@ impl Dispatcher {
             }
             return self.ai_lease_restore(&arguments);
         }
+        if command_bytes.eq_ignore_ascii_case(b"AI.IDEMPOTENCY.START") {
+            return self.ai_idempotency_start(&arguments);
+        }
+        if command_bytes.eq_ignore_ascii_case(b"AI.IDEMPOTENCY.COMPLETE") {
+            return self.ai_idempotency_complete(&arguments);
+        }
+        if command_bytes.eq_ignore_ascii_case(b"AI.IDEMPOTENCY.GET") {
+            return self.ai_idempotency_get(&arguments);
+        }
+        if command_bytes.eq_ignore_ascii_case(b"AI.IDEMPOTENCY.RESTORE") {
+            if let Err(response) = validate_key_scope(
+                CommandKeyScope::SystemKey(1),
+                &arguments,
+                self.resource_limits(),
+            ) {
+                return response;
+            }
+            return self.ai_idempotency_restore(&arguments);
+        }
 
         if let Some(response) = self.registry.execute(command_bytes, &arguments) {
             return response;
@@ -1848,6 +1908,216 @@ impl Dispatcher {
         ) {
             Ok(()) => simple_string(b"OK"),
             Err(_) => error("ERR lease TTL is out of range"),
+        }
+    }
+
+    fn ai_idempotency_start(&self, arguments: &[Frame]) -> Frame {
+        if arguments.len() != 4 && arguments.len() != 5 {
+            return wrong_arity("ai.idempotency.start");
+        }
+        let Some(request_id) = arguments.get(1).and_then(frame_bytes).cloned() else {
+            return error("ERR invalid idempotency request_id");
+        };
+        let Some(fingerprint) = arguments.get(2).and_then(frame_bytes).cloned() else {
+            return error("ERR invalid idempotency fingerprint");
+        };
+        if let Err(response) = validate_idempotency_field(
+            &request_id,
+            self.resource_limits().max_context_identifier_bytes,
+            "request_id",
+        ) {
+            return response;
+        }
+        if let Err(response) = validate_idempotency_field(
+            &fingerprint,
+            self.resource_limits().max_context_identifier_bytes,
+            "fingerprint",
+        ) {
+            return response;
+        }
+        let (expiration, next_index) = match parse_idempotency_expiration(arguments, 3) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        if next_index != arguments.len() {
+            return error("ERR syntax error");
+        }
+        let Some(expiration) = expiration else {
+            return error("ERR idempotency TTL must be greater than zero");
+        };
+        let key = idempotency_internal_key(&request_id);
+        let limits = self.resource_limits();
+        let result = self.database.update_string(key, expiration, |current| {
+            let existing = match current {
+                Some(value) => {
+                    Some(decode_idempotency(&value, limits).map_err(
+                        |error_value| match error_value {
+                            IdempotencyError::Malformed => StorageError::InvalidContext,
+                            IdempotencyError::TooLarge => StorageError::ContextTooLarge,
+                        },
+                    )?)
+                }
+                None => None,
+            };
+            if let Some(existing) = existing {
+                if existing.request_id != request_id || existing.fingerprint != fingerprint {
+                    return Err(StorageError::ContextDuplicateConflict);
+                }
+                return Ok((None, (false, existing)));
+            }
+            let value = IdempotencyValue {
+                request_id,
+                fingerprint,
+                result_hash: None,
+            };
+            let encoded =
+                encode_idempotency(&value, limits).map_err(|error_value| match error_value {
+                    IdempotencyError::Malformed => StorageError::InvalidContext,
+                    IdempotencyError::TooLarge => StorageError::ContextTooLarge,
+                })?;
+            Ok((Some(encoded), (true, value)))
+        });
+        match result {
+            Ok((created, value)) => idempotency_status_frame(created, &value),
+            Err(error_value) => idempotency_storage_frame(error_value),
+        }
+    }
+
+    fn ai_idempotency_complete(&self, arguments: &[Frame]) -> Frame {
+        if arguments.len() != 4 && arguments.len() != 5 {
+            return wrong_arity("ai.idempotency.complete");
+        }
+        let Some(request_id) = arguments.get(1).and_then(frame_bytes).cloned() else {
+            return error("ERR invalid idempotency request_id");
+        };
+        let Some(result_hash) = arguments.get(2).and_then(frame_bytes).cloned() else {
+            return error("ERR invalid idempotency result_hash");
+        };
+        if let Err(response) = validate_idempotency_field(
+            &request_id,
+            self.resource_limits().max_context_identifier_bytes,
+            "request_id",
+        ) {
+            return response;
+        }
+        if let Err(response) = validate_idempotency_field(
+            &result_hash,
+            self.resource_limits().max_context_identifier_bytes,
+            "result_hash",
+        ) {
+            return response;
+        }
+        let (expiration, next_index) = match parse_idempotency_expiration(arguments, 3) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        if next_index != arguments.len() {
+            return error("ERR syntax error");
+        }
+        let Some(expiration) = expiration else {
+            return error("ERR idempotency TTL must be greater than zero");
+        };
+        let key = idempotency_internal_key(&request_id);
+        let limits = self.resource_limits();
+        let result = self.database.update_string(key, expiration, |current| {
+            let Some(current) = current else {
+                return Err(StorageError::InvalidContext);
+            };
+            let existing =
+                decode_idempotency(&current, limits).map_err(|error_value| match error_value {
+                    IdempotencyError::Malformed => StorageError::InvalidContext,
+                    IdempotencyError::TooLarge => StorageError::ContextTooLarge,
+                })?;
+            if existing.request_id != request_id {
+                return Err(StorageError::ContextDuplicateConflict);
+            }
+            if let Some(existing_hash) = &existing.result_hash {
+                if existing_hash != &result_hash {
+                    return Err(StorageError::ContextDuplicateConflict);
+                }
+                return Ok((None, (false, existing)));
+            }
+            let value = IdempotencyValue {
+                request_id,
+                fingerprint: existing.fingerprint,
+                result_hash: Some(result_hash),
+            };
+            let encoded =
+                encode_idempotency(&value, limits).map_err(|error_value| match error_value {
+                    IdempotencyError::Malformed => StorageError::InvalidContext,
+                    IdempotencyError::TooLarge => StorageError::ContextTooLarge,
+                })?;
+            Ok((Some(encoded), (true, value)))
+        });
+        match result {
+            Ok((updated, value)) => idempotency_status_frame(updated, &value),
+            Err(SetIfEqualError::Storage(StorageError::InvalidContext)) => {
+                error("ERR idempotency request was not started")
+            }
+            Err(error_value) => idempotency_storage_frame(error_value),
+        }
+    }
+
+    fn ai_idempotency_get(&self, arguments: &[Frame]) -> Frame {
+        let [_, request_id] = arguments else {
+            return wrong_arity("ai.idempotency.get");
+        };
+        let Some(request_id) = frame_bytes(request_id) else {
+            return error("ERR invalid idempotency request_id");
+        };
+        if let Err(response) = validate_idempotency_field(
+            request_id,
+            self.resource_limits().max_context_identifier_bytes,
+            "request_id",
+        ) {
+            return response;
+        }
+        let key = idempotency_internal_key(request_id);
+        match self.database.get(&key) {
+            Ok(None) => Frame::Array(None),
+            Ok(Some(value)) => match decode_idempotency(&value, self.resource_limits()) {
+                Ok(value) if value.request_id.as_ref() == request_id => {
+                    idempotency_get_frame(&value)
+                }
+                Ok(_) => error("ERR idempotency request_id hash collision"),
+                Err(error_value) => idempotency_error_frame(error_value),
+            },
+            Err(error_value) => storage_error(error_value),
+        }
+    }
+
+    fn ai_idempotency_restore(&self, arguments: &[Frame]) -> Frame {
+        if arguments.len() != 3 && arguments.len() != 5 {
+            return wrong_arity("ai.idempotency.restore");
+        }
+        let Some(key) = arguments.get(1).and_then(frame_bytes).cloned() else {
+            return error("ERR invalid system key argument");
+        };
+        let Some(value) = arguments.get(2).and_then(frame_bytes).cloned() else {
+            return error("ERR invalid idempotency value");
+        };
+        if !key.starts_with(b"__ai__:idempotency:") {
+            return error("ERR invalid Rudis idempotency system key");
+        }
+        if decode_idempotency(&value, self.resource_limits()).is_err() {
+            return error("ERR malformed Rudis idempotency value");
+        }
+        let expiration = if arguments.len() == 5 {
+            match parse_context_expiration(arguments, 3) {
+                Ok((expiration, 5)) => expiration,
+                Ok(_) => return error("ERR syntax error"),
+                Err(response) => return response,
+            }
+        } else {
+            None
+        };
+        match self.database.set_value_with_ttl(
+            key,
+            crate::storage::DataValue::String(value),
+            expiration,
+        ) {
+            Ok(()) => simple_string(b"OK"),
+            Err(_) => error("ERR idempotency TTL is out of range"),
         }
     }
 
@@ -3278,6 +3548,27 @@ impl Dispatcher {
             canonical_arguments.insert(ttl_index + 1, bulk(Bytes::from(deadline.to_string())));
             return Some(Frame::Array(Some(canonical_arguments)));
         }
+        if command.eq_ignore_ascii_case(b"AI.IDEMPOTENCY.START")
+            || command.eq_ignore_ascii_case(b"AI.IDEMPOTENCY.COMPLETE")
+        {
+            let ttl_index = 3;
+            if arguments
+                .get(ttl_index)
+                .and_then(frame_bytes)?
+                .eq_ignore_ascii_case(b"PXAT")
+            {
+                return Some(request.clone());
+            }
+            let request_id = frame_bytes(arguments.get(1)?)?;
+            let idempotency_key = idempotency_internal_key(request_id);
+            let Some(deadline) = self.database.expire_at_unix_ms(&idempotency_key) else {
+                return Some(request.clone());
+            };
+            let mut canonical_arguments = arguments.clone();
+            *canonical_arguments.get_mut(ttl_index)? = bulk(Bytes::from_static(b"PXAT"));
+            canonical_arguments.insert(ttl_index + 1, bulk(Bytes::from(deadline.to_string())));
+            return Some(Frame::Array(Some(canonical_arguments)));
+        }
         if command.eq_ignore_ascii_case(b"EXPIRE") || command.eq_ignore_ascii_case(b"PEXPIRE") {
             let key = frame_bytes(arguments.get(1)?)?.clone();
             return Some(match self.database.expire_at_unix_ms(&key) {
@@ -3361,6 +3652,13 @@ fn parse_context_expiration(
 }
 
 fn parse_lease_expiration(
+    arguments: &[Frame],
+    index: usize,
+) -> Result<(Option<Duration>, usize), Frame> {
+    parse_context_expiration(arguments, index)
+}
+
+fn parse_idempotency_expiration(
     arguments: &[Frame],
     index: usize,
 ) -> Result<(Option<Duration>, usize), Frame> {
@@ -3528,6 +3826,71 @@ fn lease_error_frame(error_value: LeaseError) -> Frame {
     }
 }
 
+fn validate_idempotency_field(value: &[u8], max_bytes: usize, field: &str) -> Result<(), Frame> {
+    if value.is_empty() || value.len() > max_bytes {
+        return Err(error(&format!(
+            "ERR idempotency {field} exceeds the configured resource limit"
+        )));
+    }
+    Ok(())
+}
+
+fn idempotency_status_frame(created: bool, value: &IdempotencyValue) -> Frame {
+    Frame::Array(Some(vec![
+        Frame::Integer(if created { 1 } else { 0 }),
+        bulk(Bytes::from_static(if value.is_completed() {
+            b"completed"
+        } else {
+            b"started"
+        })),
+        bulk(value.fingerprint.clone()),
+        value
+            .result_hash
+            .clone()
+            .map_or(Frame::BulkString(None), bulk),
+    ]))
+}
+
+fn idempotency_get_frame(value: &IdempotencyValue) -> Frame {
+    Frame::Array(Some(vec![
+        bulk(Bytes::from_static(if value.is_completed() {
+            b"completed"
+        } else {
+            b"started"
+        })),
+        bulk(value.fingerprint.clone()),
+        value
+            .result_hash
+            .clone()
+            .map_or(Frame::BulkString(None), bulk),
+    ]))
+}
+
+fn idempotency_error_frame(error_value: IdempotencyError) -> Frame {
+    match error_value {
+        IdempotencyError::Malformed => error("ERR malformed Rudis idempotency value"),
+        IdempotencyError::TooLarge => {
+            error("ERR Rudis idempotency value exceeds the configured resource limit")
+        }
+    }
+}
+
+fn idempotency_storage_frame(error_value: SetIfEqualError) -> Frame {
+    match error_value {
+        SetIfEqualError::Storage(StorageError::InvalidContext) => {
+            error("ERR malformed Rudis idempotency value")
+        }
+        SetIfEqualError::Storage(StorageError::ContextTooLarge) => {
+            error("ERR Rudis idempotency value exceeds the configured resource limit")
+        }
+        SetIfEqualError::Storage(StorageError::ContextDuplicateConflict) => {
+            error("ERR idempotency request conflicts with existing value")
+        }
+        SetIfEqualError::Storage(error_value) => storage_error(error_value),
+        SetIfEqualError::Expiration(_) => error("ERR idempotency TTL is out of range"),
+    }
+}
+
 fn lease_storage_frame(error_value: SetIfEqualError) -> Frame {
     match error_value {
         SetIfEqualError::Storage(StorageError::InvalidContext) => {
@@ -3600,6 +3963,15 @@ fn rewrite_keys(request: &Frame) -> Vec<Bytes> {
             keys.push(lease_sequence_internal_key(resource));
         }
         return keys;
+    }
+    if command.eq_ignore_ascii_case(b"AI.IDEMPOTENCY.START")
+        || command.eq_ignore_ascii_case(b"AI.IDEMPOTENCY.COMPLETE")
+    {
+        return arguments
+            .get(1)
+            .and_then(frame_bytes)
+            .map(|request_id| vec![idempotency_internal_key(request_id)])
+            .unwrap_or_default();
     }
     if is_write_command(request) && !command.eq_ignore_ascii_case(b"BGREWRITEAOF") {
         return arguments
@@ -3890,6 +4262,9 @@ fn is_write_command(request: &Frame) -> bool {
         b"AI.LEASE.RENEW",
         b"AI.LEASE.RELEASE",
         b"AI.LEASE.RESTORE",
+        b"AI.IDEMPOTENCY.START",
+        b"AI.IDEMPOTENCY.COMPLETE",
+        b"AI.IDEMPOTENCY.RESTORE",
         b"BGREWRITEAOF",
     ]
     .iter()
@@ -3953,6 +4328,15 @@ fn is_successful_mutation(request: &Frame, response: &Frame) -> bool {
         return matches!(response, Frame::Integer(1));
     }
     if command.eq_ignore_ascii_case(b"AI.LEASE.RESTORE") {
+        return matches!(response, Frame::SimpleString(value) if value.as_ref() == b"OK");
+    }
+    if command.eq_ignore_ascii_case(b"AI.IDEMPOTENCY.START")
+        || command.eq_ignore_ascii_case(b"AI.IDEMPOTENCY.COMPLETE")
+    {
+        return matches!(response, Frame::Array(Some(values))
+            if values.len() == 4 && values.first() == Some(&Frame::Integer(1)));
+    }
+    if command.eq_ignore_ascii_case(b"AI.IDEMPOTENCY.RESTORE") {
         return matches!(response, Frame::SimpleString(value) if value.as_ref() == b"OK");
     }
     if command.eq_ignore_ascii_case(b"LPOP") || command.eq_ignore_ascii_case(b"RPOP") {
@@ -5040,6 +5424,114 @@ mod tests {
             panic!("expected canonical lease AOF record");
         };
         assert_eq!(record[0], bulk_frame(b"AI.LEASE.ACQUIRE"));
+        assert_eq!(record[3], bulk_frame(b"PXAT"));
+        assert!(matches!(&record[4], Frame::BulkString(Some(_))));
+    }
+
+    #[test]
+    fn r3_idempotency_start_complete_is_idempotent_and_conflict_safe() {
+        let dispatcher = dispatcher();
+        let request_id = b"request-1";
+        let started = dispatcher.execute_sync(command(&[
+            b"AI.IDEMPOTENCY.START",
+            request_id,
+            b"fingerprint-1",
+            b"30",
+        ]));
+        assert_eq!(
+            started,
+            Frame::Array(Some(vec![
+                Frame::Integer(1),
+                bulk_frame(b"started"),
+                bulk_frame(b"fingerprint-1"),
+                Frame::BulkString(None),
+            ]))
+        );
+        assert_eq!(
+            dispatcher.execute_sync(command(&[
+                b"AI.IDEMPOTENCY.START",
+                request_id,
+                b"fingerprint-1",
+                b"30",
+            ])),
+            Frame::Array(Some(vec![
+                Frame::Integer(0),
+                bulk_frame(b"started"),
+                bulk_frame(b"fingerprint-1"),
+                Frame::BulkString(None),
+            ]))
+        );
+        assert!(matches!(
+            dispatcher.execute_sync(command(&[
+                b"AI.IDEMPOTENCY.START",
+                request_id,
+                b"different",
+                b"30",
+            ])),
+            Frame::Error(message) if message.starts_with(b"ERR idempotency request conflicts")
+        ));
+        assert_eq!(
+            dispatcher.execute_sync(command(&[
+                b"AI.IDEMPOTENCY.COMPLETE",
+                request_id,
+                b"result-1",
+                b"30",
+            ])),
+            Frame::Array(Some(vec![
+                Frame::Integer(1),
+                bulk_frame(b"completed"),
+                bulk_frame(b"fingerprint-1"),
+                bulk_frame(b"result-1"),
+            ]))
+        );
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"AI.IDEMPOTENCY.GET", request_id])),
+            Frame::Array(Some(vec![
+                bulk_frame(b"completed"),
+                bulk_frame(b"fingerprint-1"),
+                bulk_frame(b"result-1"),
+            ]))
+        );
+        assert_eq!(
+            dispatcher.execute_sync(command(&[
+                b"AI.IDEMPOTENCY.COMPLETE",
+                request_id,
+                b"result-1",
+                b"30",
+            ])),
+            Frame::Array(Some(vec![
+                Frame::Integer(0),
+                bulk_frame(b"completed"),
+                bulk_frame(b"fingerprint-1"),
+                bulk_frame(b"result-1"),
+            ]))
+        );
+        assert!(matches!(
+            dispatcher.execute_sync(command(&[
+                b"AI.IDEMPOTENCY.COMPLETE",
+                request_id,
+                b"different-result",
+                b"30",
+            ])),
+            Frame::Error(message) if message.starts_with(b"ERR idempotency request conflicts")
+        ));
+    }
+
+    #[test]
+    fn r3_idempotency_writes_use_absolute_ttl_records_for_aof() {
+        let dispatcher = dispatcher();
+        let request = command(&[
+            b"AI.IDEMPOTENCY.START",
+            b"request-2",
+            b"fingerprint-2",
+            b"5",
+        ]);
+        let response = dispatcher.execute_sync(request.clone());
+        let Some(Frame::Array(Some(record))) = dispatcher.persistence_record(&request, &response)
+        else {
+            panic!("expected canonical idempotency AOF record");
+        };
+        assert_eq!(record[0], bulk_frame(b"AI.IDEMPOTENCY.START"));
         assert_eq!(record[3], bulk_frame(b"PXAT"));
         assert!(matches!(&record[4], Frame::BulkString(Some(_))));
     }
