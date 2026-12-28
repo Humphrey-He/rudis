@@ -827,14 +827,14 @@ fn command_frame(arguments: &[Bytes]) -> Frame {
 
 pub async fn replay(
     path: impl AsRef<Path>,
-    mut apply: impl FnMut(Frame) -> Frame,
+    apply: impl FnMut(Frame) -> Frame,
 ) -> Result<usize, AofError> {
     Ok(replay_with_diagnostics(path, apply).await?.frame_count)
 }
 
 pub async fn replay_with_diagnostics(
     path: impl AsRef<Path>,
-    mut apply: impl FnMut(Frame) -> Frame,
+    apply: impl FnMut(Frame) -> Frame,
 ) -> Result<AofReplayDiagnostics, AofError> {
     let mut file = match OpenOptions::new().read(true).write(true).open(path).await {
         Ok(file) => file,
@@ -1143,6 +1143,7 @@ mod tests {
         let valid_prefix = encode(&first);
         let mut contents = valid_prefix.clone();
         contents.extend_from_slice(b"$4\r\nabc");
+        let repaired_tail_bytes = (contents.len() - valid_prefix.len()) as u64;
         fs::write(&truncated, contents).await.unwrap();
 
         let mut replayed = Vec::new();
@@ -1155,10 +1156,7 @@ mod tests {
         assert_eq!(diagnostics.frame_count, 1);
         assert_eq!(diagnostics.valid_bytes, valid_prefix.len() as u64);
         assert_eq!(diagnostics.file_size_bytes, valid_prefix.len() as u64);
-        assert_eq!(
-            diagnostics.repaired_tail_bytes,
-            (contents.len() - valid_prefix.len()) as u64
-        );
+        assert_eq!(diagnostics.repaired_tail_bytes, repaired_tail_bytes);
         assert!(diagnostics.elapsed_ms < 10_000);
         assert_eq!(replayed, vec![first]);
         assert_eq!(fs::read(&truncated).await.unwrap(), valid_prefix);
