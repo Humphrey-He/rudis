@@ -1,9 +1,10 @@
 use crate::context::{
     append_message, context_internal_key, decode as decode_context, decode_idempotency,
-    decode_lease, decode_lease_sequence, encode as encode_context, encode_idempotency,
-    encode_lease, encode_lease_sequence, idempotency_internal_key, lease_internal_key,
-    lease_sequence_internal_key, parse_id_list, parse_importance, set_summary, ContextError,
-    ContextMessage, ContextSummary, IdempotencyError, IdempotencyValue, LeaseError, LeaseValue,
+    decode_lease, decode_lease_sequence, decode_run_state, encode as encode_context,
+    encode_idempotency, encode_lease, encode_lease_sequence, encode_run_state,
+    idempotency_internal_key, lease_internal_key, lease_sequence_internal_key, parse_id_list,
+    parse_importance, run_internal_key, set_summary, ContextError, ContextMessage, ContextSummary,
+    IdempotencyError, IdempotencyValue, LeaseError, LeaseValue, RunStateError, RunStateValue,
     SessionContext, SummaryOutcome,
 };
 use crate::metrics::MetricsRegistry;
@@ -687,6 +688,56 @@ const BUILTIN_COMMAND_METADATA: &[CommandMeta] = &[
     },
     CommandMeta {
         name: "AI.IDEMPOTENCY.RESTORE",
+        read_only: false,
+        atomic: true,
+        min_args: 2,
+        max_args: 4,
+        timeout_ms: 0,
+        cost_class: CostClass::High,
+        key_scope: CommandKeyScope::SystemKey(1),
+    },
+    CommandMeta {
+        name: "AI.RUN.START",
+        read_only: false,
+        atomic: true,
+        min_args: 3,
+        max_args: 4,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "AI.RUN.STATE",
+        read_only: false,
+        atomic: true,
+        min_args: 3,
+        max_args: 3,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "AI.RUN.CANCEL",
+        read_only: false,
+        atomic: true,
+        min_args: 2,
+        max_args: 2,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "AI.RUN.GET",
+        read_only: true,
+        atomic: false,
+        min_args: 1,
+        max_args: 1,
+        timeout_ms: 0,
+        cost_class: CostClass::Low,
+        key_scope: CommandKeyScope::None,
+    },
+    CommandMeta {
+        name: "AI.RUN.RESTORE",
         read_only: false,
         atomic: true,
         min_args: 2,
@@ -1433,6 +1484,28 @@ impl Dispatcher {
             }
             return self.ai_idempotency_restore(&arguments);
         }
+        if command_bytes.eq_ignore_ascii_case(b"AI.RUN.START") {
+            return self.ai_run_start(&arguments);
+        }
+        if command_bytes.eq_ignore_ascii_case(b"AI.RUN.STATE") {
+            return self.ai_run_state(&arguments);
+        }
+        if command_bytes.eq_ignore_ascii_case(b"AI.RUN.CANCEL") {
+            return self.ai_run_cancel(&arguments);
+        }
+        if command_bytes.eq_ignore_ascii_case(b"AI.RUN.GET") {
+            return self.ai_run_get(&arguments);
+        }
+        if command_bytes.eq_ignore_ascii_case(b"AI.RUN.RESTORE") {
+            if let Err(response) = validate_key_scope(
+                CommandKeyScope::SystemKey(1),
+                &arguments,
+                self.resource_limits(),
+            ) {
+                return response;
+            }
+            return self.ai_run_restore(&arguments);
+        }
 
         if let Some(response) = self.registry.execute(command_bytes, &arguments) {
             return response;
@@ -2127,6 +2200,240 @@ impl Dispatcher {
         ) {
             Ok(()) => simple_string(b"OK"),
             Err(_) => error("ERR idempotency TTL is out of range"),
+        }
+    }
+
+    fn ai_run_start(&self, arguments: &[Frame]) -> Frame {
+        if arguments.len() != 4 && arguments.len() != 5 {
+            return wrong_arity("ai.run.start");
+        }
+        let Some(run_id) = arguments.get(1).and_then(frame_bytes).cloned() else {
+            return error("ERR invalid run_id");
+        };
+        let Some(agent_type) = arguments.get(2).and_then(frame_bytes).cloned() else {
+            return error("ERR invalid agent_type");
+        };
+        if let Err(response) = validate_run_identifier(
+            &run_id,
+            self.resource_limits().max_context_identifier_bytes,
+            "run_id",
+        ) {
+            return response;
+        }
+        if let Err(response) = validate_run_identifier(
+            &agent_type,
+            self.resource_limits().max_context_identifier_bytes,
+            "agent_type",
+        ) {
+            return response;
+        }
+        let (expiration, next_index) = match parse_context_expiration(arguments, 3) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        if next_index != arguments.len() {
+            return error("ERR syntax error");
+        }
+        let Some(expiration) = expiration else {
+            return error("ERR run TTL must be greater than zero");
+        };
+        let key = run_internal_key(&run_id);
+        let limits = self.resource_limits();
+        let result = self
+            .database
+            .update_string(key, Some(expiration), |current| {
+                if let Some(current) = current {
+                    let existing = decode_run_state(&current, limits).map_err(run_storage_error)?;
+                    if existing.run_id != run_id || existing.agent_type != agent_type {
+                        return Err(StorageError::ContextDuplicateConflict);
+                    }
+                    return Ok((None, (false, existing)));
+                }
+                let value = RunStateValue {
+                    run_id,
+                    agent_type,
+                    state: Bytes::from_static(b"created"),
+                    metadata: Bytes::new(),
+                };
+                let encoded = encode_run_state(&value, limits).map_err(run_storage_error)?;
+                Ok((Some(encoded), (true, value)))
+            });
+        match result {
+            Ok((created, value)) => run_start_frame(created, &value),
+            Err(error_value) => run_storage_frame(error_value),
+        }
+    }
+
+    fn ai_run_state(&self, arguments: &[Frame]) -> Frame {
+        let [_, run_id, state, metadata] = arguments else {
+            return wrong_arity("ai.run.state");
+        };
+        let Some(run_id) = frame_bytes(run_id).cloned() else {
+            return error("ERR invalid run_id");
+        };
+        let Some(state) = frame_bytes(state).cloned() else {
+            return error("ERR invalid run state");
+        };
+        let Some(metadata) = frame_bytes(metadata).cloned() else {
+            return error("ERR invalid run metadata");
+        };
+        if let Err(response) = validate_run_identifier(
+            &run_id,
+            self.resource_limits().max_context_identifier_bytes,
+            "run_id",
+        ) {
+            return response;
+        }
+        if !is_run_state(&state) {
+            return error("ERR invalid run state");
+        }
+        if metadata.len() > self.resource_limits().max_context_metadata_bytes {
+            return error("ERR run metadata exceeds the configured resource limit");
+        }
+        let key = run_internal_key(&run_id);
+        let limits = self.resource_limits();
+        let result = self.database.update_string(key, None, |current| {
+            let Some(current) = current else {
+                return Err(StorageError::InvalidContext);
+            };
+            let existing = decode_run_state(&current, limits).map_err(run_storage_error)?;
+            if !run_state_transition_allowed(&existing.state, &state) {
+                return Err(StorageError::ContextDuplicateConflict);
+            }
+            let updated = existing.state != state || existing.metadata != metadata;
+            if !updated {
+                return Ok((None, (false, existing)));
+            }
+            let value = RunStateValue {
+                run_id,
+                agent_type: existing.agent_type,
+                state,
+                metadata,
+            };
+            let encoded = encode_run_state(&value, limits).map_err(run_storage_error)?;
+            Ok((Some(encoded), (true, value)))
+        });
+        match result {
+            Ok((updated, value)) => run_state_frame(updated, &value),
+            Err(SetIfEqualError::Storage(StorageError::InvalidContext)) => {
+                error("ERR run_id was not started")
+            }
+            Err(error_value) => run_storage_frame(error_value),
+        }
+    }
+
+    fn ai_run_cancel(&self, arguments: &[Frame]) -> Frame {
+        let [_, run_id, reason] = arguments else {
+            return wrong_arity("ai.run.cancel");
+        };
+        let Some(run_id) = frame_bytes(run_id).cloned() else {
+            return error("ERR invalid run_id");
+        };
+        let Some(reason) = frame_bytes(reason).cloned() else {
+            return error("ERR invalid run cancellation reason");
+        };
+        if let Err(response) = validate_run_identifier(
+            &run_id,
+            self.resource_limits().max_context_identifier_bytes,
+            "run_id",
+        ) {
+            return response;
+        }
+        if reason.len() > self.resource_limits().max_context_metadata_bytes {
+            return error("ERR run cancellation reason exceeds the configured resource limit");
+        }
+        let key = run_internal_key(&run_id);
+        let limits = self.resource_limits();
+        let result = self.database.update_string(key, None, |current| {
+            let Some(current) = current else {
+                return Err(StorageError::InvalidContext);
+            };
+            let existing = decode_run_state(&current, limits).map_err(run_storage_error)?;
+            if !run_state_transition_allowed(&existing.state, b"cancelled") {
+                return Ok((None, (false, existing)));
+            }
+            let value = RunStateValue {
+                run_id,
+                agent_type: existing.agent_type,
+                state: Bytes::from_static(b"cancelled"),
+                metadata: reason,
+            };
+            let encoded = encode_run_state(&value, limits).map_err(run_storage_error)?;
+            Ok((Some(encoded), (true, value)))
+        });
+        match result {
+            Ok((updated, _value)) => {
+                if updated {
+                    Frame::Integer(1)
+                } else {
+                    Frame::Integer(0)
+                }
+            }
+            Err(SetIfEqualError::Storage(StorageError::InvalidContext)) => {
+                error("ERR run_id was not started")
+            }
+            Err(error_value) => run_storage_frame(error_value),
+        }
+    }
+
+    fn ai_run_get(&self, arguments: &[Frame]) -> Frame {
+        let [_, run_id] = arguments else {
+            return wrong_arity("ai.run.get");
+        };
+        let Some(run_id) = frame_bytes(run_id) else {
+            return error("ERR invalid run_id");
+        };
+        if let Err(response) = validate_run_identifier(
+            run_id,
+            self.resource_limits().max_context_identifier_bytes,
+            "run_id",
+        ) {
+            return response;
+        }
+        let key = run_internal_key(run_id);
+        match self.database.get(&key) {
+            Ok(None) => Frame::Array(None),
+            Ok(Some(value)) => match decode_run_state(&value, self.resource_limits()) {
+                Ok(value) if value.run_id.as_ref() == run_id => run_get_frame(&value),
+                Ok(_) => error("ERR run_id hash collision"),
+                Err(error_value) => run_error_frame(error_value),
+            },
+            Err(error_value) => storage_error(error_value),
+        }
+    }
+
+    fn ai_run_restore(&self, arguments: &[Frame]) -> Frame {
+        if arguments.len() != 3 && arguments.len() != 5 {
+            return wrong_arity("ai.run.restore");
+        }
+        let Some(key) = arguments.get(1).and_then(frame_bytes).cloned() else {
+            return error("ERR invalid system key argument");
+        };
+        let Some(value) = arguments.get(2).and_then(frame_bytes).cloned() else {
+            return error("ERR invalid run value");
+        };
+        if !key.starts_with(b"__ai__:run:") {
+            return error("ERR invalid Rudis run system key");
+        }
+        if decode_run_state(&value, self.resource_limits()).is_err() {
+            return error("ERR malformed Rudis run value");
+        }
+        let expiration = if arguments.len() == 5 {
+            match parse_context_expiration(arguments, 3) {
+                Ok((expiration, 5)) => expiration,
+                Ok(_) => return error("ERR syntax error"),
+                Err(response) => return response,
+            }
+        } else {
+            None
+        };
+        match self.database.set_value_with_ttl(
+            key,
+            crate::storage::DataValue::String(value),
+            expiration,
+        ) {
+            Ok(()) => simple_string(b"OK"),
+            Err(_) => error("ERR run TTL is out of range"),
         }
     }
 
@@ -3578,6 +3885,25 @@ impl Dispatcher {
             canonical_arguments.insert(ttl_index + 1, bulk(Bytes::from(deadline.to_string())));
             return Some(Frame::Array(Some(canonical_arguments)));
         }
+        if command.eq_ignore_ascii_case(b"AI.RUN.START") {
+            let ttl_index = 3;
+            if arguments
+                .get(ttl_index)
+                .and_then(frame_bytes)?
+                .eq_ignore_ascii_case(b"PXAT")
+            {
+                return Some(request.clone());
+            }
+            let run_id = frame_bytes(arguments.get(1)?)?;
+            let run_key = run_internal_key(run_id);
+            let Some(deadline) = self.database.expire_at_unix_ms(&run_key) else {
+                return Some(request.clone());
+            };
+            let mut canonical_arguments = arguments.clone();
+            *canonical_arguments.get_mut(ttl_index)? = bulk(Bytes::from_static(b"PXAT"));
+            canonical_arguments.insert(ttl_index + 1, bulk(Bytes::from(deadline.to_string())));
+            return Some(Frame::Array(Some(canonical_arguments)));
+        }
         if command.eq_ignore_ascii_case(b"EXPIRE") || command.eq_ignore_ascii_case(b"PEXPIRE") {
             let key = frame_bytes(arguments.get(1)?)?.clone();
             return Some(match self.database.expire_at_unix_ms(&key) {
@@ -3900,6 +4226,105 @@ fn idempotency_storage_frame(error_value: SetIfEqualError) -> Frame {
     }
 }
 
+fn validate_run_identifier(value: &[u8], max_bytes: usize, field: &str) -> Result<(), Frame> {
+    if value.is_empty() || value.len() > max_bytes {
+        return Err(error(&format!(
+            "ERR run {field} exceeds the configured resource limit"
+        )));
+    }
+    Ok(())
+}
+
+fn is_run_state(value: &[u8]) -> bool {
+    matches!(
+        value,
+        b"created"
+            | b"running"
+            | b"waiting_tool"
+            | b"waiting_approval"
+            | b"completed"
+            | b"failed"
+            | b"cancelled"
+    )
+}
+
+fn run_state_transition_allowed(current: &[u8], next: &[u8]) -> bool {
+    if current == next {
+        return true;
+    }
+    match current {
+        b"created" => next == b"running" || next == b"cancelled",
+        b"running" | b"waiting_tool" | b"waiting_approval" => matches!(
+            next,
+            b"running"
+                | b"waiting_tool"
+                | b"waiting_approval"
+                | b"completed"
+                | b"failed"
+                | b"cancelled"
+        ),
+        b"completed" | b"failed" | b"cancelled" => false,
+        _ => false,
+    }
+}
+
+fn run_start_frame(created: bool, value: &RunStateValue) -> Frame {
+    Frame::Array(Some(vec![
+        Frame::Integer(if created { 1 } else { 0 }),
+        bulk(value.state.clone()),
+        bulk(value.agent_type.clone()),
+        bulk(value.metadata.clone()),
+    ]))
+}
+
+fn run_state_frame(updated: bool, value: &RunStateValue) -> Frame {
+    Frame::Array(Some(vec![
+        Frame::Integer(if updated { 1 } else { 0 }),
+        bulk(value.state.clone()),
+        bulk(value.metadata.clone()),
+    ]))
+}
+
+fn run_get_frame(value: &RunStateValue) -> Frame {
+    Frame::Array(Some(vec![
+        bulk(value.state.clone()),
+        bulk(value.agent_type.clone()),
+        bulk(value.metadata.clone()),
+    ]))
+}
+
+fn run_error_frame(error_value: RunStateError) -> Frame {
+    match error_value {
+        RunStateError::Malformed => error("ERR malformed Rudis run value"),
+        RunStateError::TooLarge => {
+            error("ERR Rudis run value exceeds the configured resource limit")
+        }
+    }
+}
+
+fn run_storage_error(error_value: RunStateError) -> StorageError {
+    match error_value {
+        RunStateError::Malformed => StorageError::InvalidContext,
+        RunStateError::TooLarge => StorageError::ContextTooLarge,
+    }
+}
+
+fn run_storage_frame(error_value: SetIfEqualError) -> Frame {
+    match error_value {
+        SetIfEqualError::Storage(StorageError::InvalidContext) => {
+            error("ERR malformed Rudis run value")
+        }
+        SetIfEqualError::Storage(StorageError::ContextTooLarge) => {
+            error("ERR Rudis run value exceeds the configured resource limit")
+        }
+        SetIfEqualError::Storage(StorageError::ContextDuplicateConflict) => {
+            error("ERR invalid run state transition or conflicting run")
+        }
+        SetIfEqualError::Storage(error_value) => storage_error(error_value),
+        SetIfEqualError::Expiration(_) => error("ERR run TTL is out of range"),
+    }
+}
+
 fn lease_storage_frame(error_value: SetIfEqualError) -> Frame {
     match error_value {
         SetIfEqualError::Storage(StorageError::InvalidContext) => {
@@ -3980,6 +4405,16 @@ fn rewrite_keys(request: &Frame) -> Vec<Bytes> {
             .get(1)
             .and_then(frame_bytes)
             .map(|request_id| vec![idempotency_internal_key(request_id)])
+            .unwrap_or_default();
+    }
+    if command.eq_ignore_ascii_case(b"AI.RUN.START")
+        || command.eq_ignore_ascii_case(b"AI.RUN.STATE")
+        || command.eq_ignore_ascii_case(b"AI.RUN.CANCEL")
+    {
+        return arguments
+            .get(1)
+            .and_then(frame_bytes)
+            .map(|run_id| vec![run_internal_key(run_id)])
             .unwrap_or_default();
     }
     if is_write_command(request) && !command.eq_ignore_ascii_case(b"BGREWRITEAOF") {
@@ -4274,6 +4709,10 @@ fn is_write_command(request: &Frame) -> bool {
         b"AI.IDEMPOTENCY.START",
         b"AI.IDEMPOTENCY.COMPLETE",
         b"AI.IDEMPOTENCY.RESTORE",
+        b"AI.RUN.START",
+        b"AI.RUN.STATE",
+        b"AI.RUN.CANCEL",
+        b"AI.RUN.RESTORE",
         b"BGREWRITEAOF",
     ]
     .iter()
@@ -4346,6 +4785,20 @@ fn is_successful_mutation(request: &Frame, response: &Frame) -> bool {
             if values.len() == 4 && values.first() == Some(&Frame::Integer(1)));
     }
     if command.eq_ignore_ascii_case(b"AI.IDEMPOTENCY.RESTORE") {
+        return matches!(response, Frame::SimpleString(value) if value.as_ref() == b"OK");
+    }
+    if command.eq_ignore_ascii_case(b"AI.RUN.START") {
+        return matches!(response, Frame::Array(Some(values))
+            if values.len() == 4 && values.first() == Some(&Frame::Integer(1)));
+    }
+    if command.eq_ignore_ascii_case(b"AI.RUN.STATE") {
+        return matches!(response, Frame::Array(Some(values))
+            if values.len() == 3 && values.first() == Some(&Frame::Integer(1)));
+    }
+    if command.eq_ignore_ascii_case(b"AI.RUN.CANCEL") {
+        return matches!(response, Frame::Integer(1));
+    }
+    if command.eq_ignore_ascii_case(b"AI.RUN.RESTORE") {
         return matches!(response, Frame::SimpleString(value) if value.as_ref() == b"OK");
     }
     if command.eq_ignore_ascii_case(b"LPOP") || command.eq_ignore_ascii_case(b"RPOP") {
@@ -5541,6 +5994,89 @@ mod tests {
             panic!("expected canonical idempotency AOF record");
         };
         assert_eq!(record[0], bulk_frame(b"AI.IDEMPOTENCY.START"));
+        assert_eq!(record[3], bulk_frame(b"PXAT"));
+        assert!(matches!(&record[4], Frame::BulkString(Some(_))));
+    }
+
+    #[test]
+    fn r3_run_state_enforces_transitions_and_is_idempotent() {
+        let dispatcher = dispatcher();
+        let run_id = b"run-1";
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"AI.RUN.START", run_id, b"agent", b"30"])),
+            Frame::Array(Some(vec![
+                Frame::Integer(1),
+                bulk_frame(b"created"),
+                bulk_frame(b"agent"),
+                bulk_frame(b""),
+            ]))
+        );
+        assert!(matches!(
+            dispatcher.execute_sync(command(&[b"AI.RUN.STATE", run_id, b"completed", b"done"])),
+            Frame::Error(message) if message.starts_with(b"ERR invalid run state transition")
+        ));
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"AI.RUN.STATE", run_id, b"running", b"start"])),
+            Frame::Array(Some(vec![
+                Frame::Integer(1),
+                bulk_frame(b"running"),
+                bulk_frame(b"start"),
+            ]))
+        );
+        assert_eq!(
+            dispatcher.execute_sync(command(&[
+                b"AI.RUN.STATE",
+                run_id,
+                b"waiting_tool",
+                b"tool",
+            ])),
+            Frame::Array(Some(vec![
+                Frame::Integer(1),
+                bulk_frame(b"waiting_tool"),
+                bulk_frame(b"tool"),
+            ]))
+        );
+        assert_eq!(
+            dispatcher.execute_sync(command(&[
+                b"AI.RUN.STATE",
+                run_id,
+                b"waiting_tool",
+                b"tool",
+            ])),
+            Frame::Array(Some(vec![
+                Frame::Integer(0),
+                bulk_frame(b"waiting_tool"),
+                bulk_frame(b"tool"),
+            ]))
+        );
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"AI.RUN.CANCEL", run_id, b"user request"])),
+            Frame::Integer(1)
+        );
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"AI.RUN.CANCEL", run_id, b"again"])),
+            Frame::Integer(0)
+        );
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"AI.RUN.GET", run_id])),
+            Frame::Array(Some(vec![
+                bulk_frame(b"cancelled"),
+                bulk_frame(b"agent"),
+                bulk_frame(b"user request"),
+            ]))
+        );
+    }
+
+    #[test]
+    fn r3_run_start_uses_absolute_ttl_records_for_aof() {
+        let dispatcher = dispatcher();
+        let request = command(&[b"AI.RUN.START", b"run-2", b"agent", b"5"]);
+        let response = dispatcher.execute_sync(request.clone());
+        let Some(Frame::Array(Some(record))) = dispatcher.persistence_record(&request, &response)
+        else {
+            panic!("expected canonical run AOF record");
+        };
+        assert_eq!(record[0], bulk_frame(b"AI.RUN.START"));
         assert_eq!(record[3], bulk_frame(b"PXAT"));
         assert!(matches!(&record[4], Frame::BulkString(Some(_))));
     }

@@ -232,6 +232,19 @@ Idempotency 记录使用 `request_id` 作为稳定标识，记录首次请求的
 
 Idempotency 值和内部键使用稳定编码与 `__ai__` 系统键空间。AOF 将相对 TTL 规范化为 `PXAT`，Rewrite 使用内部 `AI.IDEMPOTENCY.RESTORE` 恢复记录。普通命令和管理端不会暴露这些内部键。
 
+## R3 Run State 原语（第三个切片）
+
+Run State 使用有界稳定编码保存运行类型、状态和 metadata。`run_id` 作为稳定标识，记录必须有正 TTL。
+
+| 命令 | 支持的形式 | 返回值与语义 |
+| --- | --- | --- |
+| `AI.RUN.START` | `AI.RUN.START run_id agent_type ttl`。AOF 重放接受内部 `PXAT unix_ms` | 首次返回 `[1, created, agent_type, metadata]`。相同 `run_id` 和 `agent_type` 重复返回 `[0, current_state, agent_type, metadata]`，agent_type 冲突返回错误 |
+| `AI.RUN.STATE` | `AI.RUN.STATE run_id state metadata` | 成功返回 `[1, state, metadata]`，相同状态和 metadata 重复返回 `[0, state, metadata]`。只允许 created→running/cancelled、运行中状态互转或进入 completed/failed/cancelled，终态不允许继续迁移 |
+| `AI.RUN.CANCEL` | `AI.RUN.CANCEL run_id reason` | 活跃 Run 成功返回 `1` 并进入 cancelled，终态或重复取消返回 `0` |
+| `AI.RUN.GET` | `AI.RUN.GET run_id` | 已存在返回 `[state, agent_type, metadata]`，未找到返回 Null Array |
+
+Run State 内部键使用 `__ai__:run` 系统键空间，普通命令和管理端不会暴露。AOF 将 START 的相对 TTL 规范化为 `PXAT`，Rewrite 使用内部 `AI.RUN.RESTORE` 恢复记录。
+
 ## 明确不支持的边界（Non-Goals）
 
 1. **协议/拓扑**：RESP3、HELLO 协商、Redis Cluster/CLUSTER、Replication/REPLICAOF/SLAVEOF/PSYNC、Sentinel、自动故障切换、跨节点一致性或高可用。

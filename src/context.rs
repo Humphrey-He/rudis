@@ -5,6 +5,7 @@ use thiserror::Error;
 const MAGIC: &[u8; 5] = b"RCTX2";
 const LEASE_MAGIC: &[u8; 4] = b"RLS1";
 const IDEMPOTENCY_MAGIC: &[u8; 4] = b"RID1";
+const RUN_MAGIC: &[u8; 4] = b"RRN1";
 const IMPORTANCE_SCALE: u32 = 1_000_000;
 const MAX_ENCODED_COUNT: usize = 65_536;
 
@@ -21,6 +22,14 @@ pub struct IdempotencyValue {
     pub request_id: Bytes,
     pub fingerprint: Bytes,
     pub result_hash: Option<Bytes>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunStateValue {
+    pub run_id: Bytes,
+    pub agent_type: Bytes,
+    pub state: Bytes,
+    pub metadata: Bytes,
 }
 
 impl IdempotencyValue {
@@ -42,6 +51,14 @@ pub enum IdempotencyError {
     #[error("idempotency encoding is malformed")]
     Malformed,
     #[error("idempotency value exceeds the configured resource limit")]
+    TooLarge,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum RunStateError {
+    #[error("run state encoding is malformed")]
+    Malformed,
+    #[error("run state value exceeds the configured resource limit")]
     TooLarge,
 }
 
@@ -113,6 +130,10 @@ pub fn lease_sequence_internal_key(resource: &[u8]) -> Bytes {
 
 pub fn idempotency_internal_key(request_id: &[u8]) -> Bytes {
     internal_key(b"__ai__:idempotency:", request_id)
+}
+
+pub fn run_internal_key(run_id: &[u8]) -> Bytes {
+    internal_key(b"__ai__:run:", run_id)
 }
 
 fn internal_key(prefix: &[u8], value: &[u8]) -> Bytes {
@@ -291,6 +312,97 @@ pub fn decode_idempotency(
         request_id,
         fingerprint,
         result_hash,
+    })
+}
+
+pub fn encode_run_state(
+    value: &RunStateValue,
+    limits: ResourceLimits,
+) -> Result<Bytes, RunStateError> {
+    if value.run_id.is_empty()
+        || value.run_id.len() > limits.max_context_identifier_bytes
+        || value.agent_type.is_empty()
+        || value.agent_type.len() > limits.max_context_identifier_bytes
+        || value.state.is_empty()
+        || value.state.len() > limits.max_context_identifier_bytes
+        || value.metadata.len() > limits.max_context_metadata_bytes
+    {
+        return Err(RunStateError::TooLarge);
+    }
+    let mut output = Vec::new();
+    output.extend_from_slice(RUN_MAGIC);
+    push_bytes(
+        &mut output,
+        &value.run_id,
+        limits.max_context_identifier_bytes,
+    )
+    .map_err(|_| RunStateError::TooLarge)?;
+    push_bytes(
+        &mut output,
+        &value.agent_type,
+        limits.max_context_identifier_bytes,
+    )
+    .map_err(|_| RunStateError::TooLarge)?;
+    push_bytes(
+        &mut output,
+        &value.state,
+        limits.max_context_identifier_bytes,
+    )
+    .map_err(|_| RunStateError::TooLarge)?;
+    push_bytes(
+        &mut output,
+        &value.metadata,
+        limits.max_context_metadata_bytes,
+    )
+    .map_err(|_| RunStateError::TooLarge)?;
+    if output.len() > limits.max_session_context_bytes {
+        return Err(RunStateError::TooLarge);
+    }
+    Ok(Bytes::from(output))
+}
+
+pub fn decode_run_state(
+    value: &[u8],
+    limits: ResourceLimits,
+) -> Result<RunStateValue, RunStateError> {
+    if value.len() > limits.max_session_context_bytes || value.len() < RUN_MAGIC.len() {
+        return Err(RunStateError::TooLarge);
+    }
+    let mut cursor = Cursor::new(value);
+    if cursor
+        .take(RUN_MAGIC.len())
+        .map_err(|_| RunStateError::Malformed)?
+        != RUN_MAGIC
+    {
+        return Err(RunStateError::Malformed);
+    }
+    let map_context_error = |error: ContextError| {
+        if error == ContextError::TooLarge {
+            RunStateError::TooLarge
+        } else {
+            RunStateError::Malformed
+        }
+    };
+    let run_id = cursor
+        .bytes(limits.max_context_identifier_bytes)
+        .map_err(map_context_error)?;
+    let agent_type = cursor
+        .bytes(limits.max_context_identifier_bytes)
+        .map_err(map_context_error)?;
+    let state = cursor
+        .bytes(limits.max_context_identifier_bytes)
+        .map_err(map_context_error)?;
+    let metadata = cursor
+        .bytes(limits.max_context_metadata_bytes)
+        .map_err(map_context_error)?;
+    if !cursor.is_empty() || run_id.is_empty() || agent_type.is_empty() || state.is_empty() {
+        return Err(RunStateError::Malformed);
+    }
+    Ok(RunStateValue {
+        run_id,
+        agent_type,
+        state,
+        metadata,
     })
 }
 

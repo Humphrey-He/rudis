@@ -67,6 +67,8 @@
 ## R3，持久化与恢复硬化
 
 - R3a 已先交付单机 Lease 原语切片，包含 `AI.LEASE.ACQUIRE`、`AI.LEASE.RENEW`、`AI.LEASE.RELEASE`、持久 fencing token、TTL、AOF 重放和 Rewrite 恢复。后续 Agent 原子原语仍需补充 Idempotency 与 Run State。
+- R3b 已交付单机 Idempotency 原语，包含 START、COMPLETE、GET、正 TTL、冲突保护和 Rewrite 恢复。
+- R3c 已交付单机 Run State 原语，包含 START、STATE、CANCEL、GET、状态迁移校验、正 TTL 和 Rewrite 恢复。
 - 长 AOF 冷启动和大 key 恢复测量
 - AOF 文件校验、备份和恢复诊断
 - 继续保持重写期间并发写入顺序和原子替换
@@ -92,4 +94,4 @@
 3. 完成 R1 Namespace 与资源边界并通过云端 CI。
 4. 完成 R2 Context 原语、AOF 恢复和 Rewrite 验收。
 5. 完成 R3a 单机 Lease、fencing token 和 Rewrite 恢复切片。
-6. 完成 R3b Idempotency 原语后，进入 R3 的长 AOF 与恢复测量，并继续补齐 Run State。
+6. 完成 R3c Run State 原语后，进入 R3 的长 AOF 与恢复测量。
