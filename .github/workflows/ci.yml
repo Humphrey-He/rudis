@@ -76,6 +76,26 @@ jobs:
             echo "\`$line\`"
           } >> "$GITHUB_STEP_SUMMARY"
           echo "::notice file=tests/aof_rewrite.rs,line=1,title=R3 AOF recovery::$line"
+      - name: Publish R4 performance baseline
+        if: success()
+        run: |
+          baseline=$(grep -E 'R4_PERFORMANCE_BASELINE ' /tmp/rudis-test.log | tail -n 1 || true)
+          consistency=$(grep -E 'R4_RECOVERY_CONSISTENCY ' /tmp/rudis-test.log | tail -n 1 || true)
+          if [ -z "$baseline" ] || [ -z "$consistency" ]; then
+            echo "R4 performance diagnostics were not emitted" >&2
+            exit 1
+          fi
+          {
+            echo "### R4 performance baseline"
+            echo
+            echo "\`$baseline\`"
+            echo
+            echo "### R4 recovery consistency"
+            echo
+            echo "\`$consistency\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice file=tests/r4_performance.rs,line=1,title=R4 performance baseline::$baseline"
+          echo "::notice file=tests/r4_performance.rs,line=1,title=R4 recovery consistency::$consistency"
       - name: Build release binary for Go compatibility tests
         run: cargo build --release
       - name: Download Go compatibility dependencies

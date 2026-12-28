@@ -247,6 +247,10 @@ Run State 使用有界稳定编码保存运行类型、状态和 metadata。`run
 
 Run State 内部键使用 `__ai__:run` 系统键空间，普通命令和管理端不会暴露。AOF 将 START 的相对 TTL 规范化为 `PXAT`，Rewrite 使用内部 `AI.RUN.RESTORE` 恢复记录。重放时如果 `PXAT` 已在离线期间过期，内部恢复命令会安全跳过并删除该键，不阻断后续 AOF 重放。
 
+## R4 性能与稳定性基线
+
+云端集成测试 `tests/r4_performance.rs` 固定执行 2,000 个样本，输出 SET、GET、ZADD、ZRANGE、XADD、XREAD 和 1 MiB 大 Key GET 的 P50、P95、P99、P99.9 纳秒延迟。另一组测试执行 20,000 次持续写入，重放 AOF 后逐项比较 64 个 String 键、ZSet、Stream 和 1 MiB 大值，要求恢复不产生状态差异。CI 会把两组结果写入 Job Summary 和检查注释。
+
 ## 明确不支持的边界（Non-Goals）
 
 1. **协议/拓扑**：RESP3、HELLO 协商、Redis Cluster/CLUSTER、Replication/REPLICAOF/SLAVEOF/PSYNC、Sentinel、自动故障切换、跨节点一致性或高可用。

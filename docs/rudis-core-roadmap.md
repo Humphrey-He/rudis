@@ -78,7 +78,8 @@
 
 ## R4，性能与稳定性
 
-- 固定硬件上的 SET、GET、ZSet、Stream 和大 key 延迟基线
+- 当前工作树已加入 SET、GET、ZSet、Stream 和 1 MiB 大 key 的 P50、P95、P99、P99.9 纳秒基线测量。
+- 已加入 20,000 次持续写入后的 AOF 冷启动恢复一致性检查，覆盖 String、ZSet、Stream 和大值。
 - P50、P95、P99、P99.9 和内存曲线
 - 连接 churn、阻塞读取、AOF everysec 和 rewrite 并发稳定性
 - 长时间运行和恢复后数据一致性
@@ -97,3 +98,4 @@
 4. 完成 R2 Context 原语、AOF 恢复和 Rewrite 验收。
 5. 完成 R3a 单机 Lease、fencing token 和 Rewrite 恢复切片。
 6. 完成 R3c Run State 原语后，进入 R3 的长 AOF 与恢复测量。
+7. 进入 R4 性能基线和长时间恢复一致性测量。
