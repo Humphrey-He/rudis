@@ -975,7 +975,7 @@ pub async fn backup_aof(
     }
 
     let result = async {
-        let mut source = File::open(&source_path).await?;
+        let source = File::open(&source_path).await?;
         let source_size = source.metadata().await?.len();
         let mut temporary = OpenOptions::new()
             .create(true)
