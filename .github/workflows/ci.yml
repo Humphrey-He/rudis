@@ -70,10 +70,8 @@ jobs:
       - name: Annotate Clippy diagnostics
         if: failure()
         run: |
-          sed -n '/error\|warning/,+8p' /tmp/rudis-clippy.log | head -80 | while IFS= read -r line; do
-            safe=$(printf '%s' "$line" | sed 's/%/%25/g; s/\r/%0D/g')
-            echo "::error file=src/cmd/mod.rs,line=1,col=1,title=clippy::$safe"
-          done
+          message=$(tr '\n' ' ' < /tmp/rudis-clippy.log | sed 's/%/%25/g; s/\r/%0D/g' | cut -c1-60000)
+          echo "::error file=src/cmd/mod.rs,line=1,col=1,title=clippy::$message"
       - name: Run tests
         run: cargo test --all-targets -- --nocapture
       - name: Build release binary for Go compatibility tests
