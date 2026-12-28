@@ -57,7 +57,25 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: Run tests
-        run: cargo test --all-targets -- --nocapture
+        run: |
+          set -o pipefail
+          cargo test --all-targets -- --nocapture 2>&1 | tee /tmp/rudis-test.log
+          status=${PIPESTATUS[0]}
+          exit "$status"
+      - name: Publish R3 AOF recovery diagnostics
+        if: success()
+        run: |
+          line=$(grep -E 'R3_AOF_RECOVERY ' /tmp/rudis-test.log | tail -n 1 || true)
+          if [ -z "$line" ]; then
+            echo "R3_AOF_RECOVERY diagnostics were not emitted" >&2
+            exit 1
+          fi
+          {
+            echo "### R3 AOF recovery measurement"
+            echo
+            echo "\`$line\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice file=tests/aof_rewrite.rs,line=1,title=R3 AOF recovery::$line"
       - name: Build release binary for Go compatibility tests
         run: cargo build --release
       - name: Download Go compatibility dependencies
