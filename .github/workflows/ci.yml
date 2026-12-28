@@ -96,6 +96,32 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           echo "::notice file=tests/r4_performance.rs,line=1,title=R4 performance baseline::$baseline"
           echo "::notice file=tests/r4_performance.rs,line=1,title=R4 recovery consistency::$consistency"
+      - name: Publish R4 stability measurements
+        if: success()
+        run: |
+          churn=$(grep -E 'R4_CONNECTION_CHURN ' /tmp/rudis-test.log | tail -n 1 || true)
+          blocking=$(grep -E 'R4_BLOCKING_READ ' /tmp/rudis-test.log | tail -n 1 || true)
+          everysec=$(grep -E 'R4_AOF_EVERYSEC ' /tmp/rudis-test.log | tail -n 1 || true)
+          rewrite=$(grep -E 'R4_REWRITE_CONCURRENCY ' /tmp/rudis-test.log | tail -n 1 || true)
+          if [ -z "$churn" ] || [ -z "$blocking" ] || [ -z "$everysec" ] || [ -z "$rewrite" ]; then
+            echo "R4 stability diagnostics were not emitted" >&2
+            exit 1
+          fi
+          {
+            echo "### R4 stability measurements"
+            echo
+            echo "\`$churn\`"
+            echo
+            echo "\`$blocking\`"
+            echo
+            echo "\`$everysec\`"
+            echo
+            echo "\`$rewrite\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice file=tests/r4_stability.rs,line=1,title=R4 connection churn::$churn"
+          echo "::notice file=tests/r4_stability.rs,line=1,title=R4 blocking read::$blocking"
+          echo "::notice file=tests/r4_stability.rs,line=1,title=R4 AOF everysec::$everysec"
+          echo "::notice file=tests/r4_stability.rs,line=1,title=R4 rewrite concurrency::$rewrite"
       - name: Build release binary for Go compatibility tests
         run: cargo build --release
       - name: Download Go compatibility dependencies
