@@ -56,6 +56,10 @@ pub enum AofError {
     RewriteAlreadyInProgress,
     #[error("AOF rewrite failed: {0}")]
     RewriteFailed(String),
+    #[error("AOF backup failed: {0}")]
+    BackupFailed(String),
+    #[error("AOF backup size mismatch: expected {expected} bytes, copied {copied} bytes")]
+    BackupSizeMismatch { expected: u64, copied: u64 },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -72,6 +76,35 @@ pub struct AofReplayDiagnostics {
     pub valid_bytes: u64,
     pub frame_count: usize,
     pub repaired_tail_bytes: u64,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AofValidationStatus {
+    Valid,
+    IncompleteTail { bytes: u64 },
+    ProtocolCorruption { offset: u64, error: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AofValidationReport {
+    pub file_size_bytes: u64,
+    pub valid_bytes: u64,
+    pub frame_count: usize,
+    pub elapsed_ms: u64,
+    pub status: AofValidationStatus,
+}
+
+impl AofValidationReport {
+    pub fn is_valid(&self) -> bool {
+        matches!(self.status, AofValidationStatus::Valid)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AofBackupDiagnostics {
+    pub source_file_size_bytes: u64,
+    pub backup_file_size_bytes: u64,
     pub elapsed_ms: u64,
 }
 
@@ -602,7 +635,14 @@ fn rename_aof_and_sync_parent(
     temporary_path: &Path,
     destination_path: &Path,
 ) -> io::Result<AofRenameOutcome> {
-    std::fs::rename(temporary_path, destination_path)?;
+    match std::fs::rename(temporary_path, destination_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(destination_path)?;
+            std::fs::rename(temporary_path, destination_path)?;
+        }
+        Err(error) => return Err(error),
+    }
 
     #[cfg(unix)]
     let parent_sync_error = sync_parent_directory(destination_path).err();
@@ -690,6 +730,15 @@ fn rewrite_temp_path(path: &Path) -> PathBuf {
         .map(|name| name.to_os_string())
         .unwrap_or_default();
     name.push(".rewrite.tmp");
+    path.with_file_name(name)
+}
+
+fn backup_temp_path(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_default();
+    name.push(".backup.tmp");
     path.with_file_name(name)
 }
 
@@ -854,6 +903,128 @@ pub async fn replay_with_diagnostics(
     .await
 }
 
+pub async fn validate_aof(path: impl AsRef<Path>) -> Result<AofValidationReport, AofError> {
+    let started = Instant::now();
+    let mut file = File::open(path).await?;
+    let file_size_bytes = file.metadata().await?.len();
+    file.seek(io::SeekFrom::Start(0)).await?;
+    let mut buffer = BytesMut::with_capacity(DEFAULT_BUFFER_CAPACITY);
+    let mut frame_count = 0_usize;
+    let mut valid_bytes = 0_u64;
+
+    loop {
+        let read = file.read_buf(&mut buffer).await?;
+        while !buffer.is_empty() {
+            let buffered_length = buffer.len();
+            let frame = match Parser::parse(&mut buffer) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break,
+                Err(error) => {
+                    return Ok(AofValidationReport {
+                        file_size_bytes,
+                        valid_bytes,
+                        frame_count,
+                        elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                        status: AofValidationStatus::ProtocolCorruption {
+                            offset: valid_bytes,
+                            error: error.to_string(),
+                        },
+                    })
+                }
+            };
+            let consumed = buffered_length - buffer.len();
+            valid_bytes += u64::try_from(consumed).expect("frame length fits in u64");
+            frame_count += 1;
+            drop(frame);
+        }
+
+        if read == 0 {
+            break;
+        }
+    }
+
+    let status = if buffer.is_empty() {
+        AofValidationStatus::Valid
+    } else {
+        AofValidationStatus::IncompleteTail {
+            bytes: file_size_bytes.saturating_sub(valid_bytes),
+        }
+    };
+    Ok(AofValidationReport {
+        file_size_bytes,
+        valid_bytes,
+        frame_count,
+        elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        status,
+    })
+}
+
+pub async fn backup_aof(
+    source_path: impl AsRef<Path>,
+    backup_path: impl AsRef<Path>,
+) -> Result<AofBackupDiagnostics, AofError> {
+    let started = Instant::now();
+    let source_path = source_path.as_ref().to_owned();
+    let backup_path = backup_path.as_ref().to_owned();
+    let temporary_path = backup_temp_path(&backup_path);
+    match tokio::fs::remove_file(&temporary_path).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(AofError::Io(error)),
+    }
+
+    let result = async {
+        let mut source = File::open(&source_path).await?;
+        let source_size = source.metadata().await?.len();
+        let mut temporary = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&temporary_path)
+            .await?;
+        let copied = tokio::io::copy(&mut source.take(source_size), &mut temporary).await?;
+        if copied != source_size {
+            return Err(AofError::BackupSizeMismatch {
+                expected: source_size,
+                copied,
+            });
+        }
+        temporary.flush().await?;
+        temporary.sync_all().await?;
+        drop(temporary);
+
+        let rename_path = temporary_path.clone();
+        let destination_path = backup_path.clone();
+        tokio::task::spawn_blocking(move || {
+            rename_aof_and_sync_parent(&rename_path, &destination_path)
+        })
+        .await
+        .map_err(|error| AofError::BackupFailed(error.to_string()))?
+        .map_err(|error| AofError::BackupFailed(error.to_string()))?;
+
+        let backup_size = tokio::fs::metadata(&backup_path).await?.len();
+        if backup_size != source_size {
+            return Err(AofError::BackupSizeMismatch {
+                expected: source_size,
+                copied: backup_size,
+            });
+        }
+        Ok(AofBackupDiagnostics {
+            source_file_size_bytes: source_size,
+            backup_file_size_bytes: backup_size,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        })
+    }
+    .await;
+
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&temporary_path).await;
+    }
+    result
+}
+
 async fn scan_and_repair_tail(
     file: &mut File,
     mut apply: impl FnMut(Frame, usize) -> Result<(), AofError>,
@@ -900,7 +1071,10 @@ async fn scan_and_repair_tail(
 
 #[cfg(test)]
 mod tests {
-    use super::{replay, replay_with_diagnostics, AofError, AofWriter, AppendFsync};
+    use super::{
+        backup_aof, replay, replay_with_diagnostics, validate_aof, AofError, AofValidationStatus,
+        AofWriter, AppendFsync,
+    };
     use crate::protocol::{Frame, ProtocolError};
     use crate::{cmd::Dispatcher, storage::ShardedDb, CommandExecutor};
     use bytes::{Bytes, BytesMut};
@@ -1030,6 +1204,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn backup_aof_replaces_destination_and_preserves_validated_bytes() {
+        let source = temporary_path("backup-source");
+        let backup = temporary_path("backup-destination");
+        let first = command(b"SET", b"first", b"1");
+        let second = command(b"SET", b"second", b"2");
+        let mut contents = encode(&first);
+        contents.extend_from_slice(&encode(&second));
+        fs::write(&source, &contents).await.unwrap();
+        fs::write(&backup, b"stale backup").await.unwrap();
+
+        let diagnostics = backup_aof(&source, &backup).await.unwrap();
+        assert_eq!(diagnostics.source_file_size_bytes, contents.len() as u64);
+        assert_eq!(diagnostics.backup_file_size_bytes, contents.len() as u64);
+        assert_eq!(fs::read(&backup).await.unwrap(), contents);
+        let validation = validate_aof(&backup).await.unwrap();
+        assert!(validation.is_valid());
+        assert_eq!(validation.frame_count, 2);
+
+        fs::remove_file(source).await.unwrap();
+        fs::remove_file(backup).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn canceled_rewrite_base_capture_does_not_poison_later_captures() {
         let path = temporary_path("cancelled-base-capture");
         let (writer, task) = AofWriter::start(&path, AppendFsync::No, 8).await.unwrap();
@@ -1146,6 +1343,15 @@ mod tests {
         let repaired_tail_bytes = (contents.len() - valid_prefix.len()) as u64;
         fs::write(&truncated, contents).await.unwrap();
 
+        let validation = validate_aof(&truncated).await.unwrap();
+        assert_eq!(validation.valid_bytes, valid_prefix.len() as u64);
+        assert_eq!(
+            validation.status,
+            AofValidationStatus::IncompleteTail {
+                bytes: repaired_tail_bytes
+            }
+        );
+
         let mut replayed = Vec::new();
         let diagnostics = replay_with_diagnostics(&truncated, |frame| {
             replayed.push(frame);
@@ -1178,6 +1384,14 @@ mod tests {
             Err(AofError::Protocol(ProtocolError::UnknownType(b'?')))
         ));
         assert_eq!(fs::read(&path).await.unwrap(), contents);
+        let valid_prefix_bytes = encode(&first).len() as u64;
+        let validation = validate_aof(&path).await.unwrap();
+        assert_eq!(validation.valid_bytes, valid_prefix_bytes);
+        assert!(matches!(
+            validation.status,
+            AofValidationStatus::ProtocolCorruption { offset, .. }
+                if offset == valid_prefix_bytes
+        ));
 
         let mut replayed = Vec::new();
         let result = replay(&path, |frame| {
