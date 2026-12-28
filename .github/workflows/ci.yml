@@ -55,16 +55,7 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy
-        run: |
-          set -o pipefail
-          cargo clippy --all-targets -- -D warnings 2>&1 | tee /tmp/rudis-clippy.log
-          status=${PIPESTATUS[0]}
-          exit "$status"
-      - name: Annotate Clippy diagnostics
-        if: failure()
-        run: |
-          message=$(tr '\n' ' ' < /tmp/rudis-clippy.log | sed 's/%/%25/g; s/\r/%0D/g' | cut -c1-60000)
-          echo "::error file=src/persistence/mod.rs,line=1,col=1,title=clippy::$message"
+        run: cargo clippy --all-targets -- -D warnings
       - name: Run tests
         run: |
           set -o pipefail
