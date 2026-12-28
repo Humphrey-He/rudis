@@ -834,7 +834,7 @@ pub async fn replay(
 
 pub async fn replay_with_diagnostics(
     path: impl AsRef<Path>,
-    apply: impl FnMut(Frame) -> Frame,
+    mut apply: impl FnMut(Frame) -> Frame,
 ) -> Result<AofReplayDiagnostics, AofError> {
     let mut file = match OpenOptions::new().read(true).write(true).open(path).await {
         Ok(file) => file,
