@@ -243,7 +243,7 @@ Run State 使用有界稳定编码保存运行类型、状态和 metadata。`run
 | `AI.RUN.CANCEL` | `AI.RUN.CANCEL run_id reason` | 活跃 Run 成功返回 `1` 并进入 cancelled，终态或重复取消返回 `0` |
 | `AI.RUN.GET` | `AI.RUN.GET run_id` | 已存在返回 `[state, agent_type, metadata]`，未找到返回 Null Array |
 
-Run State 内部键使用 `__ai__:run` 系统键空间，普通命令和管理端不会暴露。AOF 将 START 的相对 TTL 规范化为 `PXAT`，Rewrite 使用内部 `AI.RUN.RESTORE` 恢复记录。
+Run State 内部键使用 `__ai__:run` 系统键空间，普通命令和管理端不会暴露。AOF 将 START 的相对 TTL 规范化为 `PXAT`，Rewrite 使用内部 `AI.RUN.RESTORE` 恢复记录。重放时如果 `PXAT` 已在离线期间过期，内部恢复命令会安全跳过并删除该键，不阻断后续 AOF 重放。
 
 ## 明确不支持的边界（Non-Goals）
 

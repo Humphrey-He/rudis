@@ -69,6 +69,7 @@
 - R3a 已先交付单机 Lease 原语切片，包含 `AI.LEASE.ACQUIRE`、`AI.LEASE.RENEW`、`AI.LEASE.RELEASE`、持久 fencing token、TTL、AOF 重放和 Rewrite 恢复。后续 Agent 原子原语仍需补充 Idempotency 与 Run State。
 - R3b 已交付单机 Idempotency 原语，包含 START、COMPLETE、GET、正 TTL、冲突保护和 Rewrite 恢复。
 - R3c 已交付单机 Run State 原语，包含 START、STATE、CANCEL、GET、状态迁移校验、正 TTL 和 Rewrite 恢复。
+- 内部恢复命令会跳过离线期间已过期的 `PXAT` 记录，避免单条过期数据阻断 AOF 冷启动。
 - 长 AOF 冷启动和大 key 恢复测量
 - AOF 文件校验、备份和恢复诊断
 - 继续保持重写期间并发写入顺序和原子替换
