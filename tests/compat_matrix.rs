@@ -398,12 +398,8 @@ fn client_handshake_setinfo_accepts_library_name_and_version() {
         &dispatcher,
         &[b"CLIENT", b"SETINFO", b"UNKNOWN", b"compat-matrix"],
     );
-    assert_eq!(
-        unknown,
-        Frame::Error(Bytes::from_static(
-            b"ERR unknown subcommand 'client|setinfo'",
-        ))
-    );
+    let expected = Frame::Error(Bytes::from_static(b"ERR unknown subcommand 'client|setinfo'"));
+    assert_eq!(unknown, expected);
 }
 
 async fn start_server() -> (
