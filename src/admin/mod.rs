@@ -123,6 +123,7 @@ struct OverviewResponse {
     aof_rewriting: bool,
     last_aof_rewrite_duration_ms: Option<u64>,
     failure_state: &'static str,
+    failure_state_scope: &'static str,
     aof_recovery_state: &'static str,
     aof_checkpoint_file_size_bytes: Option<u64>,
     aof_checkpoint_frame_count: Option<u64>,
@@ -142,6 +143,7 @@ async fn get_overview(State(state): State<AdminState>) -> Json<OverviewResponse>
         aof_rewriting: aof.rewriting,
         last_aof_rewrite_duration_ms: aof.last_rewrite_duration_ms,
         failure_state: failure_state_name(state.failure_state.load(Ordering::Relaxed)),
+        failure_state_scope: "local_runtime",
         aof_recovery_state: recovery_state_name(recovery.state),
         aof_checkpoint_file_size_bytes: recovery
             .last_checkpoint
@@ -213,6 +215,7 @@ struct MetricsResponse {
     aof_replay_frame_count: u64,
     aof_replay_repaired_tail_bytes: u64,
     failure_state: &'static str,
+    failure_state_scope: &'static str,
     shards: Vec<ShardMetricsResponse>,
 }
 
@@ -371,6 +374,7 @@ async fn get_metrics(State(state): State<AdminState>) -> Json<MetricsResponse> {
         aof_replay_frame_count: replay.frame_count as u64,
         aof_replay_repaired_tail_bytes: replay.repaired_tail_bytes,
         failure_state: failure_state_name(state.failure_state.load(Ordering::Relaxed)),
+        failure_state_scope: "local_runtime",
         shards,
     })
 }
@@ -547,7 +551,7 @@ fn render_prometheus_metrics(state: &AdminState) -> String {
     body.push_str("# TYPE rudis_aof_enabled gauge\n");
     let _ = writeln!(body, "rudis_aof_enabled {}", u8::from(state.aof_enabled));
     body.push_str(
-        "# HELP rudis_failure_detector_state Current failure detector state, one-hot encoded.\n",
+        "# HELP rudis_failure_detector_state Current local runtime liveness state, not peer failure state, one-hot encoded.\n",
     );
     body.push_str("# TYPE rudis_failure_detector_state gauge\n");
     let current_failure = failure_state_name(state.failure_state.load(Ordering::Relaxed));
@@ -1335,6 +1339,7 @@ mod tests {
                 "aof_rewriting": false,
                 "last_aof_rewrite_duration_ms": null,
                 "failure_state": "alive",
+                "failure_state_scope": "local_runtime",
                 "aof_recovery_state": "ready",
                 "aof_checkpoint_file_size_bytes": null,
                 "aof_checkpoint_frame_count": null,
@@ -1373,6 +1378,7 @@ mod tests {
         assert!(body.contains("rudis_keyspace_hits_total 1\n"));
         assert!(body.contains("rudis_keyspace_misses_total 2\n"));
         assert!(body.contains("rudis_aof_enabled 1\n"));
+        assert!(body.contains("local runtime liveness state, not peer failure state"));
         assert!(body.contains("rudis_shard_keys{shard=\"0\"} 0\n"));
     }
 
