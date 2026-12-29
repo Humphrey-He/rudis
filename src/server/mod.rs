@@ -97,7 +97,7 @@ async fn serve(
 async fn serve_with_metrics(
     listener: TcpListener,
     executor: Arc<dyn CommandExecutor>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
     metrics: Option<Arc<MetricsRegistry>>,
 ) -> io::Result<()> {
     serve_with_metrics_and_limits(
