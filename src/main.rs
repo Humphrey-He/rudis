@@ -99,9 +99,11 @@ fn parse_positive_usize(value: &str) -> Result<usize, String> {
     let parsed = value
         .parse::<usize>()
         .map_err(|_| "value must be a positive integer".to_owned())?;
-    (parsed > 0)
-        .then_some(parsed)
-        .ok_or_else(|| "value must be a positive integer".to_owned())
+    if parsed == 0 {
+        Err("value must be a positive integer".to_owned())
+    } else {
+        Ok(parsed)
+    }
 }
 
 #[tokio::main]

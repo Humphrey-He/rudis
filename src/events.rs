@@ -23,7 +23,7 @@ pub struct EventBuffer<T> {
 
 impl<T> EventBuffer<T> {
     pub fn new(capacity: usize) -> Option<Self> {
-        (capacity > 0).then(|| Self {
+        (capacity > 0).then_some(Self {
             capacity,
             queue: Mutex::new(VecDeque::with_capacity(capacity)),
             pushed: AtomicU64::new(0),

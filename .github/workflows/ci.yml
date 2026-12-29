@@ -55,7 +55,22 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: |
+          set -o pipefail
+          cargo clippy --all-targets -- -D warnings 2>&1 | tee /tmp/rudis-clippy.log
+      - name: Publish Clippy diagnostics
+        if: failure()
+        run: |
+          {
+            echo "### Clippy diagnostics"
+            echo
+            echo '```text'
+            tail -n 120 /tmp/rudis-clippy.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          while IFS= read -r line; do
+            echo "::error file=src/lib.rs,line=1::$line"
+          done < <(tail -n 40 /tmp/rudis-clippy.log || true)
       - name: Run tests
         run: |
           set -o pipefail
