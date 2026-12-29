@@ -30,6 +30,7 @@ const SYNC_INTERVAL: Duration = Duration::from_secs(1);
 const REPLICATION_MAGIC: &[u8; 8] = b"RUDIS-RL";
 const IDENTITY_MAGIC: &[u8; 8] = b"RUDIS-ID";
 static IDENTITY_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static REPLICATION_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppendFsync {
@@ -1169,45 +1170,72 @@ pub async fn persist_replication_log(
     entries: &[ReplicationLogEntry],
 ) -> Result<ReplicationLogCheckpoint, ReplicationPersistenceError> {
     let path = path.as_ref().to_owned();
-    let temp = path.with_extension("replication.tmp");
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(REPLICATION_MAGIC);
-    let mut previous = 0_u64;
-    for entry in entries {
-        entry.verify()?;
-        if entry.position.index != previous.saturating_add(1) {
-            return Err(ReplicationPersistenceError::InvalidFormat);
-        }
-        previous = entry.position.index;
-        bytes.extend_from_slice(&entry.position.term.to_be_bytes());
-        bytes.extend_from_slice(&entry.position.index.to_be_bytes());
-        bytes.extend_from_slice(&entry.leader_id.as_bytes());
-        bytes.push(match entry.kind {
-            LogEntryKind::Command => 1,
-            LogEntryKind::Checkpoint => 2,
-            LogEntryKind::RecoveryBarrier => 3,
-        });
-        bytes.extend_from_slice(&entry.checksum.to_be_bytes());
-        let length = u32::try_from(entry.payload.len())
-            .map_err(|_| ReplicationPersistenceError::InvalidFormat)?;
-        bytes.extend_from_slice(&length.to_be_bytes());
-        bytes.extend_from_slice(&entry.payload);
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        tokio::fs::create_dir_all(parent).await?;
     }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&temp)
-        .await?;
-    file.write_all(&bytes).await?;
-    file.sync_all().await?;
-    drop(file);
-    tokio::fs::rename(&temp, &path).await?;
-    Ok(ReplicationLogCheckpoint {
-        last: entries.last().map(|entry| entry.position),
-        entries: entries.len(),
-        bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-    })
+    let sequence = REPLICATION_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_extension(format!("replication.tmp.{}-{sequence}", std::process::id()));
+    let result = async {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(REPLICATION_MAGIC);
+        let mut previous = 0_u64;
+        for entry in entries {
+            entry.verify()?;
+            let expected = previous
+                .checked_add(1)
+                .ok_or(ReplicationPersistenceError::InvalidFormat)?;
+            if entry.position.index != expected {
+                return Err(ReplicationPersistenceError::InvalidFormat);
+            }
+            previous = entry.position.index;
+            bytes.extend_from_slice(&entry.position.term.to_be_bytes());
+            bytes.extend_from_slice(&entry.position.index.to_be_bytes());
+            bytes.extend_from_slice(&entry.leader_id.as_bytes());
+            bytes.push(match entry.kind {
+                LogEntryKind::Command => 1,
+                LogEntryKind::Checkpoint => 2,
+                LogEntryKind::RecoveryBarrier => 3,
+            });
+            bytes.extend_from_slice(&entry.checksum.to_be_bytes());
+            let length = u32::try_from(entry.payload.len())
+                .map_err(|_| ReplicationPersistenceError::InvalidFormat)?;
+            bytes.extend_from_slice(&length.to_be_bytes());
+            bytes.extend_from_slice(&entry.payload);
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&temp)
+            .await?;
+        file.write_all(&bytes).await?;
+        file.sync_all().await?;
+        drop(file);
+
+        let rename_temp = temp.clone();
+        let rename_path = path.clone();
+        let rename_outcome = tokio::task::spawn_blocking(move || {
+            rename_aof_and_sync_parent(&rename_temp, &rename_path)
+        })
+        .await
+        .map_err(|error| io::Error::other(error.to_string()))??;
+        if let Some(error) = rename_outcome.parent_sync_error {
+            return Err(ReplicationPersistenceError::Io(error));
+        }
+        Ok(ReplicationLogCheckpoint {
+            last: entries.last().map(|entry| entry.position),
+            entries: entries.len(),
+            bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        })
+    }
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&temp).await;
+    }
+    result
 }
 
 pub async fn load_replication_log(
@@ -1260,8 +1288,12 @@ pub async fn load_replication_log(
         };
         entry.verify()?;
         entries.push(entry);
-        expected = expected.saturating_add(1);
         offset += length;
+        if offset < bytes.len() {
+            expected = expected
+                .checked_add(1)
+                .ok_or(ReplicationPersistenceError::InvalidFormat)?;
+        }
     }
     Ok(entries)
 }

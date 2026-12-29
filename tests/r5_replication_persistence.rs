@@ -54,6 +54,19 @@ async fn replication_log_round_trips_with_checkpoint() {
 }
 
 #[tokio::test]
+async fn replication_log_creates_parent_and_rejects_gaps_before_replacing_file() {
+    let root = path("replication-parent");
+    let file = root.join("nested/replication-log");
+    persist_replication_log(&file, &[entry(1)]).await.unwrap();
+    assert_eq!(load_replication_log(&file).await.unwrap(), vec![entry(1)]);
+
+    let gap = persist_replication_log(&file, &[entry(1), entry(3)]).await;
+    assert!(matches!(gap, Err(ReplicationPersistenceError::InvalidFormat)));
+    assert_eq!(load_replication_log(&file).await.unwrap(), vec![entry(1)]);
+    fs::remove_dir_all(root).await.unwrap();
+}
+
+#[tokio::test]
 async fn node_identity_persistence_rejects_incarnation_regression() {
     let file = path("node-identity");
     persist_node_identity(&file, identity(4)).await.unwrap();
