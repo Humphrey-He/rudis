@@ -1,5 +1,6 @@
 use crate::{
     protocol::{Frame, Parser, ProtocolError},
+    replication::{LogEntryKind, LogPosition, NodeId, NodeIdentity, ReplicationLogEntry},
     storage::{AofSnapshotEntry, DataValue, ShardedDb},
 };
 use bytes::{Bytes, BytesMut};
@@ -26,6 +27,8 @@ use tokio::{
 const DEFAULT_BUFFER_CAPACITY: usize = 16 * 1024;
 const REWRITE_IO_BUFFER_CAPACITY: usize = 64 * 1024;
 const SYNC_INTERVAL: Duration = Duration::from_secs(1);
+const REPLICATION_MAGIC: &[u8; 8] = b"RUDIS-RL";
+const IDENTITY_MAGIC: &[u8; 8] = b"RUDIS-ID";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppendFsync {
@@ -60,6 +63,25 @@ pub enum AofError {
     BackupFailed(String),
     #[error("AOF backup size mismatch: expected {expected} bytes, copied {copied} bytes")]
     BackupSizeMismatch { expected: u64, copied: u64 },
+}
+
+#[derive(Debug, Error)]
+pub enum ReplicationPersistenceError {
+    #[error("replication persistence I/O error: {0}")]
+    Io(#[from] io::Error),
+    #[error("invalid replication persistence format")]
+    InvalidFormat,
+    #[error("replication log validation failed: {0}")]
+    LogValidation(#[from] crate::replication::ReplicationError),
+    #[error("node identity incarnation regressed from {existing} to {incoming}")]
+    IncarnationRegression { existing: u64, incoming: u64 },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReplicationLogCheckpoint {
+    pub last: Option<LogPosition>,
+    pub entries: usize,
+    pub bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1135,6 +1157,159 @@ pub async fn backup_aof(
         let _ = tokio::fs::remove_file(&temporary_path).await;
     }
     result
+}
+
+pub async fn persist_replication_log(
+    path: impl AsRef<Path>,
+    entries: &[ReplicationLogEntry],
+) -> Result<ReplicationLogCheckpoint, ReplicationPersistenceError> {
+    let path = path.as_ref().to_owned();
+    let temp = path.with_extension("replication.tmp");
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(REPLICATION_MAGIC);
+    let mut previous = 0_u64;
+    for entry in entries {
+        entry.verify()?;
+        if entry.position.index != previous.saturating_add(1) {
+            return Err(ReplicationPersistenceError::InvalidFormat);
+        }
+        previous = entry.position.index;
+        bytes.extend_from_slice(&entry.position.term.to_be_bytes());
+        bytes.extend_from_slice(&entry.position.index.to_be_bytes());
+        bytes.extend_from_slice(&entry.leader_id.as_bytes());
+        bytes.push(match entry.kind {
+            LogEntryKind::Command => 1,
+            LogEntryKind::Checkpoint => 2,
+            LogEntryKind::RecoveryBarrier => 3,
+        });
+        bytes.extend_from_slice(&entry.checksum.to_be_bytes());
+        let length = u32::try_from(entry.payload.len())
+            .map_err(|_| ReplicationPersistenceError::InvalidFormat)?;
+        bytes.extend_from_slice(&length.to_be_bytes());
+        bytes.extend_from_slice(&entry.payload);
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&temp)
+        .await?;
+    file.write_all(&bytes).await?;
+    file.sync_all().await?;
+    drop(file);
+    tokio::fs::rename(&temp, &path).await?;
+    Ok(ReplicationLogCheckpoint {
+        last: entries.last().map(|entry| entry.position),
+        entries: entries.len(),
+        bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+    })
+}
+
+pub async fn load_replication_log(
+    path: impl AsRef<Path>,
+) -> Result<Vec<ReplicationLogEntry>, ReplicationPersistenceError> {
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    if bytes.len() < REPLICATION_MAGIC.len() || &bytes[..8] != REPLICATION_MAGIC {
+        return Err(ReplicationPersistenceError::InvalidFormat);
+    }
+    let mut offset = 8_usize;
+    let mut expected = 1_u64;
+    let mut entries = Vec::new();
+    while offset < bytes.len() {
+        if bytes.len().saturating_sub(offset) < 8 + 8 + 16 + 1 + 8 + 4 {
+            return Err(ReplicationPersistenceError::InvalidFormat);
+        }
+        let term = u64::from_be_bytes(bytes[offset..offset + 8].try_into().unwrap());
+        offset += 8;
+        let index = u64::from_be_bytes(bytes[offset..offset + 8].try_into().unwrap());
+        offset += 8;
+        let leader = NodeId::from_bytes(bytes[offset..offset + 16].try_into().unwrap());
+        offset += 16;
+        let kind = match bytes[offset] {
+            1 => LogEntryKind::Command,
+            2 => LogEntryKind::Checkpoint,
+            3 => LogEntryKind::RecoveryBarrier,
+            _ => return Err(ReplicationPersistenceError::InvalidFormat),
+        };
+        offset += 1;
+        let checksum = u64::from_be_bytes(bytes[offset..offset + 8].try_into().unwrap());
+        offset += 8;
+        let length = usize::try_from(u32::from_be_bytes(
+            bytes[offset..offset + 4].try_into().unwrap(),
+        ))
+        .map_err(|_| ReplicationPersistenceError::InvalidFormat)?;
+        offset += 4;
+        if index != expected || bytes.len().saturating_sub(offset) < length {
+            return Err(ReplicationPersistenceError::InvalidFormat);
+        }
+        let entry = ReplicationLogEntry {
+            position: LogPosition::new(term, index),
+            leader_id: leader,
+            kind,
+            payload: Bytes::copy_from_slice(&bytes[offset..offset + length]),
+            checksum,
+        };
+        entry.verify()?;
+        entries.push(entry);
+        expected = expected.saturating_add(1);
+        offset += length;
+    }
+    Ok(entries)
+}
+
+pub async fn persist_node_identity(
+    path: impl AsRef<Path>,
+    identity: NodeIdentity,
+) -> Result<(), ReplicationPersistenceError> {
+    identity.validate()?;
+    let path = path.as_ref().to_owned();
+    match load_node_identity(&path).await {
+        Ok(existing) if identity.incarnation < existing.incarnation => {
+            return Err(ReplicationPersistenceError::IncarnationRegression {
+                existing: existing.incarnation,
+                incoming: identity.incarnation,
+            });
+        }
+        Ok(_) => {}
+        Err(ReplicationPersistenceError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let temp = path.with_extension("identity.tmp");
+    let mut bytes = Vec::from(*IDENTITY_MAGIC);
+    bytes.extend_from_slice(&identity.cluster_id.as_bytes());
+    bytes.extend_from_slice(&identity.node_id.as_bytes());
+    bytes.extend_from_slice(&identity.incarnation.to_be_bytes());
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&temp)
+        .await?;
+    file.write_all(&bytes).await?;
+    file.sync_all().await?;
+    drop(file);
+    tokio::fs::rename(temp, path).await?;
+    Ok(())
+}
+
+pub async fn load_node_identity(
+    path: impl AsRef<Path>,
+) -> Result<NodeIdentity, ReplicationPersistenceError> {
+    let bytes = tokio::fs::read(path).await?;
+    if bytes.len() != 8 + 16 + 16 + 8 || &bytes[..8] != IDENTITY_MAGIC {
+        return Err(ReplicationPersistenceError::InvalidFormat);
+    }
+    let identity = NodeIdentity {
+        cluster_id: NodeId::from_bytes(bytes[8..24].try_into().unwrap()),
+        node_id: NodeId::from_bytes(bytes[24..40].try_into().unwrap()),
+        incarnation: u64::from_be_bytes(bytes[40..48].try_into().unwrap()),
+    };
+    identity.validate()?;
+    Ok(identity)
 }
 
 async fn scan_and_repair_tail(
