@@ -1301,7 +1301,7 @@ mod tests {
     use serde_json::json;
     use std::collections::{BTreeMap, HashSet};
     use std::net::SocketAddr;
-    use std::sync::Arc;
+    use std::sync::{atomic::AtomicU8, Arc};
     use std::time::Duration;
 
     #[tokio::test]
