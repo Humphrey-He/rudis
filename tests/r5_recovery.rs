@@ -98,7 +98,7 @@ async fn r5_recovery_status_repairs_incomplete_tail_and_returns_valid_file() {
     let original_size = fs::metadata(&path).await.expect("read AOF metadata").len();
     fs::write(&path, {
         let mut contents = fs::read(&path).await.expect("read AOF");
-        contents.extend_from_slice(b"*3\r\n$3\r\nSET\r\n$10\r\nr5:broken\r\n$");
+        contents.extend_from_slice(b"*3\r\n$3\r\nSET\r\n$10\r\nr5:broken");
         contents
     })
     .await
