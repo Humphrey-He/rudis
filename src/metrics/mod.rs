@@ -1,3 +1,5 @@
+use crate::events::{EventBuffer, EventBufferStats};
+use bytes::Bytes;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{
     net::SocketAddr,
@@ -9,6 +11,9 @@ const SLOWLOG_COMMAND_BYTES: usize = 32;
 const SLOWLOG_CLIENT_ADDR_BYTES: usize = 48;
 const DEFAULT_SLOWLOG_THRESHOLD_MICROS: u64 = 10_000;
 const COUNTER_STRIPES: usize = 64;
+const NAMESPACE_CAPACITY: usize = 64;
+const NAMESPACE_NAME_BYTES: usize = 64;
+const DEFAULT_EVENT_BUFFER_CAPACITY: usize = 1024;
 const COMMAND_NAMES: [&str; 27] = [
     "PING",
     "ECHO",
@@ -77,6 +82,28 @@ struct ShardMetrics {
     memory_bytes: AtomicU64,
 }
 
+struct NamespaceSlot {
+    state: AtomicU64,
+    hash: AtomicU64,
+    name_len: AtomicU64,
+    name: [AtomicU64; NAMESPACE_NAME_BYTES / 8],
+    keys: AtomicU64,
+    memory_bytes: AtomicU64,
+}
+
+impl NamespaceSlot {
+    fn new() -> Self {
+        Self {
+            state: AtomicU64::new(0),
+            hash: AtomicU64::new(0),
+            name_len: AtomicU64::new(0),
+            name: std::array::from_fn(|_| AtomicU64::new(0)),
+            keys: AtomicU64::new(0),
+            memory_bytes: AtomicU64::new(0),
+        }
+    }
+}
+
 struct CommandCounter {
     calls: AtomicU64,
     total_duration_micros: AtomicU64,
@@ -142,15 +169,33 @@ pub struct ShardSnapshot {
     pub memory_bytes: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamespaceResourceSnapshot {
+    pub namespace_hash: u64,
+    pub namespace: String,
+    pub keys: u64,
+    pub memory_bytes: u64,
+}
+
 /// Low-overhead counters shared by command execution, the TCP server, and the admin API.
 pub struct MetricsRegistry {
     counters: [CounterStripe; COUNTER_STRIPES],
     active_connections: AtomicU64,
+    connection_rejections: AtomicU64,
+    active_tasks: AtomicU64,
+    task_rejections: AtomicU64,
+    max_active_tasks: AtomicU64,
+    event_buffer_capacity: AtomicU64,
+    event_buffer_len: AtomicU64,
+    event_buffer_pushed: AtomicU64,
+    event_buffer_dropped: AtomicU64,
+    events: EventBuffer<Bytes>,
     slowlog_sequence: AtomicU64,
     slowlog_clear_sequence: AtomicU64,
     slowlog_threshold_micros: AtomicU64,
     slowlog: [SlowlogSlot; SLOWLOG_CAPACITY],
     shards: Vec<ShardMetrics>,
+    namespaces: [NamespaceSlot; NAMESPACE_CAPACITY],
 }
 
 impl MetricsRegistry {
@@ -158,11 +203,22 @@ impl MetricsRegistry {
         Self {
             counters: std::array::from_fn(|_| CounterStripe::new()),
             active_connections: AtomicU64::new(0),
+            connection_rejections: AtomicU64::new(0),
+            active_tasks: AtomicU64::new(0),
+            task_rejections: AtomicU64::new(0),
+            max_active_tasks: AtomicU64::new(0),
+            event_buffer_capacity: AtomicU64::new(DEFAULT_EVENT_BUFFER_CAPACITY as u64),
+            event_buffer_len: AtomicU64::new(0),
+            event_buffer_pushed: AtomicU64::new(0),
+            event_buffer_dropped: AtomicU64::new(0),
+            events: EventBuffer::new(DEFAULT_EVENT_BUFFER_CAPACITY)
+                .expect("default event buffer capacity must be non-zero"),
             slowlog_sequence: AtomicU64::new(0),
             slowlog_clear_sequence: AtomicU64::new(0),
             slowlog_threshold_micros: AtomicU64::new(DEFAULT_SLOWLOG_THRESHOLD_MICROS),
             slowlog: std::array::from_fn(|_| SlowlogSlot::new()),
             shards: (0..shard_count).map(|_| ShardMetrics::new()).collect(),
+            namespaces: std::array::from_fn(|_| NamespaceSlot::new()),
         }
     }
 
@@ -174,6 +230,90 @@ impl MetricsRegistry {
 
     pub fn active_connections(&self) -> u64 {
         self.active_connections.load(Ordering::Relaxed)
+    }
+
+    pub fn connection_rejected(&self) {
+        self.connection_rejections.fetch_add(1, Ordering::Relaxed);
+        self.record_event(b"connection_limit");
+    }
+
+    pub fn connection_rejections(&self) -> u64 {
+        self.connection_rejections.load(Ordering::Relaxed)
+    }
+
+    pub fn task_started(&self) {
+        let active = self.active_tasks.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut observed = self.max_active_tasks.load(Ordering::Relaxed);
+        while active > observed {
+            match self.max_active_tasks.compare_exchange_weak(
+                observed,
+                active,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(current) => observed = current,
+            }
+        }
+    }
+
+    pub fn task_finished(&self) {
+        let _ = self
+            .active_tasks
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                Some(value.saturating_sub(1))
+            });
+    }
+
+    pub fn task_rejected(&self) {
+        self.task_rejections.fetch_add(1, Ordering::Relaxed);
+        self.record_event(b"task_limit");
+    }
+
+    pub fn active_tasks(&self) -> u64 {
+        self.active_tasks.load(Ordering::Relaxed)
+    }
+
+    pub fn task_rejections(&self) -> u64 {
+        self.task_rejections.load(Ordering::Relaxed)
+    }
+
+    pub fn max_active_tasks(&self) -> u64 {
+        self.max_active_tasks.load(Ordering::Relaxed)
+    }
+
+    pub fn set_event_buffer_stats(&self, capacity: usize, len: usize, pushed: u64, dropped: u64) {
+        self.event_buffer_capacity
+            .store(capacity as u64, Ordering::Relaxed);
+        self.event_buffer_len.store(len as u64, Ordering::Relaxed);
+        self.event_buffer_pushed.store(pushed, Ordering::Relaxed);
+        self.event_buffer_dropped.store(dropped, Ordering::Relaxed);
+    }
+
+    pub fn record_event(&self, event: &[u8]) {
+        self.events.push(Bytes::copy_from_slice(event));
+        let stats = self.events.stats();
+        self.set_event_buffer_stats(stats.capacity, stats.len, stats.pushed, stats.dropped);
+    }
+
+    pub fn event_buffer_stats(&self) -> EventBufferStats {
+        self.events.stats()
+    }
+
+    pub fn event_buffer_capacity(&self) -> u64 {
+        self.event_buffer_capacity.load(Ordering::Relaxed)
+    }
+
+    pub fn event_buffer_len(&self) -> u64 {
+        self.event_buffer_len.load(Ordering::Relaxed)
+    }
+
+    pub fn event_buffer_pushed(&self) -> u64 {
+        self.event_buffer_pushed.load(Ordering::Relaxed)
+    }
+
+    pub fn event_buffer_dropped(&self) -> u64 {
+        self.event_buffer_dropped.load(Ordering::Relaxed)
     }
 
     pub fn keyspace_hits(&self) -> u64 {
@@ -369,6 +509,86 @@ impl MetricsRegistry {
         })
     }
 
+    /// Records the current resource snapshot for a bounded Namespace table.
+    /// Returns false when the Namespace is empty, too long, or the table is full.
+    pub fn record_namespace_resource(
+        &self,
+        namespace: &[u8],
+        keys: u64,
+        memory_bytes: u64,
+    ) -> bool {
+        if namespace.is_empty() || namespace.len() > NAMESPACE_NAME_BYTES {
+            return false;
+        }
+        let hash = namespace_hash(namespace);
+        let start = (hash as usize) % NAMESPACE_CAPACITY;
+        for offset in 0..NAMESPACE_CAPACITY {
+            let slot = &self.namespaces[(start + offset) % NAMESPACE_CAPACITY];
+            let state = slot.state.load(Ordering::Acquire);
+            if state == 2 {
+                if slot.hash.load(Ordering::Relaxed) == hash
+                    && namespace_slot_matches(slot, namespace)
+                {
+                    slot.keys.store(keys, Ordering::Relaxed);
+                    slot.memory_bytes.store(memory_bytes, Ordering::Relaxed);
+                    return true;
+                }
+                continue;
+            }
+            if state != 0
+                || slot
+                    .state
+                    .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                    .is_err()
+            {
+                continue;
+            }
+            slot.hash.store(hash, Ordering::Relaxed);
+            slot.name_len
+                .store(namespace.len() as u64, Ordering::Relaxed);
+            for (index, word) in slot.name.iter().enumerate() {
+                let start = index * 8;
+                let packed = if start < namespace.len() {
+                    pack_command(&namespace[start..namespace.len()])
+                } else {
+                    0
+                };
+                word.store(packed, Ordering::Relaxed);
+            }
+            slot.keys.store(keys, Ordering::Relaxed);
+            slot.memory_bytes.store(memory_bytes, Ordering::Relaxed);
+            slot.state.store(2, Ordering::Release);
+            return true;
+        }
+        false
+    }
+
+    pub fn namespace_snapshots(&self) -> Vec<NamespaceResourceSnapshot> {
+        self.namespaces
+            .iter()
+            .filter_map(|slot| {
+                if slot.state.load(Ordering::Acquire) != 2 {
+                    return None;
+                }
+                Some(NamespaceResourceSnapshot {
+                    namespace_hash: slot.hash.load(Ordering::Relaxed),
+                    namespace: unpack_command(
+                        &slot.name,
+                        slot.name_len.load(Ordering::Relaxed) as usize,
+                    ),
+                    keys: slot.keys.load(Ordering::Relaxed),
+                    memory_bytes: slot.memory_bytes.load(Ordering::Relaxed),
+                })
+            })
+            .collect()
+    }
+
+    pub fn clear_namespace_resources(&self) {
+        for slot in &self.namespaces {
+            slot.state.store(0, Ordering::Release);
+        }
+    }
+
     pub(crate) fn connection_opened(&self) {
         self.active_connections.fetch_add(1, Ordering::Relaxed);
     }
@@ -392,6 +612,36 @@ fn pack_command(command: &[u8]) -> u64 {
         .fold(0_u64, |packed, (index, byte)| {
             packed | (u64::from(*byte) << (index * 8))
         })
+}
+
+fn namespace_hash(namespace: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325_u64;
+    for byte in namespace {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    if hash == 0 {
+        1
+    } else {
+        hash
+    }
+}
+
+fn namespace_slot_matches(slot: &NamespaceSlot, namespace: &[u8]) -> bool {
+    let length = slot
+        .name_len
+        .load(Ordering::Relaxed)
+        .min(NAMESPACE_NAME_BYTES as u64) as usize;
+    if length != namespace.len() {
+        return false;
+    }
+    for (index, byte) in namespace.iter().enumerate() {
+        let word = slot.name[index / 8].load(Ordering::Relaxed).to_le_bytes();
+        if word[index % 8] != *byte {
+            return false;
+        }
+    }
+    true
 }
 
 fn command_index(command: &[u8]) -> usize {

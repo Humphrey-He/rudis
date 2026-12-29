@@ -11,6 +11,7 @@ use rudis::{
     metrics::MetricsRegistry,
     persistence::{self, AofWriter, AppendFsync},
     server,
+    server::ServerLimits,
     storage::ShardedDb,
 };
 use tokio::sync::watch;
@@ -44,6 +45,14 @@ struct Args {
 
     #[arg(long, default_value_t = 8192)]
     aof_queue_capacity: usize,
+
+    /// Maximum number of client connections served concurrently.
+    #[arg(long, default_value_t = 1024, value_parser = parse_positive_usize)]
+    max_connections: usize,
+
+    /// Maximum number of command tasks executing concurrently.
+    #[arg(long, default_value_t = 1024, value_parser = parse_positive_usize)]
+    max_concurrent_tasks: usize,
 
     /// HTTP address for the built-in administration panel.
     #[cfg(feature = "admin-ui")]
@@ -86,6 +95,15 @@ fn parse_shard_count(value: &str) -> Result<usize, String> {
     }
 }
 
+fn parse_positive_usize(value: &str) -> Result<usize, String> {
+    let parsed = value
+        .parse::<usize>()
+        .map_err(|_| "value must be a positive integer".to_owned())?;
+    (parsed > 0)
+        .then_some(parsed)
+        .ok_or_else(|| "value must be a positive integer".to_owned())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
@@ -103,6 +121,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
 
     let metrics = Arc::new(MetricsRegistry::new(args.shards));
+    let server_limits = ServerLimits {
+        max_connections: args.max_connections,
+        max_concurrent_tasks: args.max_concurrent_tasks,
+    };
     let aof_enabled = aof_handle.is_some();
     let dispatcher = Arc::new(match aof_handle {
         Some(aof) => Dispatcher::with_aof_and_metrics(Arc::clone(&db), aof, Arc::clone(&metrics)),
@@ -129,10 +151,23 @@ async fn main() -> Result<(), Box<dyn Error>> {
             #[cfg(feature = "admin-ui")]
             {
                 if args.disable_admin {
-                    server::run_with_metrics(addr, dispatcher, server_shutdown, metrics).await
+                    server::run_with_metrics_and_limits(
+                        addr,
+                        dispatcher,
+                        server_shutdown,
+                        metrics,
+                        server_limits,
+                    )
+                    .await
                 } else {
                     tokio::select! {
-                        result = server::run_with_metrics(addr, dispatcher, server_shutdown, metrics) => result,
+                        result = server::run_with_metrics_and_limits(
+                            addr,
+                            dispatcher,
+                            server_shutdown,
+                            metrics,
+                            server_limits,
+                        ) => result,
                         result = rudis::admin::run(args.admin_addr, admin_state, admin_shutdown) => result,
                     }
                 }

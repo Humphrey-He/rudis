@@ -148,6 +148,15 @@ struct MetricsResponse {
     keyspace_misses: u64,
     hit_rate: f64,
     active_connections: u64,
+    connection_rejections: u64,
+    active_tasks: u64,
+    task_rejections: u64,
+    max_active_tasks: u64,
+    event_buffer_capacity: u64,
+    event_buffer_len: u64,
+    event_buffer_pushed: u64,
+    event_buffer_dropped: u64,
+    namespace_resources: Vec<NamespaceResourceResponse>,
     aof_enabled: bool,
     aof_status: &'static str,
     shards: Vec<ShardMetricsResponse>,
@@ -158,6 +167,63 @@ struct ShardMetricsResponse {
     index: usize,
     keys: u64,
     memory_bytes: u64,
+}
+
+#[derive(Serialize)]
+struct NamespaceResourceResponse {
+    namespace_hash: u64,
+    namespace: String,
+    keys: u64,
+    memory_bytes: u64,
+}
+
+const NAMESPACE_SAMPLE_LIMIT: usize = 64;
+const NAMESPACE_SCAN_PAGE_LIMIT: usize = 200;
+const NAMESPACE_SCAN_PAGES: usize = 4;
+
+fn refresh_namespace_resources(state: &AdminState) {
+    state.metrics.clear_namespace_resources();
+    let mut aggregates: Vec<(Vec<u8>, u64, u64)> = Vec::new();
+    let mut cursor = 0;
+    for _ in 0..NAMESPACE_SCAN_PAGES {
+        let page = state
+            .database
+            .scan_keys(cursor, Some(b"ai:*"), None, NAMESPACE_SCAN_PAGE_LIMIT);
+        for summary in page.keys {
+            let Some(namespace) = namespace_resource_prefix(summary.key.as_ref()) else {
+                continue;
+            };
+            if let Some((_, keys, memory_bytes)) = aggregates
+                .iter_mut()
+                .find(|(name, _, _)| name.as_slice() == namespace)
+            {
+                *keys = keys.saturating_add(1);
+                *memory_bytes = memory_bytes.saturating_add(summary.size_bytes as u64);
+            } else if aggregates.len() < NAMESPACE_SAMPLE_LIMIT {
+                aggregates.push((namespace.to_vec(), 1, summary.size_bytes as u64));
+            }
+        }
+        cursor = page.next_cursor;
+        if cursor == 0 || aggregates.len() >= NAMESPACE_SAMPLE_LIMIT {
+            break;
+        }
+    }
+    for (namespace, keys, memory_bytes) in aggregates {
+        let _ = state
+            .metrics
+            .record_namespace_resource(&namespace, keys, memory_bytes);
+    }
+}
+
+fn namespace_resource_prefix(key: &[u8]) -> Option<&[u8]> {
+    let mut separators = key
+        .iter()
+        .enumerate()
+        .filter_map(|(index, byte)| (*byte == b':').then_some(index));
+    let first = separators.next()?;
+    let second = separators.next()?;
+    let prefix_end = separators.next().unwrap_or(key.len());
+    (first == 2 && second > first + 1 && prefix_end > second + 1).then_some(&key[..prefix_end])
 }
 
 async fn get_metrics(State(state): State<AdminState>) -> Json<MetricsResponse> {
@@ -171,6 +237,7 @@ async fn get_metrics(State(state): State<AdminState>) -> Json<MetricsResponse> {
         })
         .collect::<Vec<_>>();
     state.metrics.update_shards(&snapshots);
+    refresh_namespace_resources(&state);
 
     let total_commands = state.metrics.total_commands();
     let qps = {
@@ -214,6 +281,25 @@ async fn get_metrics(State(state): State<AdminState>) -> Json<MetricsResponse> {
             keyspace_hits as f64 * 100.0 / keyspace_total as f64
         },
         active_connections: state.metrics.active_connections(),
+        connection_rejections: state.metrics.connection_rejections(),
+        active_tasks: state.metrics.active_tasks(),
+        task_rejections: state.metrics.task_rejections(),
+        max_active_tasks: state.metrics.max_active_tasks(),
+        event_buffer_capacity: state.metrics.event_buffer_capacity(),
+        event_buffer_len: state.metrics.event_buffer_len(),
+        event_buffer_pushed: state.metrics.event_buffer_pushed(),
+        event_buffer_dropped: state.metrics.event_buffer_dropped(),
+        namespace_resources: state
+            .metrics
+            .namespace_snapshots()
+            .into_iter()
+            .map(|snapshot| NamespaceResourceResponse {
+                namespace_hash: snapshot.namespace_hash,
+                namespace: snapshot.namespace,
+                keys: snapshot.keys,
+                memory_bytes: snapshot.memory_bytes,
+            })
+            .collect(),
         aof_enabled: state.aof_enabled,
         aof_status: if state.aof_enabled {
             "enabled"
@@ -248,6 +334,7 @@ fn render_prometheus_metrics(state: &AdminState) -> String {
         })
         .collect::<Vec<_>>();
     state.metrics.update_shards(&snapshots);
+    refresh_namespace_resources(state);
 
     let mut body = String::new();
     body.push_str("# HELP rudis_commands_total Total commands executed by Rudis.\n");
@@ -284,6 +371,77 @@ fn render_prometheus_metrics(state: &AdminState) -> String {
         "rudis_connections_active {}",
         state.metrics.active_connections()
     );
+    body.push_str("# HELP rudis_connections_rejected_total Connections rejected by the limit.\n");
+    body.push_str("# TYPE rudis_connections_rejected_total counter\n");
+    let _ = writeln!(
+        body,
+        "rudis_connections_rejected_total {}",
+        state.metrics.connection_rejections()
+    );
+    body.push_str("# HELP rudis_tasks_active Active command tasks.\n");
+    body.push_str("# TYPE rudis_tasks_active gauge\n");
+    let _ = writeln!(body, "rudis_tasks_active {}", state.metrics.active_tasks());
+    body.push_str(
+        "# HELP rudis_tasks_rejected_total Commands rejected by the concurrency limit.\n",
+    );
+    body.push_str("# TYPE rudis_tasks_rejected_total counter\n");
+    let _ = writeln!(
+        body,
+        "rudis_tasks_rejected_total {}",
+        state.metrics.task_rejections()
+    );
+    body.push_str("# HELP rudis_tasks_max_active Maximum concurrent command tasks observed.\n");
+    body.push_str("# TYPE rudis_tasks_max_active gauge\n");
+    let _ = writeln!(
+        body,
+        "rudis_tasks_max_active {}",
+        state.metrics.max_active_tasks()
+    );
+    body.push_str("# HELP rudis_event_buffer_capacity Event buffer capacity.\n");
+    body.push_str("# TYPE rudis_event_buffer_capacity gauge\n");
+    let _ = writeln!(
+        body,
+        "rudis_event_buffer_capacity {}",
+        state.metrics.event_buffer_capacity()
+    );
+    body.push_str("# HELP rudis_event_buffer_length Current event buffer length.\n");
+    body.push_str("# TYPE rudis_event_buffer_length gauge\n");
+    let _ = writeln!(
+        body,
+        "rudis_event_buffer_length {}",
+        state.metrics.event_buffer_len()
+    );
+    body.push_str("# HELP rudis_event_buffer_pushed_total Events accepted by the buffer.\n");
+    body.push_str("# TYPE rudis_event_buffer_pushed_total counter\n");
+    let _ = writeln!(
+        body,
+        "rudis_event_buffer_pushed_total {}",
+        state.metrics.event_buffer_pushed()
+    );
+    body.push_str("# HELP rudis_event_buffer_dropped_total Events dropped at the buffer bound.\n");
+    body.push_str("# TYPE rudis_event_buffer_dropped_total counter\n");
+    let _ = writeln!(
+        body,
+        "rudis_event_buffer_dropped_total {}",
+        state.metrics.event_buffer_dropped()
+    );
+    body.push_str("# HELP rudis_namespace_keys Current keys observed per Namespace.\n");
+    body.push_str("# TYPE rudis_namespace_keys gauge\n");
+    body.push_str("# HELP rudis_namespace_memory_bytes Current memory observed per Namespace.\n");
+    body.push_str("# TYPE rudis_namespace_memory_bytes gauge\n");
+    for snapshot in state.metrics.namespace_snapshots() {
+        let namespace = escape_prometheus_label(&snapshot.namespace);
+        let _ = writeln!(
+            body,
+            "rudis_namespace_keys{{namespace_hash=\"{}\",namespace=\"{}\"}} {}",
+            snapshot.namespace_hash, namespace, snapshot.keys
+        );
+        let _ = writeln!(
+            body,
+            "rudis_namespace_memory_bytes{{namespace_hash=\"{}\",namespace=\"{}\"}} {}",
+            snapshot.namespace_hash, namespace, snapshot.memory_bytes
+        );
+    }
 
     body.push_str("# HELP rudis_keyspace_hits_total Successful keyspace lookups.\n");
     body.push_str("# TYPE rudis_keyspace_hits_total counter\n");
@@ -325,6 +483,13 @@ fn render_prometheus_metrics(state: &AdminState) -> String {
     let _ = writeln!(body, "rudis_aof_enabled {}", u8::from(state.aof_enabled));
 
     body
+}
+
+fn escape_prometheus_label(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 #[derive(Deserialize)]

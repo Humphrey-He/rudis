@@ -122,6 +122,32 @@ jobs:
           echo "::notice file=tests/r4_stability.rs,line=1,title=R4 blocking read::$blocking"
           echo "::notice file=tests/r4_stability.rs,line=1,title=R4 AOF everysec::$everysec"
           echo "::notice file=tests/r4_stability.rs,line=1,title=R4 rewrite concurrency::$rewrite"
+      - name: Publish R5 resource governance diagnostics
+        if: success()
+        run: |
+          event_buffer=$(grep -E 'R5_EVENT_BUFFER ' /tmp/rudis-test.log | tail -n 1 || true)
+          namespace=$(grep -E 'R5_NAMESPACE_RESOURCE ' /tmp/rudis-test.log | tail -n 1 || true)
+          connections=$(grep -E 'R5_CONNECTION_LIMIT ' /tmp/rudis-test.log | tail -n 1 || true)
+          tasks=$(grep -E 'R5_TASK_LIMIT ' /tmp/rudis-test.log | tail -n 1 || true)
+          if [ -z "$event_buffer" ] || [ -z "$namespace" ] || [ -z "$connections" ] || [ -z "$tasks" ]; then
+            echo "R5 resource governance diagnostics were not emitted" >&2
+            exit 1
+          fi
+          {
+            echo "### R5 resource governance"
+            echo
+            echo "\`$event_buffer\`"
+            echo
+            echo "\`$namespace\`"
+            echo
+            echo "\`$connections\`"
+            echo
+            echo "\`$tasks\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice file=tests/r5_resource_governance.rs,line=1,title=R5 event buffer::$event_buffer"
+          echo "::notice file=tests/r5_resource_governance.rs,line=1,title=R5 Namespace resource::$namespace"
+          echo "::notice file=tests/r5_resource_governance.rs,line=1,title=R5 connection limit::$connections"
+          echo "::notice file=tests/r5_resource_governance.rs,line=1,title=R5 task limit::$tasks"
       - name: Build release binary for Go compatibility tests
         run: cargo build --release
       - name: Download Go compatibility dependencies

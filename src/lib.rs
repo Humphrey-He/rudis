@@ -4,6 +4,7 @@ use std::{future::Future, net::SocketAddr, pin::Pin};
 pub mod admin;
 pub mod cmd;
 pub mod context;
+pub mod events;
 pub mod metrics;
 pub mod namespace;
 pub mod persistence;

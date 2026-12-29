@@ -5,7 +5,7 @@ use std::{future::Future, io, net::SocketAddr, sync::Arc};
 use tokio::{
     io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::watch,
+    sync::{watch, OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
 };
 
@@ -13,13 +13,56 @@ const READ_BUFFER_CAPACITY: usize = 16 * 1024;
 const WRITE_BUFFER_CAPACITY: usize = 16 * 1024;
 const MAX_RETAINED_BUFFER_CAPACITY: usize = 64 * 1024;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ServerLimits {
+    pub max_connections: usize,
+    pub max_concurrent_tasks: usize,
+}
+
+impl Default for ServerLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: 1_024,
+            max_concurrent_tasks: 1_024,
+        }
+    }
+}
+
+impl ServerLimits {
+    fn validate(self) -> io::Result<()> {
+        if self.max_connections == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "max_connections must be greater than zero",
+            ));
+        }
+        if self.max_concurrent_tasks == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "max_concurrent_tasks must be greater than zero",
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub async fn run(
     addr: SocketAddr,
     executor: Arc<dyn CommandExecutor>,
     shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
+    run_with_limits(addr, executor, shutdown, ServerLimits::default()).await
+}
+
+pub async fn run_with_limits(
+    addr: SocketAddr,
+    executor: Arc<dyn CommandExecutor>,
+    shutdown: watch::Receiver<bool>,
+    limits: ServerLimits,
+) -> io::Result<()> {
+    limits.validate()?;
     let listener = TcpListener::bind(addr).await?;
-    serve(listener, executor, shutdown).await
+    serve_with_metrics_and_limits(listener, executor, shutdown, None, limits).await
 }
 
 pub async fn run_with_metrics(
@@ -28,8 +71,19 @@ pub async fn run_with_metrics(
     shutdown: watch::Receiver<bool>,
     metrics: Arc<MetricsRegistry>,
 ) -> io::Result<()> {
+    run_with_metrics_and_limits(addr, executor, shutdown, metrics, ServerLimits::default()).await
+}
+
+pub async fn run_with_metrics_and_limits(
+    addr: SocketAddr,
+    executor: Arc<dyn CommandExecutor>,
+    shutdown: watch::Receiver<bool>,
+    metrics: Arc<MetricsRegistry>,
+    limits: ServerLimits,
+) -> io::Result<()> {
+    limits.validate()?;
     let listener = TcpListener::bind(addr).await?;
-    serve_with_metrics(listener, executor, shutdown, Some(metrics)).await
+    serve_with_metrics_and_limits(listener, executor, shutdown, Some(metrics), limits).await
 }
 
 async fn serve(
@@ -37,7 +91,7 @@ async fn serve(
     executor: Arc<dyn CommandExecutor>,
     shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
-    serve_with_metrics(listener, executor, shutdown, None).await
+    serve_with_metrics_and_limits(listener, executor, shutdown, None, ServerLimits::default()).await
 }
 
 async fn serve_with_metrics(
@@ -46,7 +100,26 @@ async fn serve_with_metrics(
     mut shutdown: watch::Receiver<bool>,
     metrics: Option<Arc<MetricsRegistry>>,
 ) -> io::Result<()> {
+    serve_with_metrics_and_limits(
+        listener,
+        executor,
+        shutdown,
+        metrics,
+        ServerLimits::default(),
+    )
+    .await
+}
+
+async fn serve_with_metrics_and_limits(
+    listener: TcpListener,
+    executor: Arc<dyn CommandExecutor>,
+    mut shutdown: watch::Receiver<bool>,
+    metrics: Option<Arc<MetricsRegistry>>,
+    limits: ServerLimits,
+) -> io::Result<()> {
     let mut connections = JoinSet::new();
+    let connection_slots = Arc::new(Semaphore::new(limits.max_connections));
+    let task_slots = Arc::new(Semaphore::new(limits.max_concurrent_tasks));
     let mut is_shutting_down = *shutdown.borrow_and_update();
 
     while !is_shutting_down || !connections.is_empty() {
@@ -58,11 +131,23 @@ async fn serve_with_metrics(
             }
             accepted = listener.accept(), if !is_shutting_down => {
                 let (stream, _) = accepted?;
+                let connection_permit = match Arc::clone(&connection_slots).try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        if let Some(metrics) = &metrics {
+                            metrics.connection_rejected();
+                        }
+                        reject_connection(stream).await?;
+                        continue;
+                    }
+                };
                 connections.spawn(handle_connection(
                     stream,
                     Arc::clone(&executor),
                     shutdown.clone(),
                     metrics.clone(),
+                    connection_permit,
+                    Arc::clone(&task_slots),
                 ));
             }
             completed = connections.join_next(), if !connections.is_empty() => {
@@ -88,6 +173,8 @@ async fn handle_connection(
     executor: Arc<dyn CommandExecutor>,
     mut shutdown: watch::Receiver<bool>,
     metrics: Option<Arc<MetricsRegistry>>,
+    _connection_permit: OwnedSemaphorePermit,
+    task_slots: Arc<Semaphore>,
 ) -> io::Result<()> {
     let _connection = metrics.map(ActiveConnectionGuard::new);
     stream.set_nodelay(true)?;
@@ -123,25 +210,51 @@ async fn handle_connection(
                         break;
                     }
 
-                    let execution = executor.execute_with_client_addr(request, Some(client_addr));
-                    let response = match execution {
-                        CommandExecution::DisconnectCancellable(future) => {
-                            if !output.is_empty() {
-                                if !write_response(&mut stream, &output, &mut shutdown).await? {
-                                    return Ok(());
-                                }
-                                output.clear();
-                                reset_oversized_empty_buffer(&mut output, WRITE_BUFFER_CAPACITY);
+                    let response = match task_slots.clone().try_acquire_owned() {
+                        Ok(task_permit) => {
+                            if let Some(metrics) = &metrics {
+                                metrics.task_started();
                             }
-                            await_command_or_disconnect(
-                                &mut stream,
-                                &mut decoder,
-                                &mut shutdown,
-                                future,
-                            )
-                            .await?
+                            let _task_permit = TaskPermitGuard {
+                                _permit: task_permit,
+                                metrics: metrics.clone(),
+                            };
+                            let execution =
+                                executor.execute_with_client_addr(request, Some(client_addr));
+                            let response = match execution {
+                                CommandExecution::DisconnectCancellable(future) => {
+                                    if !output.is_empty() {
+                                        if !write_response(&mut stream, &output, &mut shutdown)
+                                            .await?
+                                        {
+                                            return Ok(());
+                                        }
+                                        output.clear();
+                                        reset_oversized_empty_buffer(
+                                            &mut output,
+                                            WRITE_BUFFER_CAPACITY,
+                                        );
+                                    }
+                                    await_command_or_disconnect(
+                                        &mut stream,
+                                        &mut decoder,
+                                        &mut shutdown,
+                                        future,
+                                    )
+                                    .await?
+                                }
+                                other => Some(other.await),
+                            };
+                            response
                         }
-                        other => Some(other.await),
+                        Err(_) => {
+                            if let Some(metrics) = &metrics {
+                                metrics.task_rejected();
+                            }
+                            Some(Frame::Error(bytes::Bytes::from_static(
+                                b"ERR concurrent task limit reached",
+                            )))
+                        }
                     };
                     let Some(response) = response else {
                         return Ok(());
@@ -169,6 +282,13 @@ async fn handle_connection(
             return Ok(());
         }
     }
+}
+
+async fn reject_connection(mut stream: TcpStream) -> io::Result<()> {
+    stream
+        .write_all(b"-ERR max connections reached\r\n")
+        .await?;
+    stream.shutdown().await
 }
 
 fn is_quit_request(request: &Frame) -> bool {
@@ -234,6 +354,19 @@ impl ActiveConnectionGuard {
 impl Drop for ActiveConnectionGuard {
     fn drop(&mut self) {
         self.0.connection_closed();
+    }
+}
+
+struct TaskPermitGuard {
+    _permit: OwnedSemaphorePermit,
+    metrics: Option<Arc<MetricsRegistry>>,
+}
+
+impl Drop for TaskPermitGuard {
+    fn drop(&mut self) {
+        if let Some(metrics) = &self.metrics {
+            metrics.task_finished();
+        }
     }
 }
 
