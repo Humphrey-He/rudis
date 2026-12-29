@@ -176,7 +176,9 @@ async fn handle_connection(
     _connection_permit: OwnedSemaphorePermit,
     task_slots: Arc<Semaphore>,
 ) -> io::Result<()> {
-    let _connection = metrics.map(ActiveConnectionGuard::new);
+    let _connection = metrics
+        .as_ref()
+        .map(|metrics| ActiveConnectionGuard::new(Arc::clone(metrics)));
     stream.set_nodelay(true)?;
     let client_addr = stream.peer_addr()?;
     let mut decoder = Decoder::with_capacity(READ_BUFFER_CAPACITY);
