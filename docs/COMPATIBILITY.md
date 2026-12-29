@@ -175,7 +175,7 @@ Pipeline 不是事务，不提供 MULTI/EXEC、回滚或跨连接多命令原子
 - 重放接受完整有效前缀，修复 EOF 不完整尾帧；协议损坏或重放命令失败不伪装恢复成功。
 - `persistence::replay_with_diagnostics` 返回 AOF 文件大小、有效字节、重放帧数、修复的尾部字节数和重放耗时，供冷启动和大 Key 恢复测量使用。
 - `persistence::validate_aof` 只读扫描完整 RESP 帧，区分有效文件、EOF 不完整尾帧和协议损坏，并报告损坏偏移。`persistence::backup_aof` 先同步临时文件，再替换目标备份并同步父目录，返回源文件大小、备份大小和耗时。
-- 当前主线的 `BGREWRITEAOF` 已通过 GitHub Actions run `47518968635` 的 CI、Linux release 和 benchmark-smoke 门禁。实现逐分片快照有效 key，将并发写操作合并到临时 RESP AOF 后 fsync 并原子替换。首次修改的 key 写入前态基线，随后追加有序命令，可保留 `INCR`、List、Stream ID、ZSet、删除、类型替换和绝对 TTL 语义。Admin `/api/overview` 提供 `aof_enabled`、`aof_file_size_bytes`、`aof_rewriting` 和 `last_aof_rewrite_duration_ms`。历史 `2.0.0` 产物不包含此功能，RDB 快照和复制恢复不在范围内。
+- 当前主线的 `BGREWRITEAOF` 已通过 GitHub Actions run `47518968635` 的 CI、Linux release 和 benchmark-smoke 门禁。实现逐分片快照有效 key，将并发写操作合并到临时 RESP AOF 后 fsync 并原子替换。首次修改的 key 写入前态基线，随后追加有序命令，可保留 `INCR`、List、Stream ID、ZSet、删除、类型替换和绝对 TTL 语义。Admin `/api/overview` 提供 `aof_enabled`、`aof_file_size_bytes`、`aof_rewriting` 和 `last_aof_rewrite_duration_ms`。历史 `2.0.0` 产物不包含此功能。R5 复制日志与恢复计划属于 Rudis 内部协议，Redis REPLICAOF/PSYNC wire protocol、RDB 快照和 Redis Cluster 复制仍不在范围内。
 - Admin 为单独 loopback listener，提供原子指标、Prometheus 文本格式 `/metrics`、游标 key 浏览、Console 和 Slowlog；不宣称完整 Redis INFO 或跨节点监控。`/metrics` 导出命令总数、按命令调用次数与平均耗时、连接数、命中未命中、内存、分片和 AOF 开关状态。
 
 ## 扩展命令注册与 Namespace 校验
@@ -257,7 +257,7 @@ Run State 内部键使用 `__ai__:run` 系统键空间，普通命令和管理�
 
 ## 明确不支持的边界（Non-Goals）
 
-1. **协议/拓扑**：RESP3、HELLO 协商、Redis Cluster/CLUSTER、Replication/REPLICAOF/SLAVEOF/PSYNC、Sentinel、自动故障切换、跨节点一致性或高可用。
+1. **协议/拓扑**：RESP3、HELLO 协商、Redis Cluster/CLUSTER、Redis Replication/REPLICAOF/SLAVEOF/PSYNC wire protocol、Sentinel、自动故障切换、跨节点一致性或高可用。R5 的复制日志和恢复计划是 Rudis 内部模型，不改变这些 Redis 兼容边界。
 2. **执行能力**：Lua/EVAL/EVALSHA/SCRIPT、Functions/FCALL、MULTI/EXEC/DISCARD/WATCH/UNWATCH 事务，不以 Pipeline 替代事务。
 3. **认证与管理兼容**：AUTH/ACL/TLS、多数据库、CLIENT LIST/GETNAME/TRACKING、CONFIG、完整 INFO sections、MONITOR、FLUSHDB/FLUSHALL，以及未列出的管理命令。
 4. **数据类型与消费模型**：Bitmap、HyperLogLog、Geo、Pub/Sub、Stream XGROUP/XREADGROUP/XACK/XAUTOCLAIM 等消费者组能力。
