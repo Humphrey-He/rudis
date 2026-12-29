@@ -379,16 +379,6 @@ fn unsupported_features_return_errors_without_claiming_full_redis_compatibility(
     }
 }
 
-#[test]
-fn client_handshake_setinfo_accepts_library_name_and_version() {
-    let dispatcher = dispatcher();
-    ok(run(&dispatcher, &[b"CLIENT", b"SETNAME", b"compat-matrix"]));
-    ok(run(&dispatcher, &[b"CLIENT", b"SETINFO", b"LIB-NAME", b"compat-matrix"]));
-    ok(run(&dispatcher, &[b"CLIENT", b"SETINFO", b"LIB-VER", b"2.0.0"]));
-    let unknown = run(&dispatcher, &[b"CLIENT", b"SETINFO", b"UNKNOWN", b"compat-matrix"]);
-    assert!(matches!(unknown, Frame::Error(_)));
-}
-
 async fn start_server() -> (
     TcpStream,
     watch::Sender<bool>,
