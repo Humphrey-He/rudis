@@ -61,7 +61,10 @@ async fn replication_log_creates_parent_and_rejects_gaps_before_replacing_file()
     assert_eq!(load_replication_log(&file).await.unwrap(), vec![entry(1)]);
 
     let gap = persist_replication_log(&file, &[entry(1), entry(3)]).await;
-    assert!(matches!(gap, Err(ReplicationPersistenceError::InvalidFormat)));
+    assert!(matches!(
+        gap,
+        Err(ReplicationPersistenceError::InvalidFormat)
+    ));
     assert_eq!(load_replication_log(&file).await.unwrap(), vec![entry(1)]);
     fs::remove_dir_all(root).await.unwrap();
 }
