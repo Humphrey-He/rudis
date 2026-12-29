@@ -393,7 +393,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{serve_with_metrics_and_limits, write_response};
+    use super::{serve_with_metrics_and_limits, write_response, ServerLimits};
     use crate::{
         cmd::Dispatcher,
         protocol::{Decoder, Frame},
