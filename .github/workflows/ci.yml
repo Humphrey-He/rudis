@@ -211,6 +211,28 @@ jobs:
           echo "::notice file=tests/r5_replication_protocol.rs,line=1,title=R5 node identity::$identity"
           echo "::notice file=tests/r5_replication_protocol.rs,line=1,title=R5 failure detector::$detector"
           echo "::notice file=tests/r5_replication_protocol.rs,line=1,title=R5 recovery protocol::$recovery"
+      - name: Publish R5 replication durability diagnostics
+        if: success()
+        run: |
+          durability=$(grep -E 'R5_REPLICATION_DURABILITY ' /tmp/rudis-test.log | tail -n 1 || true)
+          identity=$(grep -E 'R5_NODE_IDENTITY_STORE ' /tmp/rudis-test.log | tail -n 1 || true)
+          liveness=$(grep -E 'R5_FAILURE_LIVENESS ' /tmp/rudis-test.log | tail -n 1 || true)
+          if [ -z "$durability" ] || [ -z "$identity" ] || [ -z "$liveness" ]; then
+            echo "R5 replication durability diagnostics were not emitted" >&2
+            exit 1
+          fi
+          {
+            echo "### R5 replication durability"
+            echo
+            echo "\`$durability\`"
+            echo
+            echo "\`$identity\`"
+            echo
+            echo "\`$liveness\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice file=tests/r5_replication_persistence.rs,line=1,title=R5 replication durability::$durability"
+          echo "::notice file=tests/r5_replication_persistence.rs,line=1,title=R5 node identity store::$identity"
+          echo "::notice file=tests/r5_replication_persistence.rs,line=1,title=R5 failure liveness::$liveness"
       - name: Build release binary for Go compatibility tests
         run: cargo build --release
       - name: Download Go compatibility dependencies
