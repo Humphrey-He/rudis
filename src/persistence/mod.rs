@@ -13,7 +13,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
 use tokio::{
@@ -29,6 +29,7 @@ const REWRITE_IO_BUFFER_CAPACITY: usize = 64 * 1024;
 const SYNC_INTERVAL: Duration = Duration::from_secs(1);
 const REPLICATION_MAGIC: &[u8; 8] = b"RUDIS-RL";
 const IDENTITY_MAGIC: &[u8; 8] = b"RUDIS-ID";
+static IDENTITY_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppendFsync {
@@ -75,6 +76,10 @@ pub enum ReplicationPersistenceError {
     LogValidation(#[from] crate::replication::ReplicationError),
     #[error("node identity incarnation regressed from {existing} to {incoming}")]
     IncarnationRegression { existing: u64, incoming: u64 },
+    #[error("requested cluster id does not match the persisted node identity")]
+    ClusterMismatch,
+    #[error("node identity incarnation exhausted")]
+    IncarnationExhausted,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1267,6 +1272,12 @@ pub async fn persist_node_identity(
 ) -> Result<(), ReplicationPersistenceError> {
     identity.validate()?;
     let path = path.as_ref().to_owned();
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        tokio::fs::create_dir_all(parent).await?;
+    }
     match load_node_identity(&path).await {
         Ok(existing) if identity.incarnation < existing.incarnation => {
             return Err(ReplicationPersistenceError::IncarnationRegression {
@@ -1278,7 +1289,8 @@ pub async fn persist_node_identity(
         Err(ReplicationPersistenceError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let temp = path.with_extension("identity.tmp");
+    let sequence = IDENTITY_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_extension(format!("identity.tmp.{}-{sequence}", std::process::id()));
     let mut bytes = Vec::from(*IDENTITY_MAGIC);
     bytes.extend_from_slice(&identity.cluster_id.as_bytes());
     bytes.extend_from_slice(&identity.node_id.as_bytes());
@@ -1294,6 +1306,74 @@ pub async fn persist_node_identity(
     drop(file);
     tokio::fs::rename(temp, path).await?;
     Ok(())
+}
+
+/// Load the persisted identity and advance its incarnation for a new process.
+///
+/// A missing file creates a new node identity. The generated IDs are intended
+/// for local bootstrap only and become stable once the file is persisted. A
+/// caller may provide a cluster ID to keep several nodes in one scope.
+pub async fn load_or_create_node_identity(
+    path: impl AsRef<Path>,
+    requested_cluster_id: Option<NodeId>,
+) -> Result<NodeIdentity, ReplicationPersistenceError> {
+    let path = path.as_ref().to_owned();
+    match load_node_identity(&path).await {
+        Ok(existing) => {
+            if let Some(cluster_id) = requested_cluster_id {
+                if cluster_id != existing.cluster_id {
+                    return Err(ReplicationPersistenceError::ClusterMismatch);
+                }
+            }
+            let incarnation = existing
+                .incarnation
+                .checked_add(1)
+                .ok_or(ReplicationPersistenceError::IncarnationExhausted)?;
+            let next = NodeIdentity {
+                incarnation,
+                ..existing
+            };
+            persist_node_identity(&path, next).await?;
+            Ok(next)
+        }
+        Err(ReplicationPersistenceError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            let cluster_id =
+                requested_cluster_id.unwrap_or_else(|| generated_node_id(0x434c5553544552));
+            let mut node_id = generated_node_id(0x4e4f444500000001);
+            if node_id == cluster_id {
+                node_id = generated_node_id(0x4e4f444500000002);
+            }
+            let identity = NodeIdentity {
+                cluster_id,
+                node_id,
+                incarnation: 1,
+            };
+            persist_node_identity(&path, identity).await?;
+            Ok(identity)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn generated_node_id(salt: u64) -> NodeId {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let sequence = u128::from(IDENTITY_TEMP_SEQUENCE.load(Ordering::Relaxed));
+    let process = u128::from(std::process::id());
+    let mut state = now ^ (process << 64) ^ (sequence << 32) ^ u128::from(salt);
+    let mut bytes = [0_u8; 16];
+    for byte in &mut bytes {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *byte = state as u8;
+    }
+    if bytes.iter().all(|byte| *byte == 0) {
+        bytes[0] = 1;
+    }
+    NodeId::from_bytes(bytes)
 }
 
 pub async fn load_node_identity(

@@ -10,6 +10,7 @@ use rudis::{
     cmd::Dispatcher,
     metrics::MetricsRegistry,
     persistence::{self, AofWriter, AppendFsync},
+    replication::NodeId,
     server,
     server::ServerLimits,
     storage::ShardedDb,
@@ -53,6 +54,14 @@ struct Args {
     /// Maximum number of command tasks executing concurrently.
     #[arg(long, default_value_t = 1024, value_parser = parse_positive_usize)]
     max_concurrent_tasks: usize,
+
+    /// Path to the persisted node identity file.
+    #[arg(long, default_value = "data/node-identity")]
+    node_identity: PathBuf,
+
+    /// Optional 32-character hexadecimal cluster identity for a new node file.
+    #[arg(long, value_parser = parse_node_id)]
+    cluster_id: Option<NodeId>,
 
     /// HTTP address for the built-in administration panel.
     #[cfg(feature = "admin-ui")]
@@ -106,9 +115,39 @@ fn parse_positive_usize(value: &str) -> Result<usize, String> {
     }
 }
 
+fn parse_node_id(value: &str) -> Result<NodeId, String> {
+    if value.len() != 32 {
+        return Err("node id must contain exactly 32 hexadecimal characters".to_owned());
+    }
+    let mut bytes = [0_u8; 16];
+    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+        let high = parse_hex_digit(pair[0])?;
+        let low = parse_hex_digit(pair[1])?;
+        bytes[index] = (high << 4) | low;
+    }
+    Ok(NodeId::from_bytes(bytes))
+}
+
+fn parse_hex_digit(byte: u8) -> Result<u8, String> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err("node id must contain only hexadecimal characters".to_owned()),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
+    let node_identity =
+        persistence::load_or_create_node_identity(&args.node_identity, args.cluster_id).await?;
+    tracing::info!(
+        cluster_id = ?node_identity.cluster_id,
+        node_id = ?node_identity.node_id,
+        incarnation = node_identity.incarnation,
+        "loaded Rudis node identity"
+    );
     let addr = SocketAddr::new(args.host, args.port);
     let db = Arc::new(ShardedDb::with_maxmemory(args.shards, args.maxmemory)?);
 
