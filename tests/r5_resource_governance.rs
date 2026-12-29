@@ -63,7 +63,7 @@ fn r5_namespace_resource_table_is_bounded_and_updates_in_place() {
     assert_eq!(snapshots[0].namespace, "tenant-a");
     assert_eq!(snapshots[0].keys, 5);
     assert_eq!(snapshots[0].memory_bytes, 256);
-    assert!(!metrics.record_namespace_resource(&vec![b'x'; 65], 1, 1));
+    assert!(!metrics.record_namespace_resource(&[b'x'; 65], 1, 1));
     println!(
         "R5_NAMESPACE_RESOURCE namespaces={} keys={} memory_bytes={}",
         snapshots.len(),
