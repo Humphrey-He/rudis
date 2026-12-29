@@ -1,8 +1,8 @@
 use bytes::Bytes;
 use rudis::replication::{
     FailureDetector, FailureState, LogEntryKind, LogPosition, NodeId, NodeIdentity,
-    RecoveryDecision, RecoveryPlan, RecoveryRejectReason, ReplicationError, ReplicationLog,
-    ReplicationLogEntry,
+    RecoveryDecision, RecoveryPlan, RecoveryProtocol, RecoveryRejectReason, ReplicationError,
+    ReplicationLog, ReplicationLogEntry,
 };
 use std::time::{Duration, Instant};
 
@@ -49,8 +49,21 @@ fn r5_replication_log_enforces_checksum_and_contiguous_positions() {
         log.append(corrupted),
         Err(ReplicationError::ChecksumMismatch { index: 2 })
     ));
+    let mut leader_log = ReplicationLog::for_leader(node(2));
+    leader_log
+        .append(entry(1, 1, b"SET a 1"))
+        .expect("append leader entry");
+    assert_eq!(
+        leader_log.append(ReplicationLogEntry::new(
+            LogPosition::new(1, 2),
+            node(9),
+            LogEntryKind::Command,
+            Bytes::from_static(b"SET b 2"),
+        )),
+        Err(ReplicationError::LeaderMismatch)
+    );
     println!(
-        "R5_REPLICATION_LOG last_index={} last_term={} duplicate_idempotent=true checksum_guard=true",
+        "R5_REPLICATION_LOG last_index={} last_term={} duplicate_idempotent=true checksum_guard=true leader_guard=true",
         log.last_position().expect("first entry").index,
         log.last_position().expect("first entry").term
     );
@@ -131,15 +144,15 @@ fn r5_failure_detector_transitions_with_explicit_time() {
 fn r5_recovery_protocol_bounds_rpo_and_rejects_scope_mismatch() {
     let local = identity(2);
     let source = identity(3);
-    let apply = RecoveryPlan::build(
-        local,
-        source,
-        Some(LogPosition::new(2, 4)),
-        Some(LogPosition::new(2, 8)),
-        8,
-        Duration::from_secs(30),
-    )
-    .expect("build suffix recovery plan");
+    let protocol = RecoveryProtocol::new(8, Duration::from_secs(30));
+    let apply = protocol
+        .plan(
+            local,
+            source,
+            Some(LogPosition::new(2, 4)),
+            Some(LogPosition::new(2, 8)),
+        )
+        .expect("build suffix recovery plan");
     assert_eq!(
         apply.decision,
         RecoveryDecision::ApplySuffix {
@@ -193,7 +206,7 @@ fn r5_recovery_protocol_bounds_rpo_and_rejects_scope_mismatch() {
         RecoveryDecision::Reject(RecoveryRejectReason::LogDiverged)
     );
     println!(
-        "R5_RECOVERY_PROTOCOL apply_suffix=true rpo_bound=true identity_mismatch=rejected rto_target_ms={} ",
+        "R5_RECOVERY_PROTOCOL apply_suffix=true rpo_bound=true cluster_mismatch=rejected checksum_divergence=rejected rto_target_ms={}",
         apply.rto_target.as_millis()
     );
 }
