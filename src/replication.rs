@@ -143,9 +143,14 @@ impl ReplicationLog {
                     index: entry.position.index,
                 });
             }
-            if entry.position.index != existing.position.index.saturating_add(1) {
+            let expected = existing
+                .position
+                .index
+                .checked_add(1)
+                .ok_or(ReplicationError::InvalidLogPosition)?;
+            if entry.position.index != expected {
                 return Err(ReplicationError::LogGap {
-                    expected: existing.position.index.saturating_add(1),
+                    expected,
                     actual: entry.position.index,
                 });
             }
@@ -361,14 +366,18 @@ impl RecoveryPlan {
                 rto_target,
             });
         }
-        let gap = source_index.saturating_sub(local_index);
+        let gap = source_index
+            .checked_sub(local_index)
+            .ok_or(ReplicationError::InvalidLogPosition)?;
         let decision = if gap == 0 {
             RecoveryDecision::Noop
         } else if gap > max_rpo_entries {
             RecoveryDecision::Reject(RecoveryRejectReason::GapExceedsRpo)
         } else {
             RecoveryDecision::ApplySuffix {
-                from_index: local_index.saturating_add(1),
+                from_index: local_index
+                    .checked_add(1)
+                    .ok_or(ReplicationError::InvalidLogPosition)?,
                 to_index: source_index,
             }
         };

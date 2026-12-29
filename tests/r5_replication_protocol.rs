@@ -230,3 +230,26 @@ fn r5_recovery_protocol_rejects_source_with_older_term_at_a_longer_index() {
     );
     assert_eq!(plan.rpo_entries, 0);
 }
+
+#[test]
+fn r5_recovery_protocol_handles_maximum_safe_log_index_without_wrapping() {
+    let local = identity(2);
+    let source = identity(3);
+    let plan = RecoveryPlan::build(
+        local,
+        source,
+        Some(LogPosition::new(4, u64::MAX - 1)),
+        Some(LogPosition::new(4, u64::MAX)),
+        1,
+        Duration::from_secs(30),
+    )
+    .expect("build max-index recovery plan");
+    assert_eq!(
+        plan.decision,
+        RecoveryDecision::ApplySuffix {
+            from_index: u64::MAX,
+            to_index: u64::MAX,
+        }
+    );
+    assert_eq!(plan.rpo_entries, 1);
+}
