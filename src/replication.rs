@@ -10,7 +10,7 @@ impl NodeId {
         Self(bytes)
     }
 
-    pub const fn is_zero(self) -> bool {
+    pub fn is_zero(self) -> bool {
         self.0 == [0; 16]
     }
 
