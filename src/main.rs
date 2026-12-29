@@ -176,7 +176,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
             #[cfg(not(feature = "admin-ui"))]
             {
                 let _ = aof_enabled;
-                server::run_with_metrics(addr, dispatcher, server_shutdown, metrics).await
+                server::run_with_metrics_and_limits(
+                    addr,
+                    dispatcher,
+                    server_shutdown,
+                    metrics,
+                    server_limits,
+                )
+                .await
             }
         })
     };
