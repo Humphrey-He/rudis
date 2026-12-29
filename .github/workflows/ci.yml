@@ -235,6 +235,24 @@ jobs:
           echo "::notice file=tests/r5_replication_persistence.rs,line=1,title=R5 failure liveness::$liveness"
       - name: Build release binary for Go compatibility tests
         run: cargo build --release
+      - name: Publish R5 failure detector diagnostics
+        if: success()
+        run: |
+          runtime=$(grep -E 'R5_FAILURE_RUNTIME ' /tmp/rudis-test.log | tail -n 1 || true)
+          recovery=$(grep -E 'R5_FAILURE_RECOVERY ' /tmp/rudis-test.log | tail -n 1 || true)
+          if [ -z "$runtime" ] || [ -z "$recovery" ]; then
+            echo "R5 failure detector diagnostics were not emitted" >&2
+            exit 1
+          fi
+          {
+            echo "### R5 failure detector"
+            echo
+            echo "\`$runtime\`"
+            echo
+            echo "\`$recovery\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice file=tests/r5_failure_runtime.rs,line=1,title=R5 failure runtime::$runtime"
+          echo "::notice file=tests/r5_failure_runtime.rs,line=1,title=R5 failure recovery::$recovery"
       - name: Download Go compatibility dependencies
         working-directory: tests/compat_goredis
         run: go mod download

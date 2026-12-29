@@ -2,7 +2,11 @@ use std::{
     error::Error,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc,
+    },
+    time::Duration,
 };
 
 use clap::{Parser, ValueEnum};
@@ -10,7 +14,7 @@ use rudis::{
     cmd::Dispatcher,
     metrics::MetricsRegistry,
     persistence::{self, AofWriter, AppendFsync},
-    replication::NodeId,
+    replication::{FailureDetector, FailureState, NodeId},
     server,
     server::ServerLimits,
     storage::ShardedDb,
@@ -142,6 +146,28 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
     let node_identity =
         persistence::load_or_create_node_identity(&args.node_identity, args.cluster_id).await?;
+    let failure_state = Arc::new(AtomicU8::new(0));
+    let mut failure_detector = FailureDetector::new(
+        node_identity,
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+    )?;
+    let failure_state_task = Arc::clone(&failure_state);
+    let failure_identity = node_identity;
+    let failure_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            interval.tick().await;
+            let now = std::time::Instant::now();
+            let _ = failure_detector.observe(failure_identity, now);
+            let state = match failure_detector.state_at(now) {
+                FailureState::Alive => 0,
+                FailureState::Suspect => 1,
+                FailureState::Down => 2,
+            };
+            failure_state_task.store(state, Ordering::Relaxed);
+        }
+    });
     tracing::info!(
         cluster_id = ?node_identity.cluster_id,
         node_id = ?node_identity.node_id,
@@ -186,6 +212,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             Arc::clone(&dispatcher),
             Arc::clone(&metrics),
             aof_enabled,
+            Arc::clone(&failure_state),
         );
 
         tokio::spawn(async move {
@@ -241,6 +268,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let _ = shutdown_tx.send(true);
     cleanup_task.await?;
     drop(dispatcher);
+    failure_task.abort();
 
     if let Some(task) = aof_task {
         task.await??;

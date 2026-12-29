@@ -2,7 +2,10 @@ use std::{
     fmt::Write as _,
     io,
     net::SocketAddr,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -41,6 +44,7 @@ pub struct AdminState {
     dispatcher: Arc<Dispatcher>,
     metrics: Arc<MetricsRegistry>,
     aof_enabled: bool,
+    failure_state: Arc<AtomicU8>,
     qps: Arc<Mutex<QpsSample>>,
 }
 
@@ -55,12 +59,14 @@ impl AdminState {
         dispatcher: Arc<Dispatcher>,
         metrics: Arc<MetricsRegistry>,
         aof_enabled: bool,
+        failure_state: Arc<AtomicU8>,
     ) -> Self {
         Self {
             database,
             dispatcher,
             metrics,
             aof_enabled,
+            failure_state,
             qps: Arc::new(Mutex::new(QpsSample {
                 sampled_at: Instant::now(),
                 total_commands: 0,
@@ -116,6 +122,7 @@ struct OverviewResponse {
     aof_file_size_bytes: u64,
     aof_rewriting: bool,
     last_aof_rewrite_duration_ms: Option<u64>,
+    failure_state: &'static str,
     aof_recovery_state: &'static str,
     aof_checkpoint_file_size_bytes: Option<u64>,
     aof_checkpoint_frame_count: Option<u64>,
@@ -134,6 +141,7 @@ async fn get_overview(State(state): State<AdminState>) -> Json<OverviewResponse>
         aof_file_size_bytes: aof.file_size_bytes,
         aof_rewriting: aof.rewriting,
         last_aof_rewrite_duration_ms: aof.last_rewrite_duration_ms,
+        failure_state: failure_state_name(state.failure_state.load(Ordering::Relaxed)),
         aof_recovery_state: recovery_state_name(recovery.state),
         aof_checkpoint_file_size_bytes: recovery
             .last_checkpoint
@@ -155,6 +163,14 @@ fn recovery_state_name(state: AofRecoveryState) -> &'static str {
         AofRecoveryState::Ready => "ready",
         AofRecoveryState::Checkpointing => "checkpointing",
         AofRecoveryState::Rewriting => "rewriting",
+    }
+}
+
+fn failure_state_name(state: u8) -> &'static str {
+    match state {
+        1 => "suspect",
+        2 => "down",
+        _ => "alive",
     }
 }
 
@@ -196,6 +212,7 @@ struct MetricsResponse {
     aof_replay_valid_bytes: u64,
     aof_replay_frame_count: u64,
     aof_replay_repaired_tail_bytes: u64,
+    failure_state: &'static str,
     shards: Vec<ShardMetricsResponse>,
 }
 
@@ -353,6 +370,7 @@ async fn get_metrics(State(state): State<AdminState>) -> Json<MetricsResponse> {
         aof_replay_valid_bytes: replay.valid_bytes,
         aof_replay_frame_count: replay.frame_count as u64,
         aof_replay_repaired_tail_bytes: replay.repaired_tail_bytes,
+        failure_state: failure_state_name(state.failure_state.load(Ordering::Relaxed)),
         shards,
     })
 }
@@ -528,6 +546,18 @@ fn render_prometheus_metrics(state: &AdminState) -> String {
     body.push_str("# HELP rudis_aof_enabled Whether AOF is enabled.\n");
     body.push_str("# TYPE rudis_aof_enabled gauge\n");
     let _ = writeln!(body, "rudis_aof_enabled {}", u8::from(state.aof_enabled));
+    body.push_str(
+        "# HELP rudis_failure_detector_state Current failure detector state, one-hot encoded.\n",
+    );
+    body.push_str("# TYPE rudis_failure_detector_state gauge\n");
+    let current_failure = failure_state_name(state.failure_state.load(Ordering::Relaxed));
+    for name in ["alive", "suspect", "down"] {
+        let value = u8::from(current_failure == name);
+        let _ = writeln!(
+            body,
+            "rudis_failure_detector_state{{state=\"{name}\"}} {value}"
+        );
+    }
 
     let recovery = state.dispatcher.aof_recovery_status();
     let checkpoint = recovery.last_checkpoint.unwrap_or_default();
@@ -1282,7 +1312,13 @@ mod tests {
             Arc::clone(&database),
             Arc::clone(&metrics),
         ));
-        let state = AdminState::new(database, dispatcher, metrics, false);
+        let state = AdminState::new(
+            database,
+            dispatcher,
+            metrics,
+            false,
+            Arc::new(AtomicU8::new(0)),
+        );
         let response = super::get_overview(super::State(state)).await;
         assert_eq!(
             serde_json::to_value(response.0).unwrap(),
@@ -1298,6 +1334,7 @@ mod tests {
                 "aof_file_size_bytes": 0,
                 "aof_rewriting": false,
                 "last_aof_rewrite_duration_ms": null,
+                "failure_state": "alive",
                 "aof_recovery_state": "ready",
                 "aof_checkpoint_file_size_bytes": null,
                 "aof_checkpoint_frame_count": null,
@@ -1319,7 +1356,13 @@ mod tests {
             Arc::clone(&database),
             Arc::clone(&metrics),
         ));
-        let state = AdminState::new(database, dispatcher, metrics, true);
+        let state = AdminState::new(
+            database,
+            dispatcher,
+            metrics,
+            true,
+            Arc::new(AtomicU8::new(0)),
+        );
 
         let body = super::render_prometheus_metrics(&state);
 
