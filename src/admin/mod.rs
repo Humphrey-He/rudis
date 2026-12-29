@@ -9,7 +9,7 @@ use std::{
 use axum::{
     body::Body,
     extract::{OriginalUri, Path, Query, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -24,9 +24,7 @@ use tokio::{net::TcpListener, sync::watch};
 use crate::{
     cmd::Dispatcher,
     metrics::{MetricsRegistry, ShardSnapshot},
-    namespace::{
-        is_system_key, parse_namespace, MAX_CONTEXT_IDENTIFIER_BYTES, MAX_MESSAGE_CONTENT_BYTES,
-    },
+    namespace::is_system_key,
     persistence::AofRecoveryState,
     protocol::Frame,
     storage::{DataValue, KeyScanPage, KeySnapshot, ShardedDb},
@@ -96,21 +94,6 @@ fn validate_admin_addr(addr: SocketAddr) -> io::Result<()> {
 
 fn router(state: AdminState) -> Router {
     Router::new()
-        .route("/healthz", get(gateway_healthz))
-        .route("/readyz", get(gateway_readyz))
-        .route(
-            "/v1/context/sessions/{session_key}/messages",
-            post(gateway_append_message),
-        )
-        .route(
-            "/v1/context/sessions/{session_key}/window",
-            get(gateway_context_window),
-        )
-        .route("/v1/agent/leases", post(gateway_acquire_lease))
-        .route(
-            "/v1/agent/idempotency/{request_id}",
-            get(gateway_get_idempotency).post(gateway_start_idempotency),
-        )
         .route("/api/overview", get(get_overview))
         .route("/api/metrics", get(get_metrics))
         .route("/metrics", get(get_prometheus_metrics))
@@ -123,295 +106,6 @@ fn router(state: AdminState) -> Router {
         .route("/api/slowlog", get(get_slowlog))
         .fallback(get(serve_asset))
         .with_state(state)
-}
-
-#[derive(Serialize)]
-struct GatewayHealthResponse {
-    status: &'static str,
-}
-
-async fn gateway_healthz() -> Json<GatewayHealthResponse> {
-    Json(GatewayHealthResponse { status: "ok" })
-}
-
-async fn gateway_readyz(
-    State(state): State<AdminState>,
-) -> Result<Json<GatewayHealthResponse>, ApiError> {
-    if state.dispatcher.aof_recovery_status().state != AofRecoveryState::Ready {
-        return Err(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "rudis recovery is not ready",
-        ));
-    }
-    Ok(Json(GatewayHealthResponse { status: "ready" }))
-}
-
-#[derive(Serialize)]
-struct GatewayResponse {
-    request_id: String,
-    trace_id: String,
-    ok: bool,
-    result: Value,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-}
-
-fn gateway_request_ids(headers: &HeaderMap) -> (String, String) {
-    let request_id = headers
-        .get("x-request-id")
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty() && value.len() <= MAX_CONTEXT_IDENTIFIER_BYTES)
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("rudis-{}", unix_time_ms()));
-    let trace_id = headers
-        .get("x-trace-id")
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty() && value.len() <= MAX_CONTEXT_IDENTIFIER_BYTES)
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| request_id.clone());
-    (request_id, trace_id)
-}
-
-fn gateway_frame_value(frame: &Frame) -> Value {
-    match frame {
-        Frame::SimpleString(value) => Value::String(String::from_utf8_lossy(value).into_owned()),
-        Frame::Error(value) => Value::String(String::from_utf8_lossy(value).into_owned()),
-        Frame::Integer(value) => Value::Number((*value).into()),
-        Frame::BulkString(Some(value)) => {
-            Value::String(String::from_utf8_lossy(value).into_owned())
-        }
-        Frame::BulkString(None) => Value::Null,
-        Frame::Array(Some(values)) => {
-            Value::Array(values.iter().map(gateway_frame_value).collect())
-        }
-        Frame::Array(None) => Value::Null,
-    }
-}
-
-async fn gateway_execute(
-    state: &AdminState,
-    headers: &HeaderMap,
-    arguments: Vec<Bytes>,
-) -> Json<GatewayResponse> {
-    let (request_id, trace_id) = gateway_request_ids(headers);
-    let response = state.dispatcher.execute(command_frame(arguments)).await;
-    let (ok, error) = match &response {
-        Frame::Error(message) => (false, Some(String::from_utf8_lossy(message).into_owned())),
-        _ => (true, None),
-    };
-    Json(GatewayResponse {
-        request_id,
-        trace_id,
-        ok,
-        result: gateway_frame_value(&response),
-        error,
-    })
-}
-
-#[derive(Deserialize)]
-struct GatewayMessageRequest {
-    message_id: String,
-    role: String,
-    content: String,
-    token_count: u64,
-    #[serde(default = "default_gateway_importance")]
-    importance: f64,
-    #[serde(default)]
-    ttl_seconds: u64,
-    #[serde(default)]
-    evidence_ids: Vec<String>,
-    #[serde(default)]
-    metadata: String,
-}
-
-fn default_gateway_importance() -> f64 {
-    0.5
-}
-
-async fn gateway_append_message(
-    State(state): State<AdminState>,
-    Path(session_key): Path<String>,
-    headers: HeaderMap,
-    Json(request): Json<GatewayMessageRequest>,
-) -> Result<Json<GatewayResponse>, ApiError> {
-    validate_gateway_namespace(&session_key)?;
-    if request.content.len() > MAX_MESSAGE_CONTENT_BYTES {
-        return Err(ApiError::unprocessable("content exceeds the context limit"));
-    }
-    if request.message_id.is_empty() || request.message_id.len() > MAX_CONTEXT_IDENTIFIER_BYTES {
-        return Err(ApiError::bad_request(
-            "message_id is outside the supported range",
-        ));
-    }
-    if request.role.is_empty() || request.role.len() > MAX_CONTEXT_IDENTIFIER_BYTES {
-        return Err(ApiError::bad_request("role is outside the supported range"));
-    }
-    if request.evidence_ids.len() > 64
-        || request
-            .evidence_ids
-            .iter()
-            .any(|value| value.is_empty() || value.len() > MAX_CONTEXT_IDENTIFIER_BYTES)
-    {
-        return Err(ApiError::bad_request(
-            "evidence_ids exceed the supported range",
-        ));
-    }
-    if !request.importance.is_finite() || !(0.0..=1.0).contains(&request.importance) {
-        return Err(ApiError::bad_request("importance must be between 0 and 1"));
-    }
-    let evidence_ids = request.evidence_ids.join(",");
-    let arguments = vec![
-        Bytes::from_static(b"AI.MSG.ADD"),
-        Bytes::from(session_key),
-        Bytes::from(request.message_id),
-        Bytes::from(request.role),
-        Bytes::from(request.content),
-        Bytes::from(request.token_count.to_string()),
-        Bytes::from(request.importance.to_string()),
-        Bytes::from(request.ttl_seconds.to_string()),
-        Bytes::from(evidence_ids),
-        Bytes::from(request.metadata),
-    ];
-    Ok(gateway_execute(&state, &headers, arguments).await)
-}
-
-#[derive(Deserialize)]
-struct GatewayWindowQuery {
-    max_tokens: u64,
-    #[serde(default = "default_gateway_strategy")]
-    strategy: String,
-}
-
-fn default_gateway_strategy() -> String {
-    "recent".to_owned()
-}
-
-async fn gateway_context_window(
-    State(state): State<AdminState>,
-    Path(session_key): Path<String>,
-    headers: HeaderMap,
-    Query(query): Query<GatewayWindowQuery>,
-) -> Result<Json<GatewayResponse>, ApiError> {
-    validate_gateway_namespace(&session_key)?;
-    if query.max_tokens == 0 || query.max_tokens > 1_000_000 {
-        return Err(ApiError::bad_request(
-            "max_tokens is outside the supported range",
-        ));
-    }
-    if !query.strategy.eq_ignore_ascii_case("recent")
-        && !query.strategy.eq_ignore_ascii_case("summary_recent")
-    {
-        return Err(ApiError::bad_request(
-            "strategy must be recent or summary_recent",
-        ));
-    }
-    Ok(gateway_execute(
-        &state,
-        &headers,
-        vec![
-            Bytes::from_static(b"AI.MSG.WINDOW"),
-            Bytes::from(session_key),
-            Bytes::from(query.max_tokens.to_string()),
-            Bytes::from(query.strategy),
-        ],
-    )
-    .await)
-}
-
-#[derive(Deserialize)]
-struct GatewayLeaseRequest {
-    resource: String,
-    owner: String,
-    ttl_seconds: u64,
-}
-
-async fn gateway_acquire_lease(
-    State(state): State<AdminState>,
-    headers: HeaderMap,
-    Json(request): Json<GatewayLeaseRequest>,
-) -> Result<Json<GatewayResponse>, ApiError> {
-    validate_gateway_namespace(&request.resource)?;
-    if request.owner.is_empty() || request.owner.len() > MAX_CONTEXT_IDENTIFIER_BYTES {
-        return Err(ApiError::bad_request(
-            "owner is outside the supported range",
-        ));
-    }
-    if request.ttl_seconds == 0 {
-        return Err(ApiError::bad_request("ttl_seconds must be positive"));
-    }
-    Ok(gateway_execute(
-        &state,
-        &headers,
-        vec![
-            Bytes::from_static(b"AI.LEASE.ACQUIRE"),
-            Bytes::from(request.resource),
-            Bytes::from(request.owner),
-            Bytes::from(request.ttl_seconds.to_string()),
-        ],
-    )
-    .await)
-}
-
-#[derive(Deserialize)]
-struct GatewayIdempotencyRequest {
-    fingerprint: String,
-    ttl_seconds: u64,
-}
-
-async fn gateway_start_idempotency(
-    State(state): State<AdminState>,
-    Path(request_id): Path<String>,
-    headers: HeaderMap,
-    Json(request): Json<GatewayIdempotencyRequest>,
-) -> Result<Json<GatewayResponse>, ApiError> {
-    validate_gateway_identifier(&request_id, "request_id")?;
-    validate_gateway_identifier(&request.fingerprint, "fingerprint")?;
-    if request.ttl_seconds == 0 {
-        return Err(ApiError::bad_request("ttl_seconds must be positive"));
-    }
-    Ok(gateway_execute(
-        &state,
-        &headers,
-        vec![
-            Bytes::from_static(b"AI.IDEMPOTENCY.START"),
-            Bytes::from(request_id),
-            Bytes::from(request.fingerprint),
-            Bytes::from(request.ttl_seconds.to_string()),
-        ],
-    )
-    .await)
-}
-
-async fn gateway_get_idempotency(
-    State(state): State<AdminState>,
-    Path(request_id): Path<String>,
-    headers: HeaderMap,
-) -> Result<Json<GatewayResponse>, ApiError> {
-    validate_gateway_identifier(&request_id, "request_id")?;
-    Ok(gateway_execute(
-        &state,
-        &headers,
-        vec![
-            Bytes::from_static(b"AI.IDEMPOTENCY.GET"),
-            Bytes::from(request_id),
-        ],
-    )
-    .await)
-}
-
-fn validate_gateway_namespace(value: &str) -> Result<(), ApiError> {
-    parse_namespace(value.as_bytes())
-        .map(|_| ())
-        .map_err(|error| ApiError::bad_request(format!("invalid namespace: {error}")))
-}
-
-fn validate_gateway_identifier(value: &str, name: &str) -> Result<(), ApiError> {
-    if value.is_empty() || value.len() > MAX_CONTEXT_IDENTIFIER_BYTES {
-        return Err(ApiError::bad_request(format!(
-            "{name} is outside the supported range"
-        )));
-    }
-    Ok(())
 }
 
 #[derive(Serialize)]
@@ -1567,8 +1261,7 @@ impl IntoResponse for ApiError {
 mod tests {
     use super::{
         admin_edit_commands, collect_key_page, format_frame, key_record, parse_data_value,
-        tokenize_command, validate_admin_addr, AdminState, GatewayIdempotencyRequest,
-        GatewayMessageRequest, GatewayWindowQuery, HeaderMap, StatusCode,
+        tokenize_command, validate_admin_addr, AdminState, StatusCode,
     };
     use crate::cmd::Dispatcher;
     use crate::metrics::MetricsRegistry;
@@ -1614,78 +1307,6 @@ mod tests {
                 "aof_replay_repaired_tail_bytes": null,
             })
         );
-    }
-
-    #[tokio::test]
-    async fn gateway_context_and_idempotency_endpoints_use_bounded_ai_commands() {
-        let database = Arc::new(ShardedDb::new(8).unwrap());
-        let metrics = Arc::new(MetricsRegistry::new(8));
-        let dispatcher = Arc::new(Dispatcher::with_metrics(
-            Arc::clone(&database),
-            Arc::clone(&metrics),
-        ));
-        let state = AdminState::new(database, dispatcher, metrics, false);
-        let session_key = "ai:tenant:app:agent:actor:session:context:v1".to_owned();
-        let append = super::gateway_append_message(
-            super::State(state.clone()),
-            super::Path(session_key.clone()),
-            HeaderMap::new(),
-            super::Json(GatewayMessageRequest {
-                message_id: "m-1".to_owned(),
-                role: "user".to_owned(),
-                content: "hello".to_owned(),
-                token_count: 2,
-                importance: 0.5,
-                ttl_seconds: 0,
-                evidence_ids: vec!["e-1".to_owned()],
-                metadata: "{}".to_owned(),
-            }),
-        )
-        .await
-        .unwrap();
-        assert!(append.0.ok);
-
-        let window = super::gateway_context_window(
-            super::State(state.clone()),
-            super::Path(session_key),
-            HeaderMap::new(),
-            super::Query(GatewayWindowQuery {
-                max_tokens: 128,
-                strategy: "recent".to_owned(),
-            }),
-        )
-        .await
-        .unwrap();
-        assert!(window.0.ok);
-        assert!(window.0.result.is_array());
-
-        let idempotency = super::gateway_start_idempotency(
-            super::State(state.clone()),
-            super::Path("request-1".to_owned()),
-            HeaderMap::new(),
-            super::Json(GatewayIdempotencyRequest {
-                fingerprint: "fingerprint-1".to_owned(),
-                ttl_seconds: 30,
-            }),
-        )
-        .await
-        .unwrap();
-        assert!(idempotency.0.ok);
-        let fetched = super::gateway_get_idempotency(
-            super::State(state),
-            super::Path("request-1".to_owned()),
-            HeaderMap::new(),
-        )
-        .await
-        .unwrap();
-        assert!(fetched.0.ok);
-    }
-
-    #[test]
-    fn gateway_namespace_validation_rejects_plain_and_reserved_keys() {
-        assert!(super::validate_gateway_namespace("plain-key").is_err());
-        assert!(super::validate_gateway_namespace("__ai__:context").is_err());
-        assert!(super::validate_gateway_namespace("ai:t:a:g:actor:s:r:v").is_ok());
     }
 
     #[test]
