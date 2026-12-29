@@ -185,6 +185,32 @@ jobs:
           echo "::notice file=tests/r5_recovery.rs,line=1,title=R5 AOF checkpoint::$checkpoint"
           echo "::notice file=tests/r5_recovery.rs,line=1,title=R5 recovery status::$status"
           echo "::notice file=tests/r5_recovery.rs,line=1,title=R5 restart consistency::$restart"
+      - name: Publish R5 replication protocol diagnostics
+        if: success()
+        run: |
+          log=$(grep -E 'R5_REPLICATION_LOG ' /tmp/rudis-test.log | tail -n 1 || true)
+          identity=$(grep -E 'R5_NODE_IDENTITY ' /tmp/rudis-test.log | tail -n 1 || true)
+          detector=$(grep -E 'R5_FAILURE_DETECTOR ' /tmp/rudis-test.log | tail -n 1 || true)
+          recovery=$(grep -E 'R5_RECOVERY_PROTOCOL ' /tmp/rudis-test.log | tail -n 1 || true)
+          if [ -z "$log" ] || [ -z "$identity" ] || [ -z "$detector" ] || [ -z "$recovery" ]; then
+            echo "R5 replication protocol diagnostics were not emitted" >&2
+            exit 1
+          fi
+          {
+            echo "### R5 replication protocol"
+            echo
+            echo "\`$log\`"
+            echo
+            echo "\`$identity\`"
+            echo
+            echo "\`$detector\`"
+            echo
+            echo "\`$recovery\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice file=tests/r5_replication_protocol.rs,line=1,title=R5 replication log::$log"
+          echo "::notice file=tests/r5_replication_protocol.rs,line=1,title=R5 node identity::$identity"
+          echo "::notice file=tests/r5_replication_protocol.rs,line=1,title=R5 failure detector::$detector"
+          echo "::notice file=tests/r5_replication_protocol.rs,line=1,title=R5 recovery protocol::$recovery"
       - name: Build release binary for Go compatibility tests
         run: cargo build --release
       - name: Download Go compatibility dependencies

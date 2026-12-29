@@ -9,6 +9,7 @@ pub mod metrics;
 pub mod namespace;
 pub mod persistence;
 pub mod protocol;
+pub mod replication;
 pub mod server;
 pub mod storage;
 

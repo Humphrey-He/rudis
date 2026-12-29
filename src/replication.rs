@@ -1,0 +1,556 @@
+use bytes::Bytes;
+use std::time::{Duration, Instant};
+use thiserror::Error;
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub struct NodeId([u8; 16]);
+
+impl NodeId {
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn is_zero(self) -> bool {
+        self.0 == [0; 16]
+    }
+
+    pub const fn as_bytes(self) -> [u8; 16] {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NodeIdentity {
+    pub cluster_id: NodeId,
+    pub node_id: NodeId,
+    pub incarnation: u64,
+}
+
+impl NodeIdentity {
+    pub fn validate(self) -> Result<(), ReplicationError> {
+        if self.cluster_id.is_zero() || self.node_id.is_zero() {
+            return Err(ReplicationError::InvalidIdentity);
+        }
+        if self.incarnation == 0 {
+            return Err(ReplicationError::InvalidIncarnation);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LogPosition {
+    pub term: u64,
+    pub index: u64,
+}
+
+impl LogPosition {
+    pub const fn new(term: u64, index: u64) -> Self {
+        Self { term, index }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LogEntryKind {
+    Command,
+    Checkpoint,
+    RecoveryBarrier,
+}
+
+impl LogEntryKind {
+    const fn tag(self) -> u8 {
+        match self {
+            Self::Command => 1,
+            Self::Checkpoint => 2,
+            Self::RecoveryBarrier => 3,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReplicationLogEntry {
+    pub position: LogPosition,
+    pub leader_id: NodeId,
+    pub kind: LogEntryKind,
+    pub payload: Bytes,
+    pub checksum: u64,
+}
+
+impl ReplicationLogEntry {
+    pub fn new(
+        position: LogPosition,
+        leader_id: NodeId,
+        kind: LogEntryKind,
+        payload: Bytes,
+    ) -> Self {
+        let checksum = checksum(position, leader_id, kind, &payload);
+        Self {
+            position,
+            leader_id,
+            kind,
+            payload,
+            checksum,
+        }
+    }
+
+    pub fn verify(&self) -> Result<(), ReplicationError> {
+        if self.position.term == 0 || self.position.index == 0 {
+            return Err(ReplicationError::InvalidLogPosition);
+        }
+        let expected = checksum(self.position, self.leader_id, self.kind, &self.payload);
+        if self.checksum != expected {
+            return Err(ReplicationError::ChecksumMismatch {
+                index: self.position.index,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ReplicationLog {
+    entries: Vec<ReplicationLogEntry>,
+    leader_id: Option<NodeId>,
+    commit_index: u64,
+    applied_index: u64,
+}
+
+impl ReplicationLog {
+    pub fn for_leader(leader_id: NodeId) -> Self {
+        Self {
+            entries: Vec::new(),
+            leader_id: Some(leader_id),
+            commit_index: 0,
+            applied_index: 0,
+        }
+    }
+
+    pub fn append(&mut self, entry: ReplicationLogEntry) -> Result<(), ReplicationError> {
+        entry.verify()?;
+        if let Some(leader_id) = self.leader_id {
+            if entry.leader_id != leader_id {
+                return Err(ReplicationError::LeaderMismatch);
+            }
+        }
+        if let Some(existing) = self.entries.last() {
+            if entry.position.index <= existing.position.index {
+                let offset = usize::try_from(entry.position.index - 1)
+                    .map_err(|_| ReplicationError::InvalidLogPosition)?;
+                if self.entries.get(offset) == Some(&entry) {
+                    return Ok(());
+                }
+                return Err(ReplicationError::LogDiverged {
+                    index: entry.position.index,
+                });
+            }
+            if entry.position.index != existing.position.index.saturating_add(1) {
+                return Err(ReplicationError::LogGap {
+                    expected: existing.position.index.saturating_add(1),
+                    actual: entry.position.index,
+                });
+            }
+            if entry.position.term < existing.position.term {
+                return Err(ReplicationError::TermRegression);
+            }
+        } else if entry.position.index != 1 {
+            return Err(ReplicationError::LogGap {
+                expected: 1,
+                actual: entry.position.index,
+            });
+        }
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    pub fn last_position(&self) -> Option<LogPosition> {
+        self.entries.last().map(|entry| entry.position)
+    }
+
+    pub fn commit_index(&self) -> u64 {
+        self.commit_index
+    }
+
+    pub fn applied_index(&self) -> u64 {
+        self.applied_index
+    }
+
+    pub fn commit_to(&mut self, index: u64) -> Result<(), ReplicationError> {
+        let last = self.last_position().map_or(0, |position| position.index);
+        if index > last || index < self.commit_index {
+            return Err(ReplicationError::InvalidCommitIndex);
+        }
+        self.commit_index = index;
+        Ok(())
+    }
+
+    pub fn apply_to(&mut self, index: u64) -> Result<(), ReplicationError> {
+        if index > self.commit_index || index < self.applied_index {
+            return Err(ReplicationError::InvalidAppliedIndex);
+        }
+        self.applied_index = index;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FailureState {
+    Alive,
+    Suspect,
+    Down,
+}
+
+#[derive(Clone, Debug)]
+pub struct FailureDetector {
+    identity: NodeIdentity,
+    suspect_after: Duration,
+    down_after: Duration,
+    last_heartbeat: Option<Instant>,
+    state: FailureState,
+}
+
+impl FailureDetector {
+    pub fn new(
+        identity: NodeIdentity,
+        suspect_after: Duration,
+        down_after: Duration,
+    ) -> Result<Self, ReplicationError> {
+        identity.validate()?;
+        if suspect_after.is_zero() || down_after <= suspect_after {
+            return Err(ReplicationError::InvalidFailureTimeouts);
+        }
+        Ok(Self {
+            identity,
+            suspect_after,
+            down_after,
+            last_heartbeat: None,
+            state: FailureState::Suspect,
+        })
+    }
+
+    pub fn observe(
+        &mut self,
+        heartbeat: NodeIdentity,
+        now: Instant,
+    ) -> Result<(), ReplicationError> {
+        if heartbeat.cluster_id != self.identity.cluster_id
+            || heartbeat.node_id != self.identity.node_id
+        {
+            return Err(ReplicationError::IdentityMismatch);
+        }
+        if heartbeat.incarnation < self.identity.incarnation {
+            return Err(ReplicationError::StaleIncarnation);
+        }
+        if heartbeat.incarnation > self.identity.incarnation {
+            self.identity = heartbeat;
+        }
+        self.last_heartbeat = Some(now);
+        self.state = FailureState::Alive;
+        Ok(())
+    }
+
+    pub fn state_at(&mut self, now: Instant) -> FailureState {
+        if let Some(last) = self.last_heartbeat {
+            let elapsed = now.saturating_duration_since(last);
+            self.state = if elapsed >= self.down_after {
+                FailureState::Down
+            } else if elapsed >= self.suspect_after {
+                FailureState::Suspect
+            } else {
+                FailureState::Alive
+            };
+        }
+        self.state
+    }
+
+    pub fn state(&self) -> FailureState {
+        self.state
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryDecision {
+    Noop,
+    ApplySuffix { from_index: u64, to_index: u64 },
+    Reject(RecoveryRejectReason),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryRejectReason {
+    ClusterMismatch,
+    LogDiverged,
+    GapExceedsRpo,
+    SourceBehindLocal,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecoveryProtocol {
+    pub max_rpo_entries: u64,
+    pub rto_target: Duration,
+}
+
+impl RecoveryProtocol {
+    pub const fn new(max_rpo_entries: u64, rto_target: Duration) -> Self {
+        Self {
+            max_rpo_entries,
+            rto_target,
+        }
+    }
+
+    pub fn plan(
+        self,
+        local: NodeIdentity,
+        source: NodeIdentity,
+        local_last: Option<LogPosition>,
+        source_last: Option<LogPosition>,
+    ) -> Result<RecoveryPlan, ReplicationError> {
+        RecoveryPlan::build(
+            local,
+            source,
+            local_last,
+            source_last,
+            self.max_rpo_entries,
+            self.rto_target,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecoveryPlan {
+    pub decision: RecoveryDecision,
+    pub rpo_entries: u64,
+    pub rto_target: Duration,
+}
+
+impl RecoveryPlan {
+    pub fn build(
+        local: NodeIdentity,
+        source: NodeIdentity,
+        local_last: Option<LogPosition>,
+        source_last: Option<LogPosition>,
+        max_rpo_entries: u64,
+        rto_target: Duration,
+    ) -> Result<Self, ReplicationError> {
+        local.validate()?;
+        source.validate()?;
+        if local.cluster_id != source.cluster_id {
+            return Ok(Self {
+                decision: RecoveryDecision::Reject(RecoveryRejectReason::ClusterMismatch),
+                rpo_entries: 0,
+                rto_target,
+            });
+        }
+        let local_index = local_last.map_or(0, |position| position.index);
+        let source_index = source_last.map_or(0, |position| position.index);
+        if let (Some(local_position), Some(source_position)) = (local_last, source_last) {
+            if local_position.index == source_position.index
+                && local_position.term != source_position.term
+            {
+                return Ok(Self {
+                    decision: RecoveryDecision::Reject(RecoveryRejectReason::LogDiverged),
+                    rpo_entries: 0,
+                    rto_target,
+                });
+            }
+        }
+        if source_index < local_index {
+            return Ok(Self {
+                decision: RecoveryDecision::Reject(RecoveryRejectReason::SourceBehindLocal),
+                rpo_entries: 0,
+                rto_target,
+            });
+        }
+        let gap = source_index.saturating_sub(local_index);
+        let decision = if gap == 0 {
+            RecoveryDecision::Noop
+        } else if gap > max_rpo_entries {
+            RecoveryDecision::Reject(RecoveryRejectReason::GapExceedsRpo)
+        } else {
+            RecoveryDecision::ApplySuffix {
+                from_index: local_index.saturating_add(1),
+                to_index: source_index,
+            }
+        };
+        Ok(Self {
+            decision,
+            rpo_entries: gap,
+            rto_target,
+        })
+    }
+
+    pub fn build_with_checksums(
+        local: NodeIdentity,
+        source: NodeIdentity,
+        local_last: Option<(LogPosition, u64)>,
+        source_last: Option<(LogPosition, u64)>,
+        max_rpo_entries: u64,
+        rto_target: Duration,
+    ) -> Result<Self, ReplicationError> {
+        let local_position = local_last.map(|(position, _)| position);
+        let source_position = source_last.map(|(position, _)| position);
+        let mut plan = Self::build(
+            local,
+            source,
+            local_position,
+            source_position,
+            max_rpo_entries,
+            rto_target,
+        )?;
+        if let (Some((local_position, local_checksum)), Some((source_position, source_checksum))) =
+            (local_last, source_last)
+        {
+            if local_position == source_position && local_checksum != source_checksum {
+                plan.decision = RecoveryDecision::Reject(RecoveryRejectReason::LogDiverged);
+                plan.rpo_entries = 0;
+            }
+        }
+        Ok(plan)
+    }
+}
+
+#[derive(Debug, Error, Eq, PartialEq)]
+pub enum ReplicationError {
+    #[error("cluster and node identities must be non-zero")]
+    InvalidIdentity,
+    #[error("node incarnation must be greater than zero")]
+    InvalidIncarnation,
+    #[error("log term and index must be greater than zero")]
+    InvalidLogPosition,
+    #[error("replication log checksum mismatch at index {index}")]
+    ChecksumMismatch { index: u64 },
+    #[error("replication log has a gap, expected {expected}, got {actual}")]
+    LogGap { expected: u64, actual: u64 },
+    #[error("replication log diverged at index {index}")]
+    LogDiverged { index: u64 },
+    #[error("replication log term regressed")]
+    TermRegression,
+    #[error("replication log leader identity does not match the configured leader")]
+    LeaderMismatch,
+    #[error("commit index is outside the durable log")]
+    InvalidCommitIndex,
+    #[error("applied index is outside the committed log")]
+    InvalidAppliedIndex,
+    #[error("failure detector timeouts are invalid")]
+    InvalidFailureTimeouts,
+    #[error("heartbeat identity does not match the observed node")]
+    IdentityMismatch,
+    #[error("heartbeat incarnation is stale")]
+    StaleIncarnation,
+}
+
+fn checksum(position: LogPosition, leader_id: NodeId, kind: LogEntryKind, payload: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325_u64;
+    for byte in position
+        .term
+        .to_be_bytes()
+        .into_iter()
+        .chain(position.index.to_be_bytes())
+        .chain(leader_id.0)
+        .chain([kind.tag()])
+        .chain(payload.iter().copied())
+    {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(seed: u8) -> NodeId {
+        NodeId::from_bytes([seed; 16])
+    }
+
+    fn identity(seed: u8) -> NodeIdentity {
+        NodeIdentity {
+            cluster_id: node(1),
+            node_id: node(seed),
+            incarnation: 1,
+        }
+    }
+
+    #[test]
+    fn identity_rejects_zero_values() {
+        assert_eq!(
+            NodeIdentity {
+                cluster_id: NodeId::default(),
+                node_id: node(2),
+                incarnation: 1,
+            }
+            .validate(),
+            Err(ReplicationError::InvalidIdentity)
+        );
+    }
+
+    #[test]
+    fn log_enforces_contiguous_positions_and_idempotent_duplicates() {
+        let leader = node(2);
+        let mut log = ReplicationLog::default();
+        let first = ReplicationLogEntry::new(
+            LogPosition::new(1, 1),
+            leader,
+            LogEntryKind::Command,
+            Bytes::from_static(b"SET a 1"),
+        );
+        log.append(first.clone()).unwrap();
+        log.append(first).unwrap();
+        let gap = ReplicationLogEntry::new(
+            LogPosition::new(1, 3),
+            leader,
+            LogEntryKind::Command,
+            Bytes::from_static(b"SET c 3"),
+        );
+        assert_eq!(
+            log.append(gap),
+            Err(ReplicationError::LogGap {
+                expected: 2,
+                actual: 3
+            })
+        );
+    }
+
+    #[test]
+    fn failure_detector_transitions_with_explicit_time() {
+        let start = Instant::now();
+        let mut detector =
+            FailureDetector::new(identity(2), Duration::from_secs(5), Duration::from_secs(10))
+                .unwrap();
+        detector.observe(identity(2), start).unwrap();
+        assert_eq!(
+            detector.state_at(start + Duration::from_secs(6)),
+            FailureState::Suspect
+        );
+        assert_eq!(
+            detector.state_at(start + Duration::from_secs(11)),
+            FailureState::Down
+        );
+        detector
+            .observe(identity(2), start + Duration::from_secs(12))
+            .unwrap();
+        assert_eq!(detector.state(), FailureState::Alive);
+    }
+
+    #[test]
+    fn recovery_plan_bounds_rpo() {
+        let local = identity(2);
+        let source = identity(3);
+        let plan = RecoveryPlan::build(
+            local,
+            source,
+            Some(LogPosition::new(2, 4)),
+            Some(LogPosition::new(2, 8)),
+            8,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        assert_eq!(plan.rpo_entries, 4);
+        assert_eq!(
+            plan.decision,
+            RecoveryDecision::ApplySuffix {
+                from_index: 5,
+                to_index: 8
+            }
+        );
+    }
+}
