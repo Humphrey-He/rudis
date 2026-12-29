@@ -58,13 +58,13 @@ async fn node_identity_persistence_rejects_incarnation_regression() {
     let file = path("node-identity");
     persist_node_identity(&file, identity(4)).await.unwrap();
     assert_eq!(load_node_identity(&file).await.unwrap(), identity(4));
-    assert_eq!(
+    assert!(matches!(
         persist_node_identity(&file, identity(3)).await,
         Err(ReplicationPersistenceError::IncarnationRegression {
             existing: 4,
             incoming: 3
         })
-    );
+    ));
     persist_node_identity(&file, identity(5)).await.unwrap();
     println!("R5_NODE_IDENTITY_STORE incarnation=5 regression_rejected=true atomic_replace=true");
     fs::remove_file(file).await.unwrap();
