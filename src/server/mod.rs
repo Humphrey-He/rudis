@@ -86,30 +86,6 @@ pub async fn run_with_metrics_and_limits(
     serve_with_metrics_and_limits(listener, executor, shutdown, Some(metrics), limits).await
 }
 
-async fn serve(
-    listener: TcpListener,
-    executor: Arc<dyn CommandExecutor>,
-    shutdown: watch::Receiver<bool>,
-) -> io::Result<()> {
-    serve_with_metrics_and_limits(listener, executor, shutdown, None, ServerLimits::default()).await
-}
-
-async fn serve_with_metrics(
-    listener: TcpListener,
-    executor: Arc<dyn CommandExecutor>,
-    shutdown: watch::Receiver<bool>,
-    metrics: Option<Arc<MetricsRegistry>>,
-) -> io::Result<()> {
-    serve_with_metrics_and_limits(
-        listener,
-        executor,
-        shutdown,
-        metrics,
-        ServerLimits::default(),
-    )
-    .await
-}
-
 async fn serve_with_metrics_and_limits(
     listener: TcpListener,
     executor: Arc<dyn CommandExecutor>,
@@ -417,7 +393,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{serve, write_response};
+    use super::{serve_with_metrics_and_limits, write_response};
     use crate::{
         cmd::Dispatcher,
         protocol::{Decoder, Frame},
@@ -574,7 +550,13 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let task = tokio::spawn(serve(listener, executor, shutdown_rx));
+        let task = tokio::spawn(serve_with_metrics_and_limits(
+            listener,
+            executor,
+            shutdown_rx,
+            None,
+            ServerLimits::default(),
+        ));
         (addr, shutdown_tx, task)
     }
 
