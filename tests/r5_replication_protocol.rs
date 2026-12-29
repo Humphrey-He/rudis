@@ -210,3 +210,23 @@ fn r5_recovery_protocol_bounds_rpo_and_rejects_scope_mismatch() {
         apply.rto_target.as_millis()
     );
 }
+
+#[test]
+fn r5_recovery_protocol_rejects_source_with_older_term_at_a_longer_index() {
+    let local = identity(2);
+    let source = identity(3);
+    let plan = RecoveryPlan::build(
+        local,
+        source,
+        Some(LogPosition::new(4, 10)),
+        Some(LogPosition::new(3, 12)),
+        8,
+        Duration::from_secs(30),
+    )
+    .expect("build term-divergent recovery plan");
+    assert_eq!(
+        plan.decision,
+        RecoveryDecision::Reject(RecoveryRejectReason::LogDiverged)
+    );
+    assert_eq!(plan.rpo_entries, 0);
+}

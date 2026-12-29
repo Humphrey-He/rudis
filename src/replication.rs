@@ -342,9 +342,11 @@ impl RecoveryPlan {
         let local_index = local_last.map_or(0, |position| position.index);
         let source_index = source_last.map_or(0, |position| position.index);
         if let (Some(local_position), Some(source_position)) = (local_last, source_last) {
-            if local_position.index == source_position.index
-                && local_position.term != source_position.term
-            {
+            let source_reaches_local = source_position.index >= local_position.index;
+            let terms_diverge = source_position.term < local_position.term
+                || (source_position.index == local_position.index
+                    && source_position.term != local_position.term);
+            if source_reaches_local && terms_diverge {
                 return Ok(Self {
                     decision: RecoveryDecision::Reject(RecoveryRejectReason::LogDiverged),
                     rpo_entries: 0,
