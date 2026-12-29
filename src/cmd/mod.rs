@@ -9,7 +9,7 @@ use crate::context::{
 };
 use crate::metrics::MetricsRegistry;
 use crate::namespace::{classify_key_with_limits, is_system_key, ResourceLimits};
-use crate::persistence::{AofRewriteStatus, AofWriterHandle};
+use crate::persistence::{AofRecoveryStatus, AofRewriteStatus, AofWriterHandle};
 use crate::protocol::Frame;
 use crate::storage::{
     ExpirationError, IncrementError, SetCondition, SetIfEqualError, ShardedDb, StorageError,
@@ -1142,6 +1142,13 @@ impl Dispatcher {
         self.aof
             .as_ref()
             .map(AofWriterHandle::rewrite_status)
+            .unwrap_or_default()
+    }
+
+    pub fn aof_recovery_status(&self) -> AofRecoveryStatus {
+        self.aof
+            .as_ref()
+            .map(AofWriterHandle::recovery_status)
             .unwrap_or_default()
     }
 

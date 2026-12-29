@@ -79,6 +79,27 @@ pub struct AofReplayDiagnostics {
     pub elapsed_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AofCheckpoint {
+    pub file_size_bytes: u64,
+    pub frame_count: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AofRecoveryState {
+    #[default]
+    Ready,
+    Checkpointing,
+    Rewriting,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AofRecoveryStatus {
+    pub state: AofRecoveryState,
+    pub last_checkpoint: Option<AofCheckpoint>,
+    pub last_replay: Option<AofReplayDiagnostics>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AofValidationStatus {
     Valid,
@@ -115,6 +136,8 @@ struct AofSharedState {
     last_rewrite_duration_ms: AtomicU64,
     rewrite_base_keys: ParkingMutex<HashSet<Bytes>>,
     rewrite_capture_lock: Mutex<()>,
+    frame_count: AtomicU64,
+    recovery_status: ParkingMutex<AofRecoveryStatus>,
 }
 
 impl AofSharedState {
@@ -197,7 +220,7 @@ impl AofWriter {
             .write(true)
             .open(&path)
             .await?;
-        scan_and_repair_tail(&mut file, |_, _| Ok(())).await?;
+        let replay_diagnostics = scan_and_repair_tail(&mut file, |_, _| Ok(())).await?;
         let shared = Arc::new(AofSharedState {
             rewriting: AtomicBool::new(false),
             file_size_bytes: AtomicU64::new(file.metadata().await?.len()),
@@ -205,6 +228,14 @@ impl AofWriter {
             last_rewrite_duration_ms: AtomicU64::new(0),
             rewrite_base_keys: ParkingMutex::new(HashSet::new()),
             rewrite_capture_lock: Mutex::new(()),
+            frame_count: AtomicU64::new(
+                u64::try_from(replay_diagnostics.frame_count).unwrap_or(u64::MAX),
+            ),
+            recovery_status: ParkingMutex::new(AofRecoveryStatus {
+                state: AofRecoveryState::Ready,
+                last_checkpoint: None,
+                last_replay: Some(replay_diagnostics),
+            }),
         });
         let (sender, receiver) = mpsc::channel(queue_capacity);
         let writer_task = tokio::spawn(run_writer(
@@ -238,6 +269,23 @@ pub struct AofWriterHandle {
 impl AofWriterHandle {
     pub fn rewrite_status(&self) -> AofRewriteStatus {
         self.shared.status()
+    }
+
+    pub fn recovery_status(&self) -> AofRecoveryStatus {
+        *self.shared.recovery_status.lock()
+    }
+
+    pub async fn checkpoint(&self) -> Result<AofCheckpoint, AofError> {
+        let (acknowledgement, acknowledgement_rx) = oneshot::channel();
+        self.sender
+            .send(WriterRequest::Checkpoint { acknowledgement })
+            .await
+            .map_err(|_| AofError::WriterClosed)?;
+        match acknowledgement_rx.await {
+            Ok(Ok(checkpoint)) => Ok(checkpoint),
+            Ok(Err(error)) => Err(AofError::WriterFailure(error)),
+            Err(_) => Err(AofError::WriterStopped),
+        }
     }
 
     pub async fn append(&self, frame: &Frame) -> Result<(), AofError> {
@@ -436,6 +484,9 @@ struct AppendRequest {
 
 enum WriterRequest {
     Append(AppendRequest),
+    Checkpoint {
+        acknowledgement: oneshot::Sender<Result<AofCheckpoint, String>>,
+    },
     BeginRewrite {
         acknowledgement: oneshot::Sender<Result<(), String>>,
     },
@@ -522,6 +573,12 @@ async fn run_writer(
                             Ordering::Relaxed,
                             |size| Some(size.saturating_add(batch_size)),
                         );
+                        let batch_frames = u64::try_from(pending.len()).unwrap_or(u64::MAX);
+                        let _ = shared.frame_count.fetch_update(
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                            |count| Some(count.saturating_add(batch_frames)),
+                        );
                         if let Some(buffer) = &mut rewrite_buffer {
                             buffer.extend(pending.iter().map(|request| request.bytes.clone()));
                         }
@@ -542,12 +599,58 @@ async fn run_writer(
                     }
                 }
             }
+            WriterRequest::Checkpoint { acknowledgement } => {
+                {
+                    let mut status = shared.recovery_status.lock();
+                    status.state = AofRecoveryState::Checkpointing;
+                }
+                let checkpoint_result = async {
+                    file.flush().await?;
+                    file.sync_data().await?;
+                    let replay_diagnostics =
+                        scan_and_repair_tail(&mut file, |_, _| Ok(()))
+                            .await
+                            .map_err(|error| io::Error::other(error.to_string()))?;
+                    if replay_diagnostics.repaired_tail_bytes > 0 {
+                        file.sync_data().await?;
+                    }
+                    let checkpoint = AofCheckpoint {
+                        file_size_bytes: replay_diagnostics.file_size_bytes,
+                        frame_count: u64::try_from(replay_diagnostics.frame_count)
+                            .unwrap_or(u64::MAX),
+                    };
+                    Ok::<(AofCheckpoint, AofReplayDiagnostics), io::Error>((
+                        checkpoint,
+                        replay_diagnostics,
+                    ))
+                }
+                .await;
+                let mut status = shared.recovery_status.lock();
+                status.state = AofRecoveryState::Ready;
+                match checkpoint_result {
+                    Ok((checkpoint, replay_diagnostics)) => {
+                        shared
+                            .file_size_bytes
+                            .store(checkpoint.file_size_bytes, Ordering::Relaxed);
+                        shared
+                            .frame_count
+                            .store(checkpoint.frame_count, Ordering::Relaxed);
+                        status.last_checkpoint = Some(checkpoint);
+                        status.last_replay = Some(replay_diagnostics);
+                        let _ = acknowledgement.send(Ok(checkpoint));
+                    }
+                    Err(error) => {
+                        let _ = acknowledgement.send(Err(error.to_string()));
+                    }
+                }
+            }
             WriterRequest::BeginRewrite { acknowledgement } => {
                 if rewrite_buffer.is_some() {
                     let _ = acknowledgement.send(Err("rewrite already in progress".to_owned()));
                 } else {
                     rewrite_buffer = Some(Vec::new());
                     rewrite_lifecycle.begin();
+                    shared.recovery_status.lock().state = AofRecoveryState::Rewriting;
                     let _ = acknowledgement.send(Ok(()));
                 }
             }
@@ -580,6 +683,10 @@ async fn run_writer(
                     append_rewrite_buffer(&mut temporary_file, buffer).await?;
                     temporary_file.flush().await?;
                     temporary_file.sync_all().await?;
+                    let replay_diagnostics =
+                        scan_and_repair_tail(&mut temporary_file, |_, _| Ok(()))
+                            .await
+                            .map_err(|error| io::Error::other(error.to_string()))?;
                     let file_size = temporary_file.metadata().await?.len();
                     let rename_path = temporary_path.clone();
                     let destination_path = path.clone();
@@ -588,22 +695,25 @@ async fn run_writer(
                     })
                     .await
                     .map_err(|error| io::Error::other(error.to_string()))??;
-                    Ok::<(File, u64, AofRenameOutcome), io::Error>((
+                    Ok::<(File, u64, u64, AofRenameOutcome), io::Error>((
                         temporary_file,
                         file_size,
+                        u64::try_from(replay_diagnostics.frame_count).unwrap_or(u64::MAX),
                         rename_outcome,
                     ))
                 }
                 .await;
 
                 match finish_result {
-                    Ok((replacement_file, file_size, rename_outcome)) => {
+                    Ok((replacement_file, file_size, frame_count, rename_outcome)) => {
                         // The path already points to the replacement, so keep its handle even
                         // when the parent-directory sync reports an error.
                         file = replacement_file;
                         shared.file_size_bytes.store(file_size, Ordering::Relaxed);
+                        shared.frame_count.store(frame_count, Ordering::Relaxed);
                         rewrite_buffer = None;
                         rewrite_lifecycle.finish();
+                        shared.recovery_status.lock().state = AofRecoveryState::Ready;
                         let result = rename_outcome
                             .parent_sync_error
                             .map_or(Ok(()), |error| Err(error.to_string()));
@@ -612,6 +722,7 @@ async fn run_writer(
                     Err(error) => {
                         rewrite_buffer = None;
                         rewrite_lifecycle.finish();
+                        shared.recovery_status.lock().state = AofRecoveryState::Ready;
                         let _ = acknowledgement.send(Err(error.to_string()));
                     }
                 }
@@ -619,6 +730,7 @@ async fn run_writer(
             WriterRequest::AbortRewrite { acknowledgement } => {
                 rewrite_buffer = None;
                 rewrite_lifecycle.finish();
+                shared.recovery_status.lock().state = AofRecoveryState::Ready;
                 let _ = acknowledgement.send(Ok(()));
             }
         }

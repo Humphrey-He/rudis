@@ -163,6 +163,28 @@ jobs:
           echo "::notice file=tests/r5_resource_governance.rs,line=1,title=R5 Namespace resource::$namespace"
           echo "::notice file=tests/r5_resource_governance.rs,line=1,title=R5 connection limit::$connections"
           echo "::notice file=tests/r5_resource_governance.rs,line=1,title=R5 task limit::$tasks"
+      - name: Publish R5 recovery diagnostics
+        if: success()
+        run: |
+          checkpoint=$(grep -E 'R5_AOF_CHECKPOINT ' /tmp/rudis-test.log | tail -n 1 || true)
+          status=$(grep -E 'R5_RECOVERY_STATUS ' /tmp/rudis-test.log | tail -n 1 || true)
+          restart=$(grep -E 'R5_RESTART_CONSISTENCY ' /tmp/rudis-test.log | tail -n 1 || true)
+          if [ -z "$checkpoint" ] || [ -z "$status" ] || [ -z "$restart" ]; then
+            echo "R5 recovery diagnostics were not emitted" >&2
+            exit 1
+          fi
+          {
+            echo "### R5 recovery protocol"
+            echo
+            echo "\`$checkpoint\`"
+            echo
+            echo "\`$status\`"
+            echo
+            echo "\`$restart\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice file=tests/r5_recovery.rs,line=1,title=R5 AOF checkpoint::$checkpoint"
+          echo "::notice file=tests/r5_recovery.rs,line=1,title=R5 recovery status::$status"
+          echo "::notice file=tests/r5_recovery.rs,line=1,title=R5 restart consistency::$restart"
       - name: Build release binary for Go compatibility tests
         run: cargo build --release
       - name: Download Go compatibility dependencies

@@ -25,6 +25,7 @@ use crate::{
     cmd::Dispatcher,
     metrics::{MetricsRegistry, ShardSnapshot},
     namespace::is_system_key,
+    persistence::AofRecoveryState,
     protocol::Frame,
     storage::{DataValue, KeyScanPage, KeySnapshot, ShardedDb},
     CommandExecutor,
@@ -115,17 +116,46 @@ struct OverviewResponse {
     aof_file_size_bytes: u64,
     aof_rewriting: bool,
     last_aof_rewrite_duration_ms: Option<u64>,
+    aof_recovery_state: &'static str,
+    aof_checkpoint_file_size_bytes: Option<u64>,
+    aof_checkpoint_frame_count: Option<u64>,
+    aof_replay_file_size_bytes: Option<u64>,
+    aof_replay_valid_bytes: Option<u64>,
+    aof_replay_frame_count: Option<u64>,
+    aof_replay_repaired_tail_bytes: Option<u64>,
 }
 
 async fn get_overview(State(state): State<AdminState>) -> Json<OverviewResponse> {
     let aof = state.dispatcher.aof_rewrite_status();
+    let recovery = state.dispatcher.aof_recovery_status();
     Json(OverviewResponse {
         build: crate::BUILD_INFO,
         aof_enabled: aof.enabled,
         aof_file_size_bytes: aof.file_size_bytes,
         aof_rewriting: aof.rewriting,
         last_aof_rewrite_duration_ms: aof.last_rewrite_duration_ms,
+        aof_recovery_state: recovery_state_name(recovery.state),
+        aof_checkpoint_file_size_bytes: recovery
+            .last_checkpoint
+            .map(|checkpoint| checkpoint.file_size_bytes),
+        aof_checkpoint_frame_count: recovery
+            .last_checkpoint
+            .map(|checkpoint| checkpoint.frame_count),
+        aof_replay_file_size_bytes: recovery.last_replay.map(|replay| replay.file_size_bytes),
+        aof_replay_valid_bytes: recovery.last_replay.map(|replay| replay.valid_bytes),
+        aof_replay_frame_count: recovery.last_replay.map(|replay| replay.frame_count as u64),
+        aof_replay_repaired_tail_bytes: recovery
+            .last_replay
+            .map(|replay| replay.repaired_tail_bytes),
     })
+}
+
+fn recovery_state_name(state: AofRecoveryState) -> &'static str {
+    match state {
+        AofRecoveryState::Ready => "ready",
+        AofRecoveryState::Checkpointing => "checkpointing",
+        AofRecoveryState::Rewriting => "rewriting",
+    }
 }
 
 async fn wait_for_shutdown(mut shutdown: watch::Receiver<bool>) {
@@ -159,6 +189,13 @@ struct MetricsResponse {
     namespace_resources: Vec<NamespaceResourceResponse>,
     aof_enabled: bool,
     aof_status: &'static str,
+    aof_recovery_state: &'static str,
+    aof_checkpoint_file_size_bytes: u64,
+    aof_checkpoint_frame_count: u64,
+    aof_replay_file_size_bytes: u64,
+    aof_replay_valid_bytes: u64,
+    aof_replay_frame_count: u64,
+    aof_replay_repaired_tail_bytes: u64,
     shards: Vec<ShardMetricsResponse>,
 }
 
@@ -268,6 +305,9 @@ async fn get_metrics(State(state): State<AdminState>) -> Json<MetricsResponse> {
             memory_bytes: shard.memory_bytes,
         })
         .collect();
+    let recovery = state.dispatcher.aof_recovery_status();
+    let checkpoint = recovery.last_checkpoint.unwrap_or_default();
+    let replay = recovery.last_replay.unwrap_or_default();
 
     Json(MetricsResponse {
         qps,
@@ -306,6 +346,13 @@ async fn get_metrics(State(state): State<AdminState>) -> Json<MetricsResponse> {
         } else {
             "disabled"
         },
+        aof_recovery_state: recovery_state_name(recovery.state),
+        aof_checkpoint_file_size_bytes: checkpoint.file_size_bytes,
+        aof_checkpoint_frame_count: checkpoint.frame_count,
+        aof_replay_file_size_bytes: replay.file_size_bytes,
+        aof_replay_valid_bytes: replay.valid_bytes,
+        aof_replay_frame_count: replay.frame_count as u64,
+        aof_replay_repaired_tail_bytes: replay.repaired_tail_bytes,
         shards,
     })
 }
@@ -481,6 +528,61 @@ fn render_prometheus_metrics(state: &AdminState) -> String {
     body.push_str("# HELP rudis_aof_enabled Whether AOF is enabled.\n");
     body.push_str("# TYPE rudis_aof_enabled gauge\n");
     let _ = writeln!(body, "rudis_aof_enabled {}", u8::from(state.aof_enabled));
+
+    let recovery = state.dispatcher.aof_recovery_status();
+    let checkpoint = recovery.last_checkpoint.unwrap_or_default();
+    let replay = recovery.last_replay.unwrap_or_default();
+    body.push_str("# HELP rudis_aof_recovery_state Current AOF recovery state, one-hot encoded by state label.\n");
+    body.push_str("# TYPE rudis_aof_recovery_state gauge\n");
+    for state_name in ["ready", "checkpointing", "rewriting"] {
+        let value = u8::from(recovery_state_name(recovery.state) == state_name);
+        let _ = writeln!(
+            body,
+            "rudis_aof_recovery_state{{state=\"{state_name}\"}} {value}"
+        );
+    }
+    body.push_str(
+        "# HELP rudis_aof_checkpoint_file_size_bytes File size at the last AOF checkpoint.\n",
+    );
+    body.push_str("# TYPE rudis_aof_checkpoint_file_size_bytes gauge\n");
+    let _ = writeln!(
+        body,
+        "rudis_aof_checkpoint_file_size_bytes {}",
+        checkpoint.file_size_bytes
+    );
+    body.push_str("# HELP rudis_aof_checkpoint_frames Frame count at the last AOF checkpoint.\n");
+    body.push_str("# TYPE rudis_aof_checkpoint_frames gauge\n");
+    let _ = writeln!(
+        body,
+        "rudis_aof_checkpoint_frames {}",
+        checkpoint.frame_count
+    );
+    body.push_str(
+        "# HELP rudis_aof_replay_file_size_bytes File size observed during the last replay.\n",
+    );
+    body.push_str("# TYPE rudis_aof_replay_file_size_bytes gauge\n");
+    let _ = writeln!(
+        body,
+        "rudis_aof_replay_file_size_bytes {}",
+        replay.file_size_bytes
+    );
+    body.push_str(
+        "# HELP rudis_aof_replay_valid_bytes Valid bytes consumed during the last replay.\n",
+    );
+    body.push_str("# TYPE rudis_aof_replay_valid_bytes gauge\n");
+    let _ = writeln!(body, "rudis_aof_replay_valid_bytes {}", replay.valid_bytes);
+    body.push_str("# HELP rudis_aof_replay_frames Frames applied during the last replay.\n");
+    body.push_str("# TYPE rudis_aof_replay_frames gauge\n");
+    let _ = writeln!(body, "rudis_aof_replay_frames {}", replay.frame_count);
+    body.push_str(
+        "# HELP rudis_aof_replay_repaired_tail_bytes Bytes removed from an incomplete AOF tail.\n",
+    );
+    body.push_str("# TYPE rudis_aof_replay_repaired_tail_bytes gauge\n");
+    let _ = writeln!(
+        body,
+        "rudis_aof_replay_repaired_tail_bytes {}",
+        replay.repaired_tail_bytes
+    );
 
     body
 }
@@ -1196,6 +1298,13 @@ mod tests {
                 "aof_file_size_bytes": 0,
                 "aof_rewriting": false,
                 "last_aof_rewrite_duration_ms": null,
+                "aof_recovery_state": "ready",
+                "aof_checkpoint_file_size_bytes": null,
+                "aof_checkpoint_frame_count": null,
+                "aof_replay_file_size_bytes": null,
+                "aof_replay_valid_bytes": null,
+                "aof_replay_frame_count": null,
+                "aof_replay_repaired_tail_bytes": null,
             })
         );
     }
