@@ -26,7 +26,11 @@ fn temporary_path(label: &str) -> PathBuf {
     ))
 }
 
-async fn write_checkpoint(path: &Path, count: usize) -> (Vec<Bytes>, AofCheckpoint) {
+async fn write_checkpoint(
+    path: &Path,
+    count: usize,
+    abnormal_shutdown: bool,
+) -> (Vec<Bytes>, AofCheckpoint) {
     let (writer, task) = AofWriter::start(path, AppendFsync::Always, 64)
         .await
         .expect("start checkpoint writer");
@@ -52,16 +56,21 @@ async fn write_checkpoint(path: &Path, count: usize) -> (Vec<Bytes>, AofCheckpoi
     assert_eq!(status.last_checkpoint, Some(checkpoint));
     drop(dispatcher);
     drop(writer);
-    task.await
-        .expect("join checkpoint writer")
-        .expect("checkpoint writer should finish");
+    if abnormal_shutdown {
+        task.abort();
+        let _ = task.await;
+    } else {
+        task.await
+            .expect("join checkpoint writer")
+            .expect("checkpoint writer should finish");
+    }
     (keys, checkpoint)
 }
 
 #[tokio::test]
 async fn r5_aof_checkpoint_records_replay_offset_and_frame_count() {
     let path = temporary_path("checkpoint");
-    let (_keys, checkpoint) = write_checkpoint(&path, 64).await;
+    let (_keys, checkpoint) = write_checkpoint(&path, 64, false).await;
     let diagnostics =
         replay_with_diagnostics(&path, |_| Frame::SimpleString(Bytes::from_static(b"OK")))
             .await
@@ -85,7 +94,7 @@ async fn r5_aof_checkpoint_records_replay_offset_and_frame_count() {
 #[tokio::test]
 async fn r5_recovery_status_repairs_incomplete_tail_and_returns_valid_file() {
     let path = temporary_path("status");
-    let (_keys, _) = write_checkpoint(&path, 8).await;
+    let (_keys, _) = write_checkpoint(&path, 8, false).await;
     let original_size = fs::metadata(&path).await.expect("read AOF metadata").len();
     fs::write(&path, {
         let mut contents = fs::read(&path).await.expect("read AOF");
@@ -123,7 +132,7 @@ async fn r5_recovery_status_repairs_incomplete_tail_and_returns_valid_file() {
 #[tokio::test]
 async fn r5_abnormal_restart_preserves_checkpointed_values() {
     let path = temporary_path("restart");
-    let (keys, _) = write_checkpoint(&path, 32).await;
+    let (keys, _) = write_checkpoint(&path, 32, true).await;
     let database = Arc::new(ShardedDb::new(8).expect("create restarted database"));
     let dispatcher = Dispatcher::new(Arc::clone(&database));
     let diagnostics = replay_with_diagnostics(&path, |frame| dispatcher.execute_sync(frame))

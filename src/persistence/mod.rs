@@ -574,7 +574,7 @@ async fn run_writer(
                             |size| Some(size.saturating_add(batch_size)),
                         );
                         let batch_frames = u64::try_from(pending.len()).unwrap_or(u64::MAX);
-                        let _ = shared.frame_count.fetch_update(
+                        let _ = shared.frame_count.try_update(
                             Ordering::Relaxed,
                             Ordering::Relaxed,
                             |count| Some(count.saturating_add(batch_frames)),
