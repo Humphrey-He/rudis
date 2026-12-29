@@ -24,9 +24,7 @@ use tokio::{net::TcpListener, sync::watch};
 use crate::{
     cmd::Dispatcher,
     metrics::{MetricsRegistry, ShardSnapshot},
-    namespace::{
-        is_system_key, parse_namespace, MAX_CONTEXT_IDENTIFIER_BYTES, MAX_MESSAGE_CONTENT_BYTES,
-    },
+    namespace::{is_system_key, parse_namespace},
     persistence::AofRecoveryState,
     protocol::Frame,
     storage::{DataValue, KeyScanPage, KeySnapshot, ShardedDb},
@@ -36,6 +34,9 @@ use crate::{
 #[derive(RustEmbed)]
 #[folder = "web/dist/"]
 struct WebAssets;
+
+const GATEWAY_MAX_CONTEXT_IDENTIFIER_BYTES: usize = 256;
+const GATEWAY_MAX_MESSAGE_CONTENT_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
 pub struct AdminState {
@@ -160,13 +161,13 @@ fn gateway_request_ids(headers: &HeaderMap) -> (String, String) {
     let request_id = headers
         .get("x-request-id")
         .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty() && value.len() <= MAX_CONTEXT_IDENTIFIER_BYTES)
+        .filter(|value| !value.is_empty() && value.len() <= GATEWAY_MAX_CONTEXT_IDENTIFIER_BYTES)
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| format!("rudis-{}", unix_time_ms()));
     let trace_id = headers
         .get("x-trace-id")
         .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty() && value.len() <= MAX_CONTEXT_IDENTIFIER_BYTES)
+        .filter(|value| !value.is_empty() && value.len() <= GATEWAY_MAX_CONTEXT_IDENTIFIER_BYTES)
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| request_id.clone());
     (request_id, trace_id)
@@ -235,22 +236,24 @@ async fn gateway_append_message(
     Json(request): Json<GatewayMessageRequest>,
 ) -> Result<Json<GatewayResponse>, ApiError> {
     validate_gateway_namespace(&session_key)?;
-    if request.content.len() > MAX_MESSAGE_CONTENT_BYTES {
+    if request.content.len() > GATEWAY_MAX_MESSAGE_CONTENT_BYTES {
         return Err(ApiError::unprocessable("content exceeds the context limit"));
     }
-    if request.message_id.is_empty() || request.message_id.len() > MAX_CONTEXT_IDENTIFIER_BYTES {
+    if request.message_id.is_empty()
+        || request.message_id.len() > GATEWAY_MAX_CONTEXT_IDENTIFIER_BYTES
+    {
         return Err(ApiError::bad_request(
             "message_id is outside the supported range",
         ));
     }
-    if request.role.is_empty() || request.role.len() > MAX_CONTEXT_IDENTIFIER_BYTES {
+    if request.role.is_empty() || request.role.len() > GATEWAY_MAX_CONTEXT_IDENTIFIER_BYTES {
         return Err(ApiError::bad_request("role is outside the supported range"));
     }
     if request.evidence_ids.len() > 64
         || request
             .evidence_ids
             .iter()
-            .any(|value| value.is_empty() || value.len() > MAX_CONTEXT_IDENTIFIER_BYTES)
+            .any(|value| value.is_empty() || value.len() > GATEWAY_MAX_CONTEXT_IDENTIFIER_BYTES)
     {
         return Err(ApiError::bad_request(
             "evidence_ids exceed the supported range",
@@ -331,7 +334,7 @@ async fn gateway_acquire_lease(
     Json(request): Json<GatewayLeaseRequest>,
 ) -> Result<Json<GatewayResponse>, ApiError> {
     validate_gateway_namespace(&request.resource)?;
-    if request.owner.is_empty() || request.owner.len() > MAX_CONTEXT_IDENTIFIER_BYTES {
+    if request.owner.is_empty() || request.owner.len() > GATEWAY_MAX_CONTEXT_IDENTIFIER_BYTES {
         return Err(ApiError::bad_request(
             "owner is outside the supported range",
         ));
@@ -406,7 +409,7 @@ fn validate_gateway_namespace(value: &str) -> Result<(), ApiError> {
 }
 
 fn validate_gateway_identifier(value: &str, name: &str) -> Result<(), ApiError> {
-    if value.is_empty() || value.len() > MAX_CONTEXT_IDENTIFIER_BYTES {
+    if value.is_empty() || value.len() > GATEWAY_MAX_CONTEXT_IDENTIFIER_BYTES {
         return Err(ApiError::bad_request(format!(
             "{name} is outside the supported range"
         )));
