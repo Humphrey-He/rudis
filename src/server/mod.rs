@@ -1,12 +1,23 @@
 use crate::{
     metrics::MetricsRegistry,
     protocol::Decoder,
-    replication::{HeartbeatMessage, NodeId, NodeIdentity, HEARTBEAT_WIRE_LEN},
+    replication::{
+        FailureDetector, FailureState, HeartbeatMessage, NodeId, NodeIdentity,
+        HEARTBEAT_WIRE_LEN,
+    },
     CommandExecutor,
 };
 use crate::{protocol::Frame, CommandExecution};
 use bytes::BytesMut;
-use std::{future::Future, io, net::SocketAddr, sync::Arc};
+use std::{
+    future::Future,
+    io,
+    net::SocketAddr,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc,
+    },
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -98,6 +109,67 @@ pub async fn probe_peer_once(
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "heartbeat probe timed out"))??;
     Ok(response)
+}
+
+/// Monitor one configured peer over the dedicated heartbeat transport.
+pub async fn monitor_peer_heartbeat(
+    local: NodeIdentity,
+    peer_addr: SocketAddr,
+    peer_id: NodeId,
+    state: Arc<AtomicU8>,
+    interval_duration: std::time::Duration,
+    suspect_after: std::time::Duration,
+    down_after: std::time::Duration,
+    mut shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    if interval_duration.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "heartbeat interval must be greater than zero",
+        ));
+    }
+    let expected_peer = NodeIdentity {
+        cluster_id: local.cluster_id,
+        node_id: peer_id,
+        incarnation: 1,
+    };
+    let mut detector = FailureDetector::new(expected_peer, suspect_after, down_after)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    let probe_timeout = interval_duration.max(std::time::Duration::from_millis(250));
+    let mut interval = tokio::time::interval(interval_duration);
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow_and_update() {
+                    break;
+                }
+            }
+            _ = interval.tick() => {
+                let now = std::time::Instant::now();
+                if let Ok(identity) = probe_peer_once(
+                    peer_addr,
+                    local,
+                    peer_id,
+                    probe_timeout,
+                ).await {
+                    let _ = detector.observe(identity, now);
+                }
+                state.store(
+                    failure_state_value(detector.state_at(std::time::Instant::now())),
+                    Ordering::Relaxed,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn failure_state_value(state: FailureState) -> u8 {
+    match state {
+        FailureState::Alive => 0,
+        FailureState::Suspect => 1,
+        FailureState::Down => 2,
+    }
 }
 
 /// Serve heartbeat frames on a dedicated TCP listener.
@@ -509,8 +581,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        probe_peer_once, serve_heartbeat, serve_with_metrics_and_limits, write_response,
-        ServerLimits,
+        monitor_peer_heartbeat, probe_peer_once, serve_heartbeat, serve_with_metrics_and_limits,
+        write_response, ServerLimits,
     };
     use crate::{
         cmd::Dispatcher,
@@ -524,7 +596,7 @@ mod tests {
         io,
         pin::Pin,
         sync::{
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicU8, Ordering},
             Mutex,
         },
         task::{Context, Poll},
@@ -1260,6 +1332,68 @@ mod tests {
 
         shutdown_tx.send(true).unwrap();
         timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn heartbeat_monitor_transitions_from_alive_to_down() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_identity = heartbeat_identity(9, 2);
+        let client_identity = heartbeat_identity(9, 1);
+        let (server_shutdown_tx, server_shutdown_rx) = watch::channel(false);
+        let server_task = tokio::spawn(serve_heartbeat(
+            listener,
+            server_identity,
+            server_shutdown_rx,
+        ));
+        let state = Arc::new(AtomicU8::new(1));
+        let (monitor_shutdown_tx, monitor_shutdown_rx) = watch::channel(false);
+        let monitor_task = tokio::spawn(monitor_peer_heartbeat(
+            client_identity,
+            address,
+            server_identity.node_id,
+            Arc::clone(&state),
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+            Duration::from_millis(60),
+            monitor_shutdown_rx,
+        ));
+
+        timeout(Duration::from_secs(1), async {
+            loop {
+                if state.load(Ordering::Relaxed) == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        server_shutdown_tx.send(true).unwrap();
+        timeout(Duration::from_secs(1), server_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        timeout(Duration::from_secs(1), async {
+            loop {
+                if state.load(Ordering::Relaxed) == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        monitor_shutdown_tx.send(true).unwrap();
+        timeout(Duration::from_secs(1), monitor_task)
             .await
             .unwrap()
             .unwrap()

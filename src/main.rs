@@ -230,7 +230,20 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let local = node_identity;
         let shutdown = shutdown_rx.clone();
         Some(tokio::spawn(async move {
-            run_peer_heartbeat(local, peer, state, heartbeat_interval, shutdown).await
+            if let Err(error) = server::monitor_peer_heartbeat(
+                local,
+                peer.addr,
+                peer.node_id,
+                state,
+                heartbeat_interval,
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+                shutdown,
+            )
+            .await
+            {
+                tracing::warn!(error = %error, "peer heartbeat monitor stopped");
+            }
         }))
     } else {
         let state = Arc::clone(&failure_state);
@@ -362,57 +375,6 @@ async fn run_local_liveness(
                 let now = Instant::now();
                 let _ = detector.observe(identity, now);
                 state.store(failure_state_value(detector.state_at(now)), Ordering::Relaxed);
-            }
-        }
-    }
-}
-
-async fn run_peer_heartbeat(
-    local: rudis::replication::NodeIdentity,
-    peer: HeartbeatPeer,
-    state: Arc<AtomicU8>,
-    interval_duration: Duration,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    let expected_peer = rudis::replication::NodeIdentity {
-        cluster_id: local.cluster_id,
-        node_id: peer.node_id,
-        incarnation: 1,
-    };
-    let mut detector = match FailureDetector::new(
-        expected_peer,
-        Duration::from_secs(5),
-        Duration::from_secs(10),
-    ) {
-        Ok(detector) => detector,
-        Err(error) => {
-            tracing::warn!(error = %error, "peer heartbeat detector stopped");
-            return;
-        }
-    };
-    let probe_timeout = interval_duration.max(Duration::from_millis(250));
-    let mut interval = tokio::time::interval(interval_duration);
-    loop {
-        tokio::select! {
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow_and_update() {
-                    break;
-                }
-            }
-            _ = interval.tick() => {
-                let now = Instant::now();
-                if let Ok(identity) = server::probe_peer_once(
-                    peer.addr,
-                    local,
-                    peer.node_id,
-                    probe_timeout,
-                ).await {
-                    let _ = detector.observe(identity, now);
-                }
-                state.store(
-                    failure_state_value(detector.state_at(Instant::now())),
-                    Ordering::Relaxed,
-                );
             }
         }
     }
