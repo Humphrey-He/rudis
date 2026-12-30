@@ -68,10 +68,11 @@ jobs:
           while IFS= read -r path; do
             echo "::error file=$path,line=1::rustfmt changed this file"
           done < <(git diff --name-only -- src/main.rs src/server/mod.rs src/admin/mod.rs src/replication.rs tests/r5_replication_protocol.rs)
-          git diff -- src/main.rs | sed -n '1,120p' | tr -d '\r' | while IFS= read -r line; do
-            escaped=$(printf '%s' "$line" | sed -e 's/%/%25/g' -e 's/::/%3A%3A/g')
-            echo "::error file=src/main.rs,line=1::$escaped"
-          done
+          diff=$(git diff -- src/main.rs | sed -n '1,160p' | tr '\n' ' ')
+          diff=${diff//'%'/'%25'}
+          diff=${diff//$'\r'/'%0D'}
+          diff=${diff//$'\n'/'%0A'}
+          echo "::error file=src/main.rs,line=1::$diff"
       - name: Run Clippy
         run: |
           set -o pipefail
