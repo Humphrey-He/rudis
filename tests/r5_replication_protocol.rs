@@ -1,8 +1,8 @@
 use bytes::Bytes;
 use rudis::replication::{
-    FailureDetector, FailureState, LogEntryKind, LogPosition, NodeId, NodeIdentity,
-    RecoveryDecision, RecoveryPlan, RecoveryProtocol, RecoveryRejectReason, ReplicationError,
-    ReplicationLog, ReplicationLogEntry,
+    FailureDetector, FailureState, HeartbeatMessage, LogEntryKind, LogPosition, NodeId,
+    NodeIdentity, RecoveryDecision, RecoveryPlan, RecoveryProtocol, RecoveryRejectReason,
+    ReplicationError, ReplicationLog, ReplicationLogEntry, HEARTBEAT_WIRE_LEN,
 };
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,59 @@ fn identity(node_seed: u8) -> NodeIdentity {
         node_id: node(node_seed),
         incarnation: 1,
     }
+}
+
+#[test]
+fn r5_heartbeat_wire_round_trips_identity_and_rejects_corruption() {
+    let identity = NodeIdentity {
+        cluster_id: node(1),
+        node_id: node(2),
+        incarnation: 7,
+    };
+    let message = HeartbeatMessage::new(identity).expect("create heartbeat message");
+    let encoded = message.encode();
+    assert_eq!(encoded.len(), HEARTBEAT_WIRE_LEN);
+    assert_eq!(HeartbeatMessage::decode(&encoded).unwrap().identity(), identity);
+
+    let mut bad_magic = encoded;
+    bad_magic[0] ^= 1;
+    assert_eq!(
+        HeartbeatMessage::decode(&bad_magic),
+        Err(ReplicationError::InvalidHeartbeatMagic)
+    );
+
+    let mut bad_version = encoded;
+    bad_version[8] = 2;
+    assert_eq!(
+        HeartbeatMessage::decode(&bad_version),
+        Err(ReplicationError::UnsupportedHeartbeatVersion { version: 2 })
+    );
+    assert_eq!(
+        HeartbeatMessage::decode(&encoded[..encoded.len() - 1]),
+        Err(ReplicationError::InvalidHeartbeatLength {
+            expected: HEARTBEAT_WIRE_LEN,
+            actual: HEARTBEAT_WIRE_LEN - 1,
+        })
+    );
+    let mut trailing = Vec::from(encoded);
+    trailing.push(0);
+    assert_eq!(
+        HeartbeatMessage::decode(&trailing),
+        Err(ReplicationError::InvalidHeartbeatLength {
+            expected: HEARTBEAT_WIRE_LEN,
+            actual: HEARTBEAT_WIRE_LEN + 1,
+        })
+    );
+
+    let zero = NodeIdentity {
+        cluster_id: NodeId::default(),
+        node_id: node(2),
+        incarnation: 1,
+    };
+    assert_eq!(
+        HeartbeatMessage::new(zero),
+        Err(ReplicationError::InvalidIdentity)
+    );
 }
 
 fn entry(term: u64, index: u64, payload: &'static [u8]) -> ReplicationLogEntry {

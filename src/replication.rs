@@ -2,6 +2,10 @@ use bytes::Bytes;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
+pub const HEARTBEAT_WIRE_LEN: usize = 49;
+const HEARTBEAT_MAGIC: &[u8; 8] = b"RUDIS-HB";
+const HEARTBEAT_VERSION: u8 = 1;
+
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct NodeId([u8; 16]);
 
@@ -35,6 +39,67 @@ impl NodeIdentity {
             return Err(ReplicationError::InvalidIncarnation);
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HeartbeatMessage {
+    identity: NodeIdentity,
+}
+
+impl HeartbeatMessage {
+    pub fn new(identity: NodeIdentity) -> Result<Self, ReplicationError> {
+        identity.validate()?;
+        Ok(Self { identity })
+    }
+
+    pub const fn identity(self) -> NodeIdentity {
+        self.identity
+    }
+
+    pub fn encode(self) -> [u8; HEARTBEAT_WIRE_LEN] {
+        let identity = self.identity;
+        let mut bytes = [0_u8; HEARTBEAT_WIRE_LEN];
+        bytes[..HEARTBEAT_MAGIC.len()].copy_from_slice(HEARTBEAT_MAGIC);
+        bytes[HEARTBEAT_MAGIC.len()] = HEARTBEAT_VERSION;
+        let cluster_start = HEARTBEAT_MAGIC.len() + 1;
+        let node_start = cluster_start + 16;
+        let incarnation_start = node_start + 16;
+        bytes[cluster_start..node_start].copy_from_slice(&identity.cluster_id.as_bytes());
+        bytes[node_start..incarnation_start].copy_from_slice(&identity.node_id.as_bytes());
+        bytes[incarnation_start..].copy_from_slice(&identity.incarnation.to_be_bytes());
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ReplicationError> {
+        if bytes.len() != HEARTBEAT_WIRE_LEN {
+            return Err(ReplicationError::InvalidHeartbeatLength {
+                expected: HEARTBEAT_WIRE_LEN,
+                actual: bytes.len(),
+            });
+        }
+        if &bytes[..HEARTBEAT_MAGIC.len()] != HEARTBEAT_MAGIC {
+            return Err(ReplicationError::InvalidHeartbeatMagic);
+        }
+        if bytes[HEARTBEAT_MAGIC.len()] != HEARTBEAT_VERSION {
+            return Err(ReplicationError::UnsupportedHeartbeatVersion {
+                version: bytes[HEARTBEAT_MAGIC.len()],
+            });
+        }
+        let cluster_start = HEARTBEAT_MAGIC.len() + 1;
+        let node_start = cluster_start + 16;
+        let incarnation_start = node_start + 16;
+        let mut cluster_id = [0_u8; 16];
+        let mut node_id = [0_u8; 16];
+        cluster_id.copy_from_slice(&bytes[cluster_start..node_start]);
+        node_id.copy_from_slice(&bytes[node_start..incarnation_start]);
+        let mut incarnation = [0_u8; 8];
+        incarnation.copy_from_slice(&bytes[incarnation_start..]);
+        Self::new(NodeIdentity {
+            cluster_id: NodeId::from_bytes(cluster_id),
+            node_id: NodeId::from_bytes(node_id),
+            incarnation: u64::from_be_bytes(incarnation),
+        })
     }
 }
 
@@ -446,6 +511,12 @@ pub enum ReplicationError {
     IdentityMismatch,
     #[error("heartbeat incarnation is stale")]
     StaleIncarnation,
+    #[error("heartbeat frame length must be {expected} bytes, got {actual}")]
+    InvalidHeartbeatLength { expected: usize, actual: usize },
+    #[error("heartbeat frame magic is invalid")]
+    InvalidHeartbeatMagic,
+    #[error("heartbeat frame version {version} is unsupported")]
+    UnsupportedHeartbeatVersion { version: u8 },
 }
 
 fn checksum(position: LogPosition, leader_id: NodeId, kind: LogEntryKind, payload: &[u8]) -> u64 {
