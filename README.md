@@ -45,6 +45,14 @@ Open the administration UI on its default loopback address at `http://127.0.0.1:
 
 Use `--help` to see all server options. `--maxmemory` sets the approximate total value-storage budget. `--admin-addr` configures the UI listener, which must remain loopback-bound.
 
+### R5 peer heartbeat
+
+Rudis can monitor one configured peer through a dedicated TCP heartbeat listener. The heartbeat frame carries the cluster ID, node ID, and incarnation. It uses a separate port from Redis RESP2 traffic, so command parsing and pipeline execution keep their existing path.
+
+Configure a node to answer heartbeat probes with `--heartbeat-listen 127.0.0.1:16379`. Configure a monitoring node with `--heartbeat-peer <32-hex-node-id>@127.0.0.1:16379`. `--heartbeat-interval-ms` controls the probe interval and defaults to 1000 milliseconds. The peer node ID comes from the node's persisted identity and the cluster ID must match both nodes. Configure the peer option on both nodes when bidirectional monitoring is required.
+
+The Admin overview and metrics expose `failure_state_scope` as `peer` when peer monitoring is configured. The current stage supports one peer per process and liveness monitoring. R5 recovery remains an internal Rudis protocol, while Redis REPLICAOF, PSYNC, and Cluster wire protocols remain outside the compatibility boundary.
+
 ## Build and release provenance
 
 `build.rs` embeds the commit, dirty state, UTC build time, Cargo profile and target triple. Read the same immutable metadata through `rudis --version` / `rudis -V`, RESP2 `INFO` / `INFO server`, or Admin `GET /api/overview`. The UI footer displays the short commit and highlights dirty builds. Git and the clock are queried only while compiling; ordinary KV/Stream execution is unchanged, and INFO borrows a static response payload.
