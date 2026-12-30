@@ -110,18 +110,23 @@ pub async fn probe_peer_once(
     Ok(response)
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct HeartbeatMonitorConfig {
+    pub interval: std::time::Duration,
+    pub suspect_after: std::time::Duration,
+    pub down_after: std::time::Duration,
+}
+
 /// Monitor one configured peer over the dedicated heartbeat transport.
 pub async fn monitor_peer_heartbeat(
     local: NodeIdentity,
     peer_addr: SocketAddr,
     peer_id: NodeId,
     state: Arc<AtomicU8>,
-    interval_duration: std::time::Duration,
-    suspect_after: std::time::Duration,
-    down_after: std::time::Duration,
+    config: HeartbeatMonitorConfig,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
-    if interval_duration.is_zero() {
+    if config.interval.is_zero() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "heartbeat interval must be greater than zero",
@@ -132,10 +137,14 @@ pub async fn monitor_peer_heartbeat(
         node_id: peer_id,
         incarnation: 1,
     };
-    let mut detector = FailureDetector::new(expected_peer, suspect_after, down_after)
+    let mut detector = FailureDetector::new(
+        expected_peer,
+        config.suspect_after,
+        config.down_after,
+    )
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
-    let probe_timeout = interval_duration.max(std::time::Duration::from_millis(250));
-    let mut interval = tokio::time::interval(interval_duration);
+    let probe_timeout = config.interval.max(std::time::Duration::from_millis(250));
+    let mut interval = tokio::time::interval(config.interval);
     loop {
         tokio::select! {
             changed = shutdown.changed() => {
@@ -581,7 +590,7 @@ where
 mod tests {
     use super::{
         monitor_peer_heartbeat, probe_peer_once, serve_heartbeat, serve_with_metrics_and_limits,
-        write_response, ServerLimits,
+        HeartbeatMonitorConfig, write_response, ServerLimits,
     };
     use crate::{
         cmd::Dispatcher,
@@ -1356,9 +1365,11 @@ mod tests {
             address,
             server_identity.node_id,
             Arc::clone(&state),
-            Duration::from_millis(10),
-            Duration::from_millis(20),
-            Duration::from_millis(60),
+            HeartbeatMonitorConfig {
+                interval: Duration::from_millis(10),
+                suspect_after: Duration::from_millis(20),
+                down_after: Duration::from_millis(60),
+            },
             monitor_shutdown_rx,
         ));
 

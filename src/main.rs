@@ -235,9 +235,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 peer.addr,
                 peer.node_id,
                 state,
-                heartbeat_interval,
-                Duration::from_secs(5),
-                Duration::from_secs(10),
+                server::HeartbeatMonitorConfig {
+                    interval: heartbeat_interval,
+                    suspect_after: Duration::from_secs(5),
+                    down_after: Duration::from_secs(10),
+                },
                 shutdown,
             )
             .await
