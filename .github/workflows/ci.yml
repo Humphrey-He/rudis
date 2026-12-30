@@ -73,6 +73,11 @@ jobs:
           diff=${diff//$'\r'/'%0D'}
           diff=${diff//$'\n'/'%0A'}
           echo "::error file=src/main.rs,line=1::$diff"
+          server_diff=$(git diff -- src/server/mod.rs | sed -n '1,160p' | tr '\n' ' ')
+          server_diff=${server_diff//'%'/'%25'}
+          server_diff=${server_diff//$'\r'/'%0D'}
+          server_diff=${server_diff//$'\n'/'%0A'}
+          echo "::error file=src/server/mod.rs,line=1::$server_diff"
       - name: Run Clippy
         run: |
           set -o pipefail
