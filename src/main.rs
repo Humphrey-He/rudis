@@ -19,10 +19,7 @@ use rudis::{
     server::ServerLimits,
     storage::ShardedDb,
 };
-use tokio::{
-    net::TcpListener,
-    sync::watch,
-};
+use tokio::{net::TcpListener, sync::watch};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -422,7 +419,10 @@ async fn run_peer_heartbeat(
                 ).await {
                     let _ = detector.observe(identity, now);
                 }
-                state.store(failure_state_value(detector.state_at(Instant::now())), Ordering::Relaxed);
+                state.store(
+                    failure_state_value(detector.state_at(Instant::now())),
+                    Ordering::Relaxed,
+                );
             }
         }
     }
