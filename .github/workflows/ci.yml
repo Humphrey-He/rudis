@@ -54,6 +54,20 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Publish Rustfmt diagnostics
+        if: failure()
+        run: |
+          cargo fmt --all
+          {
+            echo "### Rustfmt diagnostics"
+            echo
+            echo '```diff'
+            git diff -- src/main.rs src/server/mod.rs src/admin/mod.rs src/replication.rs tests/r5_replication_protocol.rs | sed -n '1,360p'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          while IFS= read -r path; do
+            echo "::error file=$path,line=1::rustfmt changed this file"
+          done < <(git diff --name-only -- src/main.rs src/server/mod.rs src/admin/mod.rs src/replication.rs tests/r5_replication_protocol.rs)
       - name: Run Clippy
         run: |
           set -o pipefail
