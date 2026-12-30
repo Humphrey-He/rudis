@@ -1,4 +1,9 @@
-use crate::{metrics::MetricsRegistry, protocol::Decoder, CommandExecutor};
+use crate::{
+    metrics::MetricsRegistry,
+    protocol::Decoder,
+    replication::{HeartbeatMessage, NodeId, NodeIdentity, HEARTBEAT_WIRE_LEN},
+    CommandExecutor,
+};
 use crate::{protocol::Frame, CommandExecution};
 use bytes::BytesMut;
 use std::{future::Future, io, net::SocketAddr, sync::Arc};
@@ -7,6 +12,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::{watch, OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
+    time::timeout,
 };
 
 const READ_BUFFER_CAPACITY: usize = 16 * 1024;
@@ -52,6 +58,115 @@ pub async fn run(
     shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
     run_with_limits(addr, executor, shutdown, ServerLimits::default()).await
+}
+
+/// Probe a configured peer over the dedicated heartbeat transport.
+///
+/// This path is intentionally separate from the Redis RESP listener so peer
+/// liveness checks cannot add work to the command hot path.
+pub async fn probe_peer_once(
+    peer_addr: SocketAddr,
+    local: NodeIdentity,
+    expected_peer: NodeId,
+    timeout_duration: std::time::Duration,
+) -> io::Result<NodeIdentity> {
+    let request = HeartbeatMessage::new(local)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    let response = timeout(timeout_duration, async {
+        let mut stream = TcpStream::connect(peer_addr).await?;
+        stream.write_all(&request.encode()).await?;
+        stream.flush().await?;
+        let mut bytes = [0_u8; HEARTBEAT_WIRE_LEN];
+        stream.read_exact(&mut bytes).await?;
+        let heartbeat = HeartbeatMessage::decode(&bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+        let identity = heartbeat.identity();
+        if identity.cluster_id != local.cluster_id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "heartbeat cluster identity mismatch",
+            ));
+        }
+        if identity.node_id != expected_peer {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "heartbeat peer identity mismatch",
+            ));
+        }
+        Ok(identity)
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "heartbeat probe timed out"))??;
+    Ok(response)
+}
+
+/// Serve heartbeat frames on a dedicated TCP listener.
+pub async fn serve_heartbeat(
+    listener: TcpListener,
+    local: NodeIdentity,
+    mut shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    let response = HeartbeatMessage::new(local)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?
+        .encode();
+    let mut connections = JoinSet::new();
+    let mut is_shutting_down = *shutdown.borrow_and_update();
+    while !is_shutting_down || !connections.is_empty() {
+        tokio::select! {
+            changed = shutdown.changed(), if !is_shutting_down => {
+                if changed.is_err() || *shutdown.borrow_and_update() {
+                    is_shutting_down = true;
+                }
+            }
+            accepted = listener.accept(), if !is_shutting_down => {
+                let (stream, _) = accepted?;
+                connections.spawn(handle_heartbeat_connection(stream, response, local.cluster_id));
+            }
+            completed = connections.join_next(), if !connections.is_empty() => {
+                if let Some(result) = completed {
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            tracing::debug!(error = %error, "heartbeat connection failed");
+                        }
+                        Err(error) => {
+                            tracing::debug!(error = %error, "heartbeat connection task failed");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    while let Some(result) = connections.join_next().await {
+        if let Err(error) = result {
+            tracing::debug!(error = %error, "heartbeat connection task failed during shutdown");
+        }
+    }
+    Ok(())
+}
+
+async fn handle_heartbeat_connection(
+    mut stream: TcpStream,
+    response: [u8; HEARTBEAT_WIRE_LEN],
+    local_cluster_id: NodeId,
+) -> io::Result<()> {
+    let mut request = [0_u8; HEARTBEAT_WIRE_LEN];
+    timeout(
+        std::time::Duration::from_secs(5),
+        stream.read_exact(&mut request),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "heartbeat request timed out"))??;
+    let heartbeat = HeartbeatMessage::decode(&request)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    if heartbeat.identity().cluster_id != local_cluster_id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "heartbeat cluster identity mismatch",
+        ));
+    }
+    stream.write_all(&response).await?;
+    stream.shutdown().await
 }
 
 pub async fn run_with_limits(
@@ -393,10 +508,14 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{serve_with_metrics_and_limits, write_response, ServerLimits};
+    use super::{
+        probe_peer_once, serve_heartbeat, serve_with_metrics_and_limits, write_response,
+        ServerLimits,
+    };
     use crate::{
         cmd::Dispatcher,
         protocol::{Decoder, Frame},
+        replication::{NodeId, NodeIdentity},
         storage::ShardedDb,
         CommandExecution, CommandExecutor,
     };
@@ -1083,6 +1202,68 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap());
+    }
+
+    fn heartbeat_identity(cluster: u8, node: u8) -> NodeIdentity {
+        NodeIdentity {
+            cluster_id: NodeId::from_bytes([cluster; 16]),
+            node_id: NodeId::from_bytes([node; 16]),
+            incarnation: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn heartbeat_probe_round_trips_over_dedicated_listener() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_identity = heartbeat_identity(7, 2);
+        let client_identity = heartbeat_identity(7, 1);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(serve_heartbeat(listener, server_identity, shutdown_rx));
+
+        let observed = probe_peer_once(
+            address,
+            client_identity,
+            server_identity.node_id,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(observed, server_identity);
+
+        shutdown_tx.send(true).unwrap();
+        timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn heartbeat_probe_rejects_wrong_peer_identity() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_identity = heartbeat_identity(8, 2);
+        let client_identity = heartbeat_identity(8, 1);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(serve_heartbeat(listener, server_identity, shutdown_rx));
+
+        let error = probe_peer_once(
+            address,
+            client_identity,
+            NodeId::from_bytes([9; 16]),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        shutdown_tx.send(true).unwrap();
+        timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     #[test]
