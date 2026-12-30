@@ -28,7 +28,8 @@ fn r5_heartbeat_wire_round_trips_identity_and_rejects_corruption() {
     let message = HeartbeatMessage::new(identity).expect("create heartbeat message");
     let encoded = message.encode();
     assert_eq!(encoded.len(), HEARTBEAT_WIRE_LEN);
-    assert_eq!(HeartbeatMessage::decode(&encoded).unwrap().identity(), identity);
+    let decoded = HeartbeatMessage::decode(&encoded).expect("decode heartbeat message");
+    assert_eq!(decoded.identity(), identity);
 
     let mut bad_magic = encoded;
     bad_magic[0] ^= 1;
