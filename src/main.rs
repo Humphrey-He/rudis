@@ -230,14 +230,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let local = node_identity;
         let shutdown = shutdown_rx.clone();
         Some(tokio::spawn(async move {
-            run_peer_heartbeat(
-                local,
-                peer,
-                state,
-                heartbeat_interval,
-                shutdown,
-            )
-            .await
+            run_peer_heartbeat(local, peer, state, heartbeat_interval, shutdown).await
         }))
     } else {
         let state = Arc::clone(&failure_state);
@@ -349,17 +342,14 @@ async fn run_local_liveness(
     state: Arc<AtomicU8>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let mut detector = match FailureDetector::new(
-        identity,
-        Duration::from_secs(5),
-        Duration::from_secs(10),
-    ) {
-        Ok(detector) => detector,
-        Err(error) => {
-            tracing::warn!(error = %error, "local liveness detector stopped");
-            return;
-        }
-    };
+    let mut detector =
+        match FailureDetector::new(identity, Duration::from_secs(5), Duration::from_secs(10)) {
+            Ok(detector) => detector,
+            Err(error) => {
+                tracing::warn!(error = %error, "local liveness detector stopped");
+                return;
+            }
+        };
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
