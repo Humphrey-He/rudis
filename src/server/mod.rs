@@ -137,11 +137,7 @@ pub async fn monitor_peer_heartbeat(
         node_id: peer_id,
         incarnation: 1,
     };
-    let mut detector = FailureDetector::new(
-        expected_peer,
-        config.suspect_after,
-        config.down_after,
-    )
+    let mut detector = FailureDetector::new(expected_peer, config.suspect_after, config.down_after)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     let probe_timeout = config.interval.max(std::time::Duration::from_millis(250));
     let mut interval = tokio::time::interval(config.interval);
@@ -590,7 +586,7 @@ where
 mod tests {
     use super::{
         monitor_peer_heartbeat, probe_peer_once, serve_heartbeat, serve_with_metrics_and_limits,
-        HeartbeatMonitorConfig, write_response, ServerLimits,
+        write_response, HeartbeatMonitorConfig, ServerLimits,
     };
     use crate::{
         cmd::Dispatcher,
