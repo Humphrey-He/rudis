@@ -2,8 +2,7 @@ use crate::{
     metrics::MetricsRegistry,
     protocol::Decoder,
     replication::{
-        FailureDetector, FailureState, HeartbeatMessage, NodeId, NodeIdentity,
-        HEARTBEAT_WIRE_LEN,
+        FailureDetector, FailureState, HeartbeatMessage, NodeId, NodeIdentity, HEARTBEAT_WIRE_LEN,
     },
     CommandExecutor,
 };
