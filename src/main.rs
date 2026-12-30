@@ -6,7 +6,7 @@ use std::{
         atomic::{AtomicU8, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use clap::{Parser, ValueEnum};
@@ -19,7 +19,10 @@ use rudis::{
     server::ServerLimits,
     storage::ShardedDb,
 };
-use tokio::sync::watch;
+use tokio::{
+    net::TcpListener,
+    sync::watch,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -67,6 +70,18 @@ struct Args {
     #[arg(long, value_parser = parse_node_id)]
     cluster_id: Option<NodeId>,
 
+    /// Bind address for the dedicated peer heartbeat listener.
+    #[arg(long)]
+    heartbeat_listen: Option<SocketAddr>,
+
+    /// Peer heartbeat target in the form <node-id>@<socket-addr>.
+    #[arg(long, value_parser = parse_heartbeat_peer)]
+    heartbeat_peer: Option<HeartbeatPeer>,
+
+    /// Interval between outbound peer heartbeat probes in milliseconds.
+    #[arg(long, default_value_t = 1000, value_parser = parse_positive_u64)]
+    heartbeat_interval_ms: u64,
+
     /// HTTP address for the built-in administration panel.
     #[cfg(feature = "admin-ui")]
     #[arg(long, default_value = "127.0.0.1:18084")]
@@ -84,6 +99,12 @@ enum FsyncArg {
     #[value(name = "everysec")]
     EverySecond,
     No,
+}
+
+#[derive(Clone, Debug)]
+struct HeartbeatPeer {
+    node_id: NodeId,
+    addr: SocketAddr,
 }
 
 impl From<FsyncArg> for AppendFsync {
@@ -119,6 +140,17 @@ fn parse_positive_usize(value: &str) -> Result<usize, String> {
     }
 }
 
+fn parse_positive_u64(value: &str) -> Result<u64, String> {
+    let parsed = value
+        .parse::<u64>()
+        .map_err(|_| "value must be a positive integer".to_owned())?;
+    if parsed == 0 {
+        Err("value must be a positive integer".to_owned())
+    } else {
+        Ok(parsed)
+    }
+}
+
 fn parse_node_id(value: &str) -> Result<NodeId, String> {
     if value.len() != 32 {
         return Err("node id must contain exactly 32 hexadecimal characters".to_owned());
@@ -130,6 +162,17 @@ fn parse_node_id(value: &str) -> Result<NodeId, String> {
         bytes[index] = (high << 4) | low;
     }
     Ok(NodeId::from_bytes(bytes))
+}
+
+fn parse_heartbeat_peer(value: &str) -> Result<HeartbeatPeer, String> {
+    let (node_id, addr) = value
+        .split_once('@')
+        .ok_or_else(|| "heartbeat peer must use <node-id>@<socket-addr>".to_owned())?;
+    let node_id = parse_node_id(node_id)?;
+    let addr = addr
+        .parse::<SocketAddr>()
+        .map_err(|_| "heartbeat peer address must be a valid socket address".to_owned())?;
+    Ok(HeartbeatPeer { node_id, addr })
 }
 
 fn parse_hex_digit(byte: u8) -> Result<u8, String> {
@@ -146,28 +189,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
     let node_identity =
         persistence::load_or_create_node_identity(&args.node_identity, args.cluster_id).await?;
-    let failure_state = Arc::new(AtomicU8::new(0));
-    let mut failure_detector = FailureDetector::new(
-        node_identity,
-        Duration::from_secs(5),
-        Duration::from_secs(10),
-    )?;
-    let failure_state_task = Arc::clone(&failure_state);
-    let failure_identity = node_identity;
-    let failure_task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(1));
-        loop {
-            interval.tick().await;
-            let now = std::time::Instant::now();
-            let _ = failure_detector.observe(failure_identity, now);
-            let state = match failure_detector.state_at(now) {
-                FailureState::Alive => 0,
-                FailureState::Suspect => 1,
-                FailureState::Down => 2,
-            };
-            failure_state_task.store(state, Ordering::Relaxed);
-        }
-    });
     tracing::info!(
         cluster_id = ?node_identity.cluster_id,
         node_id = ?node_identity.node_id,
@@ -199,6 +220,48 @@ async fn main() -> Result<(), Box<dyn Error>> {
     });
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let heartbeat_peer = args.heartbeat_peer.clone();
+    let failure_state = Arc::new(AtomicU8::new(u8::from(heartbeat_peer.is_some())));
+    let failure_state_scope = if heartbeat_peer.is_some() {
+        "peer"
+    } else {
+        "local_runtime"
+    };
+    let heartbeat_interval = Duration::from_millis(args.heartbeat_interval_ms);
+    let failure_task = if let Some(peer) = heartbeat_peer.clone() {
+        let state = Arc::clone(&failure_state);
+        let local = node_identity;
+        let shutdown = shutdown_rx.clone();
+        Some(tokio::spawn(async move {
+            run_peer_heartbeat(
+                local,
+                peer,
+                state,
+                heartbeat_interval,
+                shutdown,
+            )
+            .await
+        }))
+    } else {
+        let state = Arc::clone(&failure_state);
+        let local = node_identity;
+        let shutdown = shutdown_rx.clone();
+        Some(tokio::spawn(async move {
+            run_local_liveness(local, state, shutdown).await;
+        }))
+    };
+    let heartbeat_listener_task = if let Some(addr) = args.heartbeat_listen {
+        let listener = TcpListener::bind(addr).await?;
+        let shutdown = shutdown_rx.clone();
+        let local = node_identity;
+        Some(tokio::spawn(async move {
+            if let Err(error) = server::serve_heartbeat(listener, local, shutdown).await {
+                tracing::warn!(error = %error, "heartbeat listener stopped");
+            }
+        }))
+    } else {
+        None
+    };
     let cleanup_task = tokio::spawn(Arc::clone(&db).run_expiry_cleanup(shutdown_rx.clone()));
     let mut server_task = {
         let dispatcher = Arc::clone(&dispatcher);
@@ -213,6 +276,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             Arc::clone(&metrics),
             aof_enabled,
             Arc::clone(&failure_state),
+            failure_state_scope,
         );
 
         tokio::spawn(async move {
@@ -268,7 +332,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let _ = shutdown_tx.send(true);
     cleanup_task.await?;
     drop(dispatcher);
-    failure_task.abort();
+    if let Some(task) = failure_task {
+        task.abort();
+    }
+    if let Some(task) = heartbeat_listener_task {
+        task.abort();
+    }
 
     if let Some(task) = aof_task {
         task.await??;
@@ -276,4 +345,93 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     server_result?;
     Ok(())
+}
+
+async fn run_local_liveness(
+    identity: rudis::replication::NodeIdentity,
+    state: Arc<AtomicU8>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut detector = match FailureDetector::new(
+        identity,
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+    ) {
+        Ok(detector) => detector,
+        Err(error) => {
+            tracing::warn!(error = %error, "local liveness detector stopped");
+            return;
+        }
+    };
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow_and_update() {
+                    break;
+                }
+            }
+            _ = interval.tick() => {
+                let now = Instant::now();
+                let _ = detector.observe(identity, now);
+                state.store(failure_state_value(detector.state_at(now)), Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+async fn run_peer_heartbeat(
+    local: rudis::replication::NodeIdentity,
+    peer: HeartbeatPeer,
+    state: Arc<AtomicU8>,
+    interval_duration: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let expected_peer = rudis::replication::NodeIdentity {
+        cluster_id: local.cluster_id,
+        node_id: peer.node_id,
+        incarnation: 1,
+    };
+    let mut detector = match FailureDetector::new(
+        expected_peer,
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+    ) {
+        Ok(detector) => detector,
+        Err(error) => {
+            tracing::warn!(error = %error, "peer heartbeat detector stopped");
+            return;
+        }
+    };
+    let probe_timeout = interval_duration.max(Duration::from_millis(250));
+    let mut interval = tokio::time::interval(interval_duration);
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow_and_update() {
+                    break;
+                }
+            }
+            _ = interval.tick() => {
+                let now = Instant::now();
+                if let Ok(identity) = server::probe_peer_once(
+                    peer.addr,
+                    local,
+                    peer.node_id,
+                    probe_timeout,
+                ).await {
+                    let _ = detector.observe(identity, now);
+                }
+                state.store(failure_state_value(detector.state_at(Instant::now())), Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+fn failure_state_value(state: FailureState) -> u8 {
+    match state {
+        FailureState::Alive => 0,
+        FailureState::Suspect => 1,
+        FailureState::Down => 2,
+    }
 }

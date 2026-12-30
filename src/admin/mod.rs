@@ -45,6 +45,7 @@ pub struct AdminState {
     metrics: Arc<MetricsRegistry>,
     aof_enabled: bool,
     failure_state: Arc<AtomicU8>,
+    failure_state_scope: &'static str,
     qps: Arc<Mutex<QpsSample>>,
 }
 
@@ -60,6 +61,7 @@ impl AdminState {
         metrics: Arc<MetricsRegistry>,
         aof_enabled: bool,
         failure_state: Arc<AtomicU8>,
+        failure_state_scope: &'static str,
     ) -> Self {
         Self {
             database,
@@ -67,6 +69,7 @@ impl AdminState {
             metrics,
             aof_enabled,
             failure_state,
+            failure_state_scope,
             qps: Arc::new(Mutex::new(QpsSample {
                 sampled_at: Instant::now(),
                 total_commands: 0,
@@ -143,7 +146,7 @@ async fn get_overview(State(state): State<AdminState>) -> Json<OverviewResponse>
         aof_rewriting: aof.rewriting,
         last_aof_rewrite_duration_ms: aof.last_rewrite_duration_ms,
         failure_state: failure_state_name(state.failure_state.load(Ordering::Relaxed)),
-        failure_state_scope: "local_runtime",
+        failure_state_scope: state.failure_state_scope,
         aof_recovery_state: recovery_state_name(recovery.state),
         aof_checkpoint_file_size_bytes: recovery
             .last_checkpoint
@@ -374,7 +377,7 @@ async fn get_metrics(State(state): State<AdminState>) -> Json<MetricsResponse> {
         aof_replay_frame_count: replay.frame_count as u64,
         aof_replay_repaired_tail_bytes: replay.repaired_tail_bytes,
         failure_state: failure_state_name(state.failure_state.load(Ordering::Relaxed)),
-        failure_state_scope: "local_runtime",
+        failure_state_scope: state.failure_state_scope,
         shards,
     })
 }
@@ -1322,6 +1325,7 @@ mod tests {
             metrics,
             false,
             Arc::new(AtomicU8::new(0)),
+            "local_runtime",
         );
         let response = super::get_overview(super::State(state)).await;
         assert_eq!(
@@ -1367,6 +1371,7 @@ mod tests {
             metrics,
             true,
             Arc::new(AtomicU8::new(0)),
+            "local_runtime",
         );
 
         let body = super::render_prometheus_metrics(&state);
