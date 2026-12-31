@@ -1187,12 +1187,8 @@ impl Dispatcher {
         limits: ResourceLimits,
         replication_log: ReplicationLogHandle,
     ) -> Self {
-        let mut dispatcher = Self::with_aof_and_metrics_and_resource_limits(
-            database,
-            aof,
-            metrics,
-            limits,
-        );
+        let mut dispatcher =
+            Self::with_aof_and_metrics_and_resource_limits(database, aof, metrics, limits);
         dispatcher.replication_log = Some(replication_log);
         dispatcher
     }
@@ -5113,9 +5109,9 @@ mod tests {
     }
 
     fn replication_dispatcher() -> (Dispatcher, ReplicationLogHandle) {
-        let log = Arc::new(Mutex::new(ReplicationLog::for_leader(
-            NodeId::from_bytes([7; 16]),
-        )));
+        let log = Arc::new(Mutex::new(ReplicationLog::for_leader(NodeId::from_bytes(
+            [7; 16],
+        ))));
         let dispatcher = Dispatcher::with_replication_log(
             Arc::new(ShardedDb::new(8).unwrap()),
             Arc::clone(&log),
@@ -5149,10 +5145,7 @@ mod tests {
             dispatcher.execute_sync(command(&[b"SET", b"replicated", b"value"])),
             Frame::SimpleString(Bytes::from_static(b"OK"))
         );
-        assert_eq!(
-            log.lock().last_position(),
-            Some(LogPosition::new(1, 1))
-        );
+        assert_eq!(log.lock().last_position(), Some(LogPosition::new(1, 1)));
     }
 
     #[test]
