@@ -136,7 +136,14 @@ jobs:
             line=${line//$'\r'/'%0D'}
             line=${line//$'\n'/'%0A'}
             echo "::error file=tests,line=1::$line"
-          done < <(tail -n 200 /tmp/rudis-test.log || true)
+          done < <(grep -E 'FAILED|failures:|panicked|error:|test result:|assertion' /tmp/rudis-test.log | tail -n 10 || true)
+          cargo test --all-targets -- --nocapture --test-threads=1 2>&1 | tee /tmp/rudis-test-serial.log || true
+          while IFS= read -r line; do
+            line=${line//'%'/'%25'}
+            line=${line//$'\r'/'%0D'}
+            line=${line//$'\n'/'%0A'}
+            echo "::error file=tests,line=1::$line"
+          done < <(grep -E 'FAILED|failures:|panicked|error:|test result:|assertion' /tmp/rudis-test-serial.log | tail -n 10 || true)
       - name: Publish R3 AOF recovery diagnostics
         if: success()
         run: |
