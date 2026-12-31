@@ -20,7 +20,7 @@ use rudis::{
     protocol::{Frame, Parser},
     replication::{
         FailoverDecision, FailureDetector, FailureState, LogPosition, NodeId, NodeIdentity,
-        PeerMember, PeerMembership, ReplicationHandoff, ReplicationLog, RecoveryProtocol,
+        PeerMember, PeerMembership, RecoveryProtocol, ReplicationHandoff, ReplicationLog,
     },
     server,
     server::ServerLimits,
@@ -273,7 +273,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let replication_peers = args.replication_peer.clone();
     let mut all_peers = heartbeat_peers.clone();
     for peer in &replication_peers {
-        if !all_peers.iter().any(|existing| existing.node_id == peer.node_id) {
+        if !all_peers
+            .iter()
+            .any(|existing| existing.node_id == peer.node_id)
+        {
             all_peers.push(peer.clone());
         }
     }
@@ -403,13 +406,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let position = Arc::clone(&local_position);
         let shutdown = shutdown_rx.clone();
         Some(tokio::spawn(async move {
-            if let Err(error) = server::serve_replication_position(
-                listener,
-                node_identity,
-                position,
-                shutdown,
-            )
-            .await
+            if let Err(error) =
+                server::serve_replication_position(listener, node_identity, position, shutdown)
+                    .await
             {
                 tracing::warn!(error = %error, "replication position listener stopped");
             }
@@ -419,16 +418,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
     let replication_handoff_listener_task = if let Some(addr) = args.replication_handoff_listen {
         let listener = TcpListener::bind(addr).await?;
-        let log = Arc::clone(replication_log.as_ref().expect("replication log configured"));
+        let log = Arc::clone(
+            replication_log
+                .as_ref()
+                .expect("replication log configured"),
+        );
         let shutdown = shutdown_rx.clone();
         Some(tokio::spawn(async move {
-            if let Err(error) = server::serve_replication_handoff(
-                listener,
-                node_identity,
-                log,
-                shutdown,
-            )
-            .await
+            if let Err(error) =
+                server::serve_replication_handoff(listener, node_identity, log, shutdown).await
             {
                 tracing::warn!(error = %error, "replication handoff listener stopped");
             }
@@ -445,7 +443,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         ))
     });
     let handoff_task = if !replication_peers.is_empty() {
-        let log = Arc::clone(replication_log.as_ref().expect("replication log configured"));
+        let log = Arc::clone(
+            replication_log
+                .as_ref()
+                .expect("replication log configured"),
+        );
         let peers = replication_peers
             .iter()
             .map(|peer| (peer.addr, peer.node_id))
@@ -618,9 +620,7 @@ fn update_failover_state(
     let mut failed_leader_guard = failed_leader.lock();
     match state {
         FailureState::Down => *failed_leader_guard = Some(node_id),
-        FailureState::Alive if *failed_leader_guard == Some(node_id) => {
-            *failed_leader_guard = None
-        }
+        FailureState::Alive if *failed_leader_guard == Some(node_id) => *failed_leader_guard = None,
         FailureState::Alive | FailureState::Suspect => {}
     }
     let failed_leader_id = *failed_leader_guard;

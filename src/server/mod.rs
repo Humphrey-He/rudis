@@ -155,7 +155,12 @@ pub async fn probe_replication_position_at(
         Ok(message)
     })
     .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "replication position probe timed out"))??;
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "replication position probe timed out",
+        )
+    })??;
     Ok(response)
 }
 
@@ -167,14 +172,7 @@ pub async fn probe_replication_position_once(
     expected_peer: NodeId,
     timeout_duration: std::time::Duration,
 ) -> io::Result<ReplicationPositionMessage> {
-    probe_replication_position_at(
-        peer_addr,
-        local,
-        None,
-        expected_peer,
-        timeout_duration,
-    )
-    .await
+    probe_replication_position_at(peer_addr, local, None, expected_peer, timeout_duration).await
 }
 
 /// Serve R5 replication position exchanges on a dedicated control-plane port.
@@ -236,7 +234,12 @@ async fn handle_replication_position_connection(
         stream.read_exact(&mut request),
     )
     .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "replication position request timed out"))??;
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "replication position request timed out",
+        )
+    })??;
     let message = ReplicationPositionMessage::decode(&request)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
     if message.identity().cluster_id != local.cluster_id {
@@ -321,12 +324,18 @@ pub async fn probe_replication_handoff(
                 }
             };
             let checksum = u64::from_be_bytes(fixed[33..41].try_into().unwrap());
-            let payload_len = usize::try_from(u32::from_be_bytes(fixed[41..45].try_into().unwrap()))
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid handoff payload length"))?;
+            let payload_len = usize::try_from(u32::from_be_bytes(
+                fixed[41..45].try_into().unwrap(),
+            ))
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid handoff payload length")
+            })?;
             total_bytes = total_bytes
                 .checked_add(HANDOFF_ENTRY_HEADER_LEN)
                 .and_then(|value| value.checked_add(payload_len))
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "handoff payload overflow"))?;
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "handoff payload overflow")
+                })?;
             if total_bytes > MAX_HANDOFF_BYTES {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -339,7 +348,9 @@ pub async fn probe_replication_handoff(
                 .checked_add(u64::try_from(offset).map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "handoff entry index overflow")
                 })?)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "handoff index overflow"))?;
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "handoff index overflow")
+                })?;
             if index != expected_index || leader_id != expected_peer {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -418,7 +429,12 @@ async fn handle_replication_handoff_connection(
         stream.read_exact(&mut request_bytes),
     )
     .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "replication handoff request timed out"))??;
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "replication handoff request timed out",
+        )
+    })??;
     let request = ReplicationPositionMessage::decode(&request_bytes)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
     if request.identity().cluster_id != local.cluster_id {

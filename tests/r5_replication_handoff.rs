@@ -1,9 +1,8 @@
 use bytes::Bytes;
 use rudis::replication::{
-    FailureState, LogEntryKind, LogPosition, NodeId, NodeIdentity, PeerMember,
-    ReplicationError, ReplicationHandoff, ReplicationLog, ReplicationLogEntry,
-    ReplicationPositionMessage, RecoveryDecision, RecoveryProtocol, RecoveryRejectReason,
-    REPLICATION_POSITION_WIRE_LEN,
+    FailureState, LogEntryKind, LogPosition, NodeId, NodeIdentity, PeerMember, RecoveryDecision,
+    RecoveryProtocol, RecoveryRejectReason, ReplicationError, ReplicationHandoff, ReplicationLog,
+    ReplicationLogEntry, ReplicationPositionMessage, REPLICATION_POSITION_WIRE_LEN,
 };
 use std::time::Duration;
 
@@ -30,11 +29,8 @@ fn entry(leader: NodeId, index: u64) -> ReplicationLogEntry {
 
 #[test]
 fn r5_position_exchange_round_trips_present_and_empty_positions() {
-    let present = ReplicationPositionMessage::new(
-        identity(2),
-        Some(LogPosition::new(4, 19)),
-    )
-    .expect("create position message");
+    let present = ReplicationPositionMessage::new(identity(2), Some(LogPosition::new(4, 19)))
+        .expect("create position message");
     let encoded = present.encode();
     assert_eq!(encoded.len(), REPLICATION_POSITION_WIRE_LEN);
     assert_eq!(ReplicationPositionMessage::decode(&encoded), Ok(present));
@@ -158,13 +154,8 @@ fn r5_handoff_rejects_down_mismatch_divergence_and_bad_suffix() {
     .unwrap();
     let mut target = ReplicationLog::for_leader(candidate.identity.node_id);
     target.append(entry(candidate.identity.node_id, 1)).unwrap();
-    let handoff = ReplicationHandoff::prepare(
-        protocol,
-        local,
-        target.last_position(),
-        candidate,
-    )
-    .unwrap();
+    let handoff =
+        ReplicationHandoff::prepare(protocol, local, target.last_position(), candidate).unwrap();
     let mut corrupted = entry(candidate.identity.node_id, 2);
     corrupted.checksum ^= 1;
     assert_eq!(

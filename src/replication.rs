@@ -389,8 +389,8 @@ impl ReplicationLog {
                 actual: from_index,
             });
         }
-        let offset = usize::try_from(from_index - 1)
-            .map_err(|_| ReplicationError::InvalidLogPosition)?;
+        let offset =
+            usize::try_from(from_index - 1).map_err(|_| ReplicationError::InvalidLogPosition)?;
         Ok(&self.entries[offset..])
     }
 
@@ -927,7 +927,10 @@ impl ReplicationHandoff {
                 }
                 return Err(ReplicationError::HandoffUnexpectedEntries);
             }
-            RecoveryDecision::ApplySuffix { from_index, to_index } => {
+            RecoveryDecision::ApplySuffix {
+                from_index,
+                to_index,
+            } => {
                 let expected_count = to_index
                     .checked_sub(from_index)
                     .and_then(|count| count.checked_add(1))
@@ -955,8 +958,8 @@ impl ReplicationHandoff {
                 // leader before the takeover completion promotes the target.
                 staged.leader_id = Some(self.candidate.node_id);
                 for (offset, entry) in entries.iter().enumerate() {
-                    let offset = u64::try_from(offset)
-                        .map_err(|_| ReplicationError::InvalidLogPosition)?;
+                    let offset =
+                        u64::try_from(offset).map_err(|_| ReplicationError::InvalidLogPosition)?;
                     let expected_index = from_index
                         .checked_add(offset)
                         .ok_or(ReplicationError::InvalidLogPosition)?;
@@ -1162,11 +1165,8 @@ mod tests {
 
     #[test]
     fn replication_position_wire_round_trips_and_rejects_corruption() {
-        let message = ReplicationPositionMessage::new(
-            identity(3),
-            Some(LogPosition::new(4, 9)),
-        )
-        .unwrap();
+        let message =
+            ReplicationPositionMessage::new(identity(3), Some(LogPosition::new(4, 9))).unwrap();
         let encoded = message.encode();
         assert_eq!(encoded.len(), REPLICATION_POSITION_WIRE_LEN);
         assert_eq!(ReplicationPositionMessage::decode(&encoded), Ok(message));
@@ -1288,7 +1288,9 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        next_handoff.apply_suffix(&mut target, &next_entries).unwrap();
+        next_handoff
+            .apply_suffix(&mut target, &next_entries)
+            .unwrap();
         assert_eq!(
             next_handoff.complete_takeover(&mut target, 5),
             Ok(LogPosition::new(5, 12))
@@ -1358,13 +1360,9 @@ mod tests {
                 Bytes::from_static(b"SET a 1"),
             ))
             .unwrap();
-        let handoff = ReplicationHandoff::prepare(
-            protocol,
-            local,
-            target.last_position(),
-            candidate,
-        )
-        .unwrap();
+        let handoff =
+            ReplicationHandoff::prepare(protocol, local, target.last_position(), candidate)
+                .unwrap();
         let mut bad = ReplicationLogEntry::new(
             LogPosition::new(2, 2),
             candidate.identity.node_id,
