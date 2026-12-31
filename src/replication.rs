@@ -1,5 +1,8 @@
 use bytes::Bytes;
-use std::time::{Duration, Instant};
+use std::{
+    cmp::Ordering,
+    time::{Duration, Instant},
+};
 use thiserror::Error;
 
 pub const HEARTBEAT_WIRE_LEN: usize = 49;
@@ -269,6 +272,185 @@ pub enum FailureState {
     Down,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PeerMember {
+    pub identity: NodeIdentity,
+    pub state: FailureState,
+    pub last_log: Option<LogPosition>,
+}
+
+impl PeerMember {
+    pub fn new(
+        identity: NodeIdentity,
+        state: FailureState,
+        last_log: Option<LogPosition>,
+    ) -> Result<Self, ReplicationError> {
+        let member = Self {
+            identity,
+            state,
+            last_log,
+        };
+        member.validate()?;
+        Ok(member)
+    }
+
+    pub fn validate(self) -> Result<(), ReplicationError> {
+        self.identity.validate()?;
+        if let Some(position) = self.last_log {
+            if position.term == 0 || position.index == 0 {
+                return Err(ReplicationError::InvalidLogPosition);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn update(
+        &mut self,
+        state: FailureState,
+        last_log: Option<LogPosition>,
+    ) -> Result<(), ReplicationError> {
+        let updated = Self::new(self.identity, state, last_log)?;
+        *self = updated;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PeerMembershipStats {
+    pub alive: usize,
+    pub suspect: usize,
+    pub down: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FailoverDecision {
+    Candidate(PeerMember),
+    NoCandidate,
+}
+
+#[derive(Clone, Debug)]
+pub struct PeerMembership {
+    max_peers: usize,
+    members: Vec<PeerMember>,
+}
+
+impl PeerMembership {
+    pub fn new(max_peers: usize) -> Result<Self, ReplicationError> {
+        if max_peers == 0 {
+            return Err(ReplicationError::InvalidMembershipCapacity);
+        }
+        Ok(Self {
+            max_peers,
+            members: Vec::new(),
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.members.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.members.is_empty()
+    }
+
+    pub fn add(&mut self, member: PeerMember) -> Result<(), ReplicationError> {
+        member.validate()?;
+        if self
+            .members
+            .iter()
+            .any(|existing| existing.identity.node_id == member.identity.node_id)
+        {
+            return Err(ReplicationError::PeerAlreadyKnown);
+        }
+        if self.members.len() >= self.max_peers {
+            return Err(ReplicationError::MembershipCapacityExceeded {
+                capacity: self.max_peers,
+            });
+        }
+        self.members.push(member);
+        Ok(())
+    }
+
+    pub fn update(&mut self, member: PeerMember) -> Result<(), ReplicationError> {
+        member.validate()?;
+        let existing = self
+            .members
+            .iter_mut()
+            .find(|existing| existing.identity.node_id == member.identity.node_id)
+            .ok_or(ReplicationError::PeerNotFound)?;
+        *existing = member;
+        Ok(())
+    }
+
+    pub fn update_state(
+        &mut self,
+        node_id: NodeId,
+        state: FailureState,
+        last_log: Option<LogPosition>,
+    ) -> Result<(), ReplicationError> {
+        let member = self
+            .members
+            .iter_mut()
+            .find(|member| member.identity.node_id == node_id)
+            .ok_or(ReplicationError::PeerNotFound)?;
+        member.update(state, last_log)
+    }
+
+    pub fn get(&self, node_id: NodeId) -> Option<PeerMember> {
+        self.members
+            .iter()
+            .find(|member| member.identity.node_id == node_id)
+            .copied()
+    }
+
+    pub fn remove(&mut self, node_id: NodeId) -> Option<PeerMember> {
+        let index = self
+            .members
+            .iter()
+            .position(|member| member.identity.node_id == node_id)?;
+        Some(self.members.remove(index))
+    }
+
+    pub fn stats(&self) -> PeerMembershipStats {
+        let mut stats = PeerMembershipStats::default();
+        for member in &self.members {
+            match member.state {
+                FailureState::Alive => stats.alive += 1,
+                FailureState::Suspect => stats.suspect += 1,
+                FailureState::Down => stats.down += 1,
+            }
+        }
+        stats
+    }
+
+    pub fn select_failover_candidate(&self, current_leader: NodeId) -> FailoverDecision {
+        self.members
+            .iter()
+            .filter(|member| {
+                member.state == FailureState::Alive
+                    && member.identity.node_id != current_leader
+            })
+            .min_by(|left, right| compare_failover_candidates(left, right))
+            .copied()
+            .map_or(FailoverDecision::NoCandidate, FailoverDecision::Candidate)
+    }
+}
+
+fn compare_failover_candidates(left: &PeerMember, right: &PeerMember) -> Ordering {
+    let left_position = left.last_log.unwrap_or(LogPosition::new(0, 0));
+    let right_position = right.last_log.unwrap_or(LogPosition::new(0, 0));
+    right_position
+        .term
+        .cmp(&left_position.term)
+        .then_with(|| right_position.index.cmp(&left_position.index))
+        .then_with(|| {
+            left.identity
+                .node_id
+                .as_bytes()
+                .cmp(&right.identity.node_id.as_bytes())
+        })
+}
+
 #[derive(Clone, Debug)]
 pub struct FailureDetector {
     identity: NodeIdentity,
@@ -405,6 +587,21 @@ impl RecoveryProtocol {
         }
         Ok(plan)
     }
+
+    pub fn plan_with_peer_member(
+        self,
+        local: NodeIdentity,
+        local_last: Option<LogPosition>,
+        peer: PeerMember,
+    ) -> Result<RecoveryPlan, ReplicationError> {
+        self.plan_with_peer_state(
+            local,
+            peer.identity,
+            local_last,
+            peer.last_log,
+            peer.state,
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -540,6 +737,14 @@ pub enum ReplicationError {
     InvalidHeartbeatMagic,
     #[error("heartbeat frame version {version} is unsupported")]
     UnsupportedHeartbeatVersion { version: u8 },
+    #[error("peer membership capacity must be greater than zero")]
+    InvalidMembershipCapacity,
+    #[error("peer is already known")]
+    PeerAlreadyKnown,
+    #[error("peer is not known")]
+    PeerNotFound,
+    #[error("peer membership capacity {capacity} exceeded")]
+    MembershipCapacityExceeded { capacity: usize },
 }
 
 fn checksum(position: LogPosition, leader_id: NodeId, kind: LogEntryKind, payload: &[u8]) -> u64 {
@@ -656,6 +861,147 @@ mod tests {
                 from_index: 5,
                 to_index: 8
             }
+        );
+    }
+
+    #[test]
+    fn peer_membership_rejects_duplicates_and_tracks_state_counts() {
+        let mut membership = PeerMembership::new(2).unwrap();
+        let peer = PeerMember::new(
+            identity(3),
+            FailureState::Alive,
+            Some(LogPosition::new(2, 4)),
+        )
+        .unwrap();
+        membership.add(peer).unwrap();
+        assert_eq!(membership.add(peer), Err(ReplicationError::PeerAlreadyKnown));
+        membership
+            .update_state(node(3), FailureState::Suspect, Some(LogPosition::new(2, 5)))
+            .unwrap();
+        assert_eq!(
+            membership.stats(),
+            PeerMembershipStats {
+                alive: 0,
+                suspect: 1,
+                down: 0,
+            }
+        );
+        assert_eq!(membership.get(node(3)).unwrap().last_log, Some(LogPosition::new(2, 5)));
+        assert_eq!(membership.remove(node(3)).unwrap().identity, identity(3));
+        assert!(membership.is_empty());
+    }
+
+    #[test]
+    fn peer_membership_selects_only_alive_highest_log_deterministically() {
+        let mut membership = PeerMembership::new(5).unwrap();
+        membership
+            .add(
+                PeerMember::new(
+                    identity(2),
+                    FailureState::Alive,
+                    Some(LogPosition::new(5, 9)),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        membership
+            .add(
+                PeerMember::new(
+                    identity(3),
+                    FailureState::Alive,
+                    Some(LogPosition::new(4, 10)),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        membership
+            .add(
+                PeerMember::new(
+                    identity(4),
+                    FailureState::Alive,
+                    Some(LogPosition::new(4, 10)),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        membership
+            .add(
+                PeerMember::new(
+                    identity(5),
+                    FailureState::Down,
+                    Some(LogPosition::new(9, 99)),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(
+            membership.select_failover_candidate(node(2)),
+            FailoverDecision::Candidate(member) if member.identity.node_id == node(3)
+        ));
+        membership
+            .update_state(node(3), FailureState::Down, Some(LogPosition::new(4, 10)))
+            .unwrap();
+        membership
+            .update_state(node(4), FailureState::Suspect, Some(LogPosition::new(4, 10)))
+            .unwrap();
+        assert_eq!(
+            membership.select_failover_candidate(node(2)),
+            FailoverDecision::NoCandidate
+        );
+    }
+
+    #[test]
+    fn peer_membership_enforces_capacity_and_recovery_priorities() {
+        assert!(matches!(
+            PeerMembership::new(0),
+            Err(ReplicationError::InvalidMembershipCapacity)
+        ));
+        let local = identity(2);
+        let protocol = RecoveryProtocol::new(8, Duration::from_secs(30));
+        let mismatched = PeerMember::new(
+            NodeIdentity {
+                cluster_id: node(9),
+                node_id: node(3),
+                incarnation: 1,
+            },
+            FailureState::Down,
+            Some(LogPosition::new(2, 8)),
+        )
+        .unwrap();
+        let mismatch_plan = protocol
+            .plan_with_peer_member(local, Some(LogPosition::new(2, 4)), mismatched)
+            .unwrap();
+        assert_eq!(
+            mismatch_plan.decision,
+            RecoveryDecision::Reject(RecoveryRejectReason::ClusterMismatch)
+        );
+
+        let diverged = PeerMember::new(
+            identity(3),
+            FailureState::Down,
+            Some(LogPosition::new(3, 4)),
+        )
+        .unwrap();
+        let divergence_plan = protocol
+            .plan_with_peer_member(local, Some(LogPosition::new(2, 4)), diverged)
+            .unwrap();
+        assert_eq!(
+            divergence_plan.decision,
+            RecoveryDecision::Reject(RecoveryRejectReason::LogDiverged)
+        );
+
+        let unavailable = PeerMember::new(
+            identity(3),
+            FailureState::Down,
+            Some(LogPosition::new(2, 8)),
+        )
+        .unwrap();
+        let unavailable_plan = protocol
+            .plan_with_peer_member(local, Some(LogPosition::new(2, 4)), unavailable)
+            .unwrap();
+        assert_eq!(
+            unavailable_plan.decision,
+            RecoveryDecision::Reject(RecoveryRejectReason::PeerUnavailable)
         );
     }
 }
