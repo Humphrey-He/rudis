@@ -274,7 +274,16 @@ pub async fn probe_replication_handoff(
         stream.flush().await?;
 
         let mut header = [0_u8; REPLICATION_POSITION_WIRE_LEN];
-        stream.read_exact(&mut header).await?;
+        stream.read_exact(&mut header).await.map_err(|error| {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "replication handoff peer closed before sending a position",
+                )
+            } else {
+                error
+            }
+        })?;
         let response = ReplicationPositionMessage::decode(&header)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
         let identity = response.identity();
