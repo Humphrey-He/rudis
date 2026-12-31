@@ -18,7 +18,7 @@ use crate::storage::{
 };
 use crate::{CommandExecution, CommandExecutor};
 use bytes::{Bytes, BytesMut};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex as ParkingMutex, RwLock};
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
@@ -1053,7 +1053,7 @@ pub struct Dispatcher {
 ///
 /// The handle is only consulted when explicitly configured. Existing
 /// dispatchers therefore keep their RESP2 hot path unchanged.
-pub type ReplicationLogHandle = Arc<Mutex<ReplicationLog>>;
+pub type ReplicationLogHandle = Arc<ParkingMutex<ReplicationLog>>;
 
 #[derive(Clone, Copy)]
 enum XReadCursor {
