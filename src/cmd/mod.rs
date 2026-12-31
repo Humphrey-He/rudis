@@ -11,13 +11,14 @@ use crate::metrics::MetricsRegistry;
 use crate::namespace::{classify_key_with_limits, is_system_key, ResourceLimits};
 use crate::persistence::{AofRecoveryStatus, AofRewriteStatus, AofWriterHandle};
 use crate::protocol::Frame;
+use crate::replication::{LogPosition, ReplicationLog, ReplicationLogEntry};
 use crate::storage::{
     ExpirationError, IncrementError, SetCondition, SetIfEqualError, ShardedDb, StorageError,
     StreamAddId, StreamBound, StreamEntry, StreamId, StreamSubscription, StreamTrim, ZAddOptions,
 };
 use crate::{CommandExecution, CommandExecutor};
-use bytes::Bytes;
-use parking_lot::RwLock;
+use bytes::{Bytes, BytesMut};
+use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
@@ -1043,9 +1044,16 @@ pub struct Dispatcher {
     database: Arc<ShardedDb>,
     metrics: Arc<MetricsRegistry>,
     aof: Option<AofWriterHandle>,
+    replication_log: Option<ReplicationLogHandle>,
     write_order: Arc<Mutex<()>>,
     registry: CommandRegistry,
 }
+
+/// Optional replication log sink used by the R5 control plane.
+///
+/// The handle is only consulted when explicitly configured. Existing
+/// dispatchers therefore keep their RESP2 hot path unchanged.
+pub type ReplicationLogHandle = Arc<Mutex<ReplicationLog>>;
 
 #[derive(Clone, Copy)]
 enum XReadCursor {
@@ -1075,6 +1083,38 @@ impl Dispatcher {
         Self::with_metrics_and_resource_limits(database, metrics, limits)
     }
 
+    pub fn with_replication_log(
+        database: Arc<ShardedDb>,
+        replication_log: ReplicationLogHandle,
+    ) -> Self {
+        let metrics = Arc::new(MetricsRegistry::new(database.shard_count()));
+        Self::with_replication_log_and_metrics(database, metrics, replication_log)
+    }
+
+    pub fn with_replication_log_and_metrics(
+        database: Arc<ShardedDb>,
+        metrics: Arc<MetricsRegistry>,
+        replication_log: ReplicationLogHandle,
+    ) -> Self {
+        Self::with_replication_log_and_metrics_and_resource_limits(
+            database,
+            metrics,
+            replication_log,
+            ResourceLimits::default(),
+        )
+    }
+
+    pub fn with_replication_log_and_metrics_and_resource_limits(
+        database: Arc<ShardedDb>,
+        metrics: Arc<MetricsRegistry>,
+        replication_log: ReplicationLogHandle,
+        limits: ResourceLimits,
+    ) -> Self {
+        let mut dispatcher = Self::with_metrics_and_resource_limits(database, metrics, limits);
+        dispatcher.replication_log = Some(replication_log);
+        dispatcher
+    }
+
     pub fn with_metrics_and_resource_limits(
         database: Arc<ShardedDb>,
         metrics: Arc<MetricsRegistry>,
@@ -1084,6 +1124,7 @@ impl Dispatcher {
             database,
             metrics,
             aof: None,
+            replication_log: None,
             write_order: Arc::new(Mutex::new(())),
             registry: CommandRegistry::with_limits(limits),
         }
@@ -1107,6 +1148,21 @@ impl Dispatcher {
         )
     }
 
+    pub fn with_aof_and_metrics_and_replication_log(
+        database: Arc<ShardedDb>,
+        aof: AofWriterHandle,
+        metrics: Arc<MetricsRegistry>,
+        replication_log: ReplicationLogHandle,
+    ) -> Self {
+        Self::with_aof_and_metrics_and_resource_limits_and_replication_log(
+            database,
+            aof,
+            metrics,
+            ResourceLimits::default(),
+            replication_log,
+        )
+    }
+
     pub fn with_aof_and_metrics_and_resource_limits(
         database: Arc<ShardedDb>,
         aof: AofWriterHandle,
@@ -1118,9 +1174,27 @@ impl Dispatcher {
             database,
             metrics,
             aof: Some(aof),
+            replication_log: None,
             write_order: Arc::new(Mutex::new(())),
             registry: CommandRegistry::with_limits(limits),
         }
+    }
+
+    pub fn with_aof_and_metrics_and_resource_limits_and_replication_log(
+        database: Arc<ShardedDb>,
+        aof: AofWriterHandle,
+        metrics: Arc<MetricsRegistry>,
+        limits: ResourceLimits,
+        replication_log: ReplicationLogHandle,
+    ) -> Self {
+        let mut dispatcher = Self::with_aof_and_metrics_and_resource_limits(
+            database,
+            aof,
+            metrics,
+            limits,
+        );
+        dispatcher.replication_log = Some(replication_log);
+        dispatcher
     }
 
     pub fn register_extension(
@@ -1167,7 +1241,15 @@ impl Dispatcher {
     ) -> Frame {
         let started = Instant::now();
         let command = request_command(&request).cloned();
+        let replication_request = self
+            .replication_log
+            .as_ref()
+            .filter(|_| is_write_command(&request))
+            .map(|_| request.clone());
         let response = self.dispatch(request);
+        if let Some(request) = replication_request.as_ref() {
+            self.record_replication(request, &response);
+        }
         self.record_execution(
             command.as_deref(),
             &response,
@@ -1214,6 +1296,36 @@ impl Dispatcher {
             };
         if let Some((hits, misses)) = access.filter(|(hits, misses)| hits + misses > 0) {
             self.metrics.record_keyspace_access(hits, misses);
+        }
+    }
+
+    fn record_replication(&self, request: &Frame, response: &Frame) {
+        let Some(replication_log) = self.replication_log.as_ref() else {
+            return;
+        };
+        if !is_successful_mutation(request, response) {
+            return;
+        }
+        let mut payload = BytesMut::new();
+        request.encode(&mut payload);
+        let mut log = replication_log.lock();
+        let Some(leader_id) = log.leader_id() else {
+            tracing::warn!("replication log recorder has no leader identity");
+            return;
+        };
+        let last = log.last_position();
+        let index = last
+            .map(|position| position.index.saturating_add(1))
+            .unwrap_or(1);
+        let term = last.map_or(1, |position| position.term);
+        let entry = ReplicationLogEntry::new(
+            LogPosition::new(term, index),
+            leader_id,
+            crate::replication::LogEntryKind::Command,
+            payload.freeze(),
+        );
+        if let Err(error) = log.append(entry) {
+            tracing::warn!(error = %error, "replication log recorder rejected command");
         }
     }
 
@@ -3767,6 +3879,7 @@ impl Dispatcher {
                 .map(|key| array_of_bulk(vec![Bytes::from_static(b"DEL"), key])),
         );
         if records.is_empty() {
+            self.record_replication(&original, &response);
             self.record_execution(
                 command.as_deref(),
                 &response,
@@ -3782,6 +3895,7 @@ impl Dispatcher {
                 break;
             }
         }
+        self.record_replication(&original, &response);
         self.record_execution(
             command.as_deref(),
             &response,
@@ -4974,13 +5088,17 @@ fn wrong_arity(command: &str) -> Frame {
 
 #[cfg(test)]
 mod tests {
-    use super::{CommandKeyScope, CommandMeta, CostClass, Dispatcher, ExtensionCommand};
+    use super::{
+        CommandKeyScope, CommandMeta, CostClass, Dispatcher, ExtensionCommand, ReplicationLogHandle,
+    };
     use crate::persistence::{replay, AofWriter, AppendFsync};
     use crate::protocol::Frame;
+    use crate::replication::{LogPosition, NodeId, ReplicationLog};
     use crate::storage::ShardedDb;
     use crate::ResourceLimits;
     use crate::{CommandExecution, CommandExecutor};
     use bytes::Bytes;
+    use parking_lot::Mutex;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
@@ -4988,6 +5106,17 @@ mod tests {
 
     fn dispatcher() -> Dispatcher {
         Dispatcher::new(Arc::new(ShardedDb::new(8).unwrap()))
+    }
+
+    fn replication_dispatcher() -> (Dispatcher, ReplicationLogHandle) {
+        let log = Arc::new(Mutex::new(ReplicationLog::for_leader(
+            NodeId::from_bytes([7; 16]),
+        )));
+        let dispatcher = Dispatcher::with_replication_log(
+            Arc::new(ShardedDb::new(8).unwrap()),
+            Arc::clone(&log),
+        );
+        (dispatcher, log)
     }
 
     static AOF_TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -5007,6 +5136,46 @@ mod tests {
                 .map(|part| Frame::BulkString(Some(Bytes::copy_from_slice(part))))
                 .collect(),
         ))
+    }
+
+    #[test]
+    fn replication_recorder_appends_successful_write_commands() {
+        let (dispatcher, log) = replication_dispatcher();
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"SET", b"replicated", b"value"])),
+            Frame::SimpleString(Bytes::from_static(b"OK"))
+        );
+        assert_eq!(
+            log.lock().last_position(),
+            Some(LogPosition::new(1, 1))
+        );
+    }
+
+    #[test]
+    fn replication_recorder_skips_reads_and_failed_writes() {
+        let (dispatcher, log) = replication_dispatcher();
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"GET", b"replicated"])),
+            Frame::BulkString(None)
+        );
+        assert!(matches!(
+            dispatcher.execute_sync(command(&[b"SET", b"replicated"])),
+            Frame::Error(_)
+        ));
+        assert_eq!(log.lock().last_position(), None);
+    }
+
+    #[test]
+    fn dispatcher_without_replication_recorder_keeps_existing_path() {
+        let dispatcher = dispatcher();
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"SET", b"ordinary", b"value"])),
+            Frame::SimpleString(Bytes::from_static(b"OK"))
+        );
+        assert_eq!(
+            dispatcher.execute_sync(command(&[b"GET", b"ordinary"])),
+            Frame::BulkString(Some(Bytes::from_static(b"value")))
+        );
     }
 
     struct TestExtension {
