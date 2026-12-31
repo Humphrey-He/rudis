@@ -319,25 +319,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .iter()
             .map(|peer| (peer.addr, peer.node_id))
             .collect::<Vec<_>>();
-        let membership = Arc::clone(membership.as_ref().expect("membership configured"));
-        let failover_candidate = Arc::clone(&failover_candidate);
-        let failed_leader = Arc::clone(&failed_leader);
-        let local_position = Arc::clone(&local_position);
-        let failure_state = Arc::clone(&failure_state);
+        let context = FailoverStateContext {
+            membership: Arc::clone(membership.as_ref().expect("membership configured")),
+            failed_leader: Arc::clone(&failed_leader),
+            active_candidate: Arc::clone(&failover_candidate),
+            local_position: Arc::clone(&local_position),
+            failure_state: Arc::clone(&failure_state),
+        };
         Some(tokio::spawn(async move {
             let membership_update: server::HeartbeatMembershipUpdate =
                 Arc::new(move |node_id, state| {
-                    update_failover_state(
-                        local,
-                        node_id,
-                        state,
-                        None,
-                        &membership,
-                        &failed_leader,
-                        &failover_candidate,
-                        &local_position,
-                        &failure_state,
-                    );
+                    update_failover_state(local, node_id, state, None, &context);
                 });
             if let Err(error) = server::monitor_peer_heartbeats(
                 local,
@@ -377,11 +369,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
         None
     };
     let position_monitor_task = if !replication_peers.is_empty() {
-        let membership = Arc::clone(membership.as_ref().expect("membership configured"));
-        let failover_candidate = Arc::clone(&failover_candidate);
-        let failed_leader = Arc::clone(&failed_leader);
-        let local_position = Arc::clone(&local_position);
-        let failure_state = Arc::clone(&failure_state);
+        let context = FailoverStateContext {
+            membership: Arc::clone(membership.as_ref().expect("membership configured")),
+            failed_leader: Arc::clone(&failed_leader),
+            active_candidate: Arc::clone(&failover_candidate),
+            local_position: Arc::clone(&local_position),
+            failure_state: Arc::clone(&failure_state),
+        };
         let peers = replication_peers
             .iter()
             .map(|peer| (peer.addr, peer.node_id))
@@ -390,11 +384,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Some(tokio::spawn(run_replication_position_monitor(
             node_identity,
             peers,
-            membership,
-            failed_leader,
-            failover_candidate,
-            local_position,
-            failure_state,
+            context,
             heartbeat_interval,
             shutdown,
         )))
@@ -594,19 +584,25 @@ async fn run_local_liveness(
     }
 }
 
+struct FailoverStateContext {
+    membership: Arc<Mutex<PeerMembership>>,
+    failed_leader: Arc<Mutex<Option<NodeId>>>,
+    active_candidate: Arc<Mutex<Option<PeerMember>>>,
+    local_position: Arc<RwLock<Option<LogPosition>>>,
+    failure_state: Arc<AtomicU8>,
+}
+
 fn update_failover_state(
     local: NodeIdentity,
     node_id: NodeId,
     state: FailureState,
     observed_position: Option<LogPosition>,
-    membership: &Arc<Mutex<PeerMembership>>,
-    failed_leader: &Arc<Mutex<Option<NodeId>>>,
-    active_candidate: &Arc<Mutex<Option<PeerMember>>>,
-    local_position: &Arc<RwLock<Option<LogPosition>>>,
-    failure_state: &Arc<AtomicU8>,
+    context: &FailoverStateContext,
 ) {
-    failure_state.store(failure_state_value(state), Ordering::Relaxed);
-    let mut membership_guard = membership.lock();
+    context
+        .failure_state
+        .store(failure_state_value(state), Ordering::Relaxed);
+    let mut membership_guard = context.membership.lock();
     let Some(peer) = membership_guard.get(node_id) else {
         return;
     };
@@ -617,7 +613,7 @@ fn update_failover_state(
     {
         return;
     }
-    let mut failed_leader_guard = failed_leader.lock();
+    let mut failed_leader_guard = context.failed_leader.lock();
     match state {
         FailureState::Down => *failed_leader_guard = Some(node_id),
         FailureState::Alive if *failed_leader_guard == Some(node_id) => *failed_leader_guard = None,
@@ -629,9 +625,9 @@ fn update_failover_state(
     });
     match decision {
         FailoverDecision::Candidate(candidate) => {
-            let mut active = active_candidate.lock();
+            let mut active = context.active_candidate.lock();
             if *active != Some(candidate) {
-                let local_last = *local_position.read();
+                let local_last = *context.local_position.read();
                 let plan = RecoveryProtocol::new(8, Duration::from_secs(30))
                     .plan_with_peer_member(local, local_last, candidate);
                 match plan {
@@ -653,7 +649,7 @@ fn update_failover_state(
             }
         }
         FailoverDecision::NoCandidate => {
-            let mut active = active_candidate.lock();
+            let mut active = context.active_candidate.lock();
             if active.is_some() {
                 *active = None;
                 tracing::info!(
@@ -668,11 +664,7 @@ fn update_failover_state(
 async fn run_replication_position_monitor(
     local: NodeIdentity,
     peers: Vec<(SocketAddr, NodeId)>,
-    membership: Arc<Mutex<PeerMembership>>,
-    failed_leader: Arc<Mutex<Option<NodeId>>>,
-    active_candidate: Arc<Mutex<Option<PeerMember>>>,
-    local_position: Arc<RwLock<Option<LogPosition>>>,
-    failure_state: Arc<AtomicU8>,
+    context: FailoverStateContext,
     interval_duration: Duration,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -687,7 +679,7 @@ async fn run_replication_position_monitor(
             }
             _ = interval.tick() => {
                 for (peer_addr, peer_id) in &peers {
-                    let position = *local_position.read();
+                    let position = *context.local_position.read();
                     match server::probe_replication_position_at(
                         *peer_addr,
                         local,
@@ -704,11 +696,7 @@ async fn run_replication_position_monitor(
                                 *peer_id,
                                 FailureState::Alive,
                                 message.position(),
-                                &membership,
-                                &failed_leader,
-                                &active_candidate,
-                                &local_position,
-                                &failure_state,
+                            &context,
                             );
                         }
                         Err(error) => {
@@ -726,11 +714,7 @@ async fn run_replication_position_monitor(
                                 *peer_id,
                                 state,
                                 None,
-                                &membership,
-                                &failed_leader,
-                                &active_candidate,
-                                &local_position,
-                                &failure_state,
+                                &context,
                             );
                             tracing::debug!(peer = ?peer_id, error = %error, "replication position probe failed");
                         }
