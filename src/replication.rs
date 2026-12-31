@@ -949,6 +949,11 @@ impl ReplicationHandoff {
                     });
                 }
                 let mut staged = target.clone();
+                // A target may already have been promoted to its local leader
+                // identity. The incoming suffix still belongs to the source
+                // candidate, so validate and append it under the candidate
+                // leader before the takeover completion promotes the target.
+                staged.leader_id = Some(self.candidate.node_id);
                 for (offset, entry) in entries.iter().enumerate() {
                     let offset = u64::try_from(offset)
                         .map_err(|_| ReplicationError::InvalidLogPosition)?;
@@ -1259,6 +1264,36 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(target.last_position(), Some(LogPosition::new(3, 9)));
+
+        let next_candidate = PeerMember::new(
+            candidate.identity,
+            FailureState::Alive,
+            Some(LogPosition::new(4, 12)),
+        )
+        .unwrap();
+        let next_handoff = ReplicationHandoff::prepare(
+            RecoveryProtocol::new(8, Duration::from_secs(30)),
+            local,
+            target.last_position(),
+            next_candidate,
+        )
+        .unwrap();
+        let next_entries = (10..=12)
+            .map(|index| {
+                ReplicationLogEntry::new(
+                    LogPosition::new(4, index),
+                    candidate.identity.node_id,
+                    LogEntryKind::Command,
+                    Bytes::from(format!("SET next{index} {index}")),
+                )
+            })
+            .collect::<Vec<_>>();
+        next_handoff.apply_suffix(&mut target, &next_entries).unwrap();
+        assert_eq!(
+            next_handoff.complete_takeover(&mut target, 5),
+            Ok(LogPosition::new(5, 12))
+        );
+        assert_eq!(target.leader_id(), Some(local.node_id));
     }
 
     #[test]
