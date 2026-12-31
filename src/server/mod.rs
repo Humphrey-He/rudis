@@ -36,6 +36,82 @@ const HANDOFF_ENTRY_HEADER_LEN: usize = 8 + 8 + 16 + 1 + 8 + 4;
 const MAX_HANDOFF_ENTRIES: usize = 1024;
 const MAX_HANDOFF_BYTES: usize = 16 * 1024 * 1024;
 
+fn validate_request_identity(
+    request: NodeIdentity,
+    local: NodeIdentity,
+    allowed_peers: Option<&[NodeIdentity]>,
+    scope: &str,
+) -> io::Result<()> {
+    if request.cluster_id != local.cluster_id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{scope} cluster identity mismatch"),
+        ));
+    }
+    if let Some(allowed_peers) = allowed_peers {
+        if !allowed_peers.iter().any(|peer| {
+            peer.cluster_id == request.cluster_id
+                && peer.node_id == request.node_id
+                && request.incarnation >= peer.incarnation
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{scope} requester identity is not an allowed peer"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_position_progress(
+    requested: Option<LogPosition>,
+    response: Option<LogPosition>,
+    scope: &str,
+) -> io::Result<()> {
+    match (requested, response) {
+        (Some(requested), Some(response))
+            if response.index < requested.index
+                || (response.index == requested.index && response.term < requested.term) =>
+        {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{scope} response position is stale"),
+            ))
+        }
+        (Some(_), None) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{scope} response position is stale"),
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn validate_handoff_response_position(
+    requested: Option<LogPosition>,
+    response: Option<LogPosition>,
+    entries: &[ReplicationLogEntry],
+) -> io::Result<()> {
+    validate_position_progress(requested, response, "replication handoff")?;
+    let expected = entries.last().map(|entry| entry.position).or(requested);
+    if response != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "replication handoff response position does not match suffix",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_handoff_term(previous: u64, current: u64) -> io::Result<()> {
+    if current < previous {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "replication handoff entry term regressed",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ServerLimits {
     pub max_connections: usize,
@@ -129,6 +205,50 @@ pub async fn probe_replication_position_at(
     expected_peer: NodeId,
     timeout_duration: std::time::Duration,
 ) -> io::Result<ReplicationPositionMessage> {
+    probe_replication_position_at_checked(
+        peer_addr,
+        local,
+        local_position,
+        expected_peer,
+        None,
+        timeout_duration,
+    )
+    .await
+}
+
+/// Probe a peer and require an exact configured peer identity, including incarnation.
+pub async fn probe_replication_position_at_with_identity(
+    peer_addr: SocketAddr,
+    local: NodeIdentity,
+    local_position: Option<LogPosition>,
+    expected_peer: NodeIdentity,
+    timeout_duration: std::time::Duration,
+) -> io::Result<ReplicationPositionMessage> {
+    if expected_peer.cluster_id != local.cluster_id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "replication position expected peer cluster mismatch",
+        ));
+    }
+    probe_replication_position_at_checked(
+        peer_addr,
+        local,
+        local_position,
+        expected_peer.node_id,
+        Some(expected_peer.incarnation),
+        timeout_duration,
+    )
+    .await
+}
+
+async fn probe_replication_position_at_checked(
+    peer_addr: SocketAddr,
+    local: NodeIdentity,
+    local_position: Option<LogPosition>,
+    expected_peer: NodeId,
+    expected_incarnation: Option<u64>,
+    timeout_duration: std::time::Duration,
+) -> io::Result<ReplicationPositionMessage> {
     let request = ReplicationPositionMessage::new(local, local_position)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     let response = timeout(timeout_duration, async {
@@ -150,6 +270,12 @@ pub async fn probe_replication_position_at(
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "replication position peer identity mismatch",
+            ));
+        }
+        if expected_incarnation.is_some_and(|incarnation| identity.incarnation < incarnation) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "replication position peer incarnation mismatch",
             ));
         }
         Ok(message)
@@ -182,6 +308,27 @@ pub async fn serve_replication_position(
     position: Arc<RwLock<Option<LogPosition>>>,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
+    serve_replication_position_inner(listener, local, position, None, shutdown).await
+}
+
+/// Serve replication positions while requiring requesters to be in the allowlist.
+pub async fn serve_replication_position_with_peers(
+    listener: TcpListener,
+    local: NodeIdentity,
+    position: Arc<RwLock<Option<LogPosition>>>,
+    allowed_peers: Arc<Vec<NodeIdentity>>,
+    shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    serve_replication_position_inner(listener, local, position, Some(allowed_peers), shutdown).await
+}
+
+async fn serve_replication_position_inner(
+    listener: TcpListener,
+    local: NodeIdentity,
+    position: Arc<RwLock<Option<LogPosition>>>,
+    allowed_peers: Option<Arc<Vec<NodeIdentity>>>,
+    mut shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
     let mut connections = JoinSet::new();
     let mut is_shutting_down = *shutdown.borrow_and_update();
     while !is_shutting_down || !connections.is_empty() {
@@ -198,6 +345,7 @@ pub async fn serve_replication_position(
                     stream,
                     local,
                     current_position,
+                    allowed_peers.clone(),
                 ));
             }
             completed = connections.join_next(), if !connections.is_empty() => {
@@ -227,6 +375,7 @@ async fn handle_replication_position_connection(
     mut stream: TcpStream,
     local: NodeIdentity,
     position: Arc<RwLock<Option<LogPosition>>>,
+    allowed_peers: Option<Arc<Vec<NodeIdentity>>>,
 ) -> io::Result<()> {
     let mut request = [0_u8; REPLICATION_POSITION_WIRE_LEN];
     timeout(
@@ -242,12 +391,7 @@ async fn handle_replication_position_connection(
     })??;
     let message = ReplicationPositionMessage::decode(&request)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
-    if message.identity().cluster_id != local.cluster_id {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "replication position cluster identity mismatch",
-        ));
-    }
+    validate_request_identity(message.identity(), local, allowed_peers.as_deref(), "replication position")?;
     let response = ReplicationPositionMessage::new(local, *position.read())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     stream.write_all(&response.encode()).await?;
@@ -263,6 +407,50 @@ pub async fn probe_replication_handoff(
     peer_addr: SocketAddr,
     local: NodeIdentity,
     expected_peer: NodeId,
+    local_position: Option<LogPosition>,
+    timeout_duration: std::time::Duration,
+) -> io::Result<(ReplicationPositionMessage, Vec<ReplicationLogEntry>)> {
+    probe_replication_handoff_checked(
+        peer_addr,
+        local,
+        expected_peer,
+        None,
+        local_position,
+        timeout_duration,
+    )
+    .await
+}
+
+/// Probe a peer handoff and require an exact configured peer identity.
+pub async fn probe_replication_handoff_with_identity(
+    peer_addr: SocketAddr,
+    local: NodeIdentity,
+    expected_peer: NodeIdentity,
+    local_position: Option<LogPosition>,
+    timeout_duration: std::time::Duration,
+) -> io::Result<(ReplicationPositionMessage, Vec<ReplicationLogEntry>)> {
+    if expected_peer.cluster_id != local.cluster_id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "replication handoff expected peer cluster mismatch",
+        ));
+    }
+    probe_replication_handoff_checked(
+        peer_addr,
+        local,
+        expected_peer.node_id,
+        Some(expected_peer.incarnation),
+        local_position,
+        timeout_duration,
+    )
+    .await
+}
+
+async fn probe_replication_handoff_checked(
+    peer_addr: SocketAddr,
+    local: NodeIdentity,
+    expected_peer: NodeId,
+    expected_incarnation: Option<u64>,
     local_position: Option<LogPosition>,
     timeout_duration: std::time::Duration,
 ) -> io::Result<(ReplicationPositionMessage, Vec<ReplicationLogEntry>)> {
@@ -299,6 +487,12 @@ pub async fn probe_replication_handoff(
                 "replication handoff peer identity mismatch",
             ));
         }
+        if expected_incarnation.is_some_and(|incarnation| identity.incarnation < incarnation) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "replication handoff peer incarnation mismatch",
+            ));
+        }
         let mut count_bytes = [0_u8; 4];
         stream.read_exact(&mut count_bytes).await?;
         let count = usize::try_from(u32::from_be_bytes(count_bytes))
@@ -315,6 +509,7 @@ pub async fn probe_replication_handoff(
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "handoff index overflow"))?;
         let mut entries = Vec::with_capacity(count);
         let mut total_bytes = 0_usize;
+        let mut previous_term = local_position.map_or(0, |position| position.term);
         for offset in 0..count {
             let mut fixed = [0_u8; HANDOFF_ENTRY_HEADER_LEN];
             stream.read_exact(&mut fixed).await?;
@@ -366,6 +561,8 @@ pub async fn probe_replication_handoff(
                     "replication handoff entry identity or index mismatch",
                 ));
             }
+            validate_handoff_term(previous_term, term)?;
+            previous_term = term;
             let entry = ReplicationLogEntry {
                 position: LogPosition::new(term, index),
                 leader_id,
@@ -378,6 +575,7 @@ pub async fn probe_replication_handoff(
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
             entries.push(entry);
         }
+        validate_handoff_response_position(local_position, response.position(), &entries)?;
         Ok((response, entries))
     })
     .await
@@ -389,6 +587,27 @@ pub async fn serve_replication_handoff(
     listener: TcpListener,
     local: NodeIdentity,
     log: Arc<Mutex<ReplicationLog>>,
+    mut shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    serve_replication_handoff_inner(listener, local, log, None, shutdown).await
+}
+
+/// Serve replication handoffs while requiring requesters to be in the allowlist.
+pub async fn serve_replication_handoff_with_peers(
+    listener: TcpListener,
+    local: NodeIdentity,
+    log: Arc<Mutex<ReplicationLog>>,
+    allowed_peers: Arc<Vec<NodeIdentity>>,
+    shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    serve_replication_handoff_inner(listener, local, log, Some(allowed_peers), shutdown).await
+}
+
+async fn serve_replication_handoff_inner(
+    listener: TcpListener,
+    local: NodeIdentity,
+    log: Arc<Mutex<ReplicationLog>>,
+    allowed_peers: Option<Arc<Vec<NodeIdentity>>>,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let mut connections = JoinSet::new();
@@ -406,6 +625,7 @@ pub async fn serve_replication_handoff(
                     stream,
                     local,
                     Arc::clone(&log),
+                    allowed_peers.clone(),
                 ));
             }
             completed = connections.join_next(), if !connections.is_empty() => {
@@ -431,6 +651,7 @@ async fn handle_replication_handoff_connection(
     mut stream: TcpStream,
     local: NodeIdentity,
     log: Arc<Mutex<ReplicationLog>>,
+    allowed_peers: Option<Arc<Vec<NodeIdentity>>>,
 ) -> io::Result<()> {
     let mut request_bytes = [0_u8; REPLICATION_POSITION_WIRE_LEN];
     timeout(
@@ -446,12 +667,7 @@ async fn handle_replication_handoff_connection(
     })??;
     let request = ReplicationPositionMessage::decode(&request_bytes)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
-    if request.identity().cluster_id != local.cluster_id {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "replication handoff cluster identity mismatch",
-        ));
-    }
+    validate_request_identity(request.identity(), local, allowed_peers.as_deref(), "replication handoff")?;
     let from_index = request
         .position()
         .map(|position| position.index.checked_add(1))

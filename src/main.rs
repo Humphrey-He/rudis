@@ -280,6 +280,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
             all_peers.push(peer.clone());
         }
     }
+    let allowed_replication_peers = Arc::new(
+        all_peers
+            .iter()
+            .map(|peer| NodeIdentity {
+                cluster_id: node_identity.cluster_id,
+                node_id: peer.node_id,
+                incarnation: 1,
+            })
+            .collect::<Vec<_>>(),
+    );
     let failure_state = Arc::new(AtomicU8::new(u8::from(!all_peers.is_empty())));
     let failure_state_scope = if all_peers.is_empty() {
         "local_runtime"
@@ -378,7 +388,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
         };
         let peers = replication_peers
             .iter()
-            .map(|peer| (peer.addr, peer.node_id))
+            .map(|peer| {
+                (
+                    peer.addr,
+                    NodeIdentity {
+                        cluster_id: node_identity.cluster_id,
+                        node_id: peer.node_id,
+                        incarnation: 1,
+                    },
+                )
+            })
             .collect::<Vec<_>>();
         let shutdown = shutdown_rx.clone();
         Some(tokio::spawn(run_replication_position_monitor(
@@ -394,11 +413,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let replication_position_listener_task = if let Some(addr) = args.replication_listen {
         let listener = TcpListener::bind(addr).await?;
         let position = Arc::clone(&local_position);
+        let allowed_peers = Arc::clone(&allowed_replication_peers);
         let shutdown = shutdown_rx.clone();
         Some(tokio::spawn(async move {
-            if let Err(error) =
-                server::serve_replication_position(listener, node_identity, position, shutdown)
-                    .await
+            if let Err(error) = server::serve_replication_position_with_peers(
+                listener,
+                node_identity,
+                position,
+                allowed_peers,
+                shutdown,
+            )
+            .await
             {
                 tracing::warn!(error = %error, "replication position listener stopped");
             }
@@ -413,10 +438,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 .as_ref()
                 .expect("replication log configured"),
         );
+        let allowed_peers = Arc::clone(&allowed_replication_peers);
         let shutdown = shutdown_rx.clone();
         Some(tokio::spawn(async move {
-            if let Err(error) =
-                server::serve_replication_handoff(listener, node_identity, log, shutdown).await
+            if let Err(error) = server::serve_replication_handoff_with_peers(
+                listener,
+                node_identity,
+                log,
+                allowed_peers,
+                shutdown,
+            )
+            .await
             {
                 tracing::warn!(error = %error, "replication handoff listener stopped");
             }
@@ -440,7 +472,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
         );
         let peers = replication_peers
             .iter()
-            .map(|peer| (peer.addr, peer.node_id))
+            .map(|peer| {
+                (
+                    peer.addr,
+                    NodeIdentity {
+                        cluster_id: node_identity.cluster_id,
+                        node_id: peer.node_id,
+                        incarnation: 1,
+                    },
+                )
+            })
             .collect::<Vec<_>>();
         Some(tokio::spawn(run_replication_handoff_loop(
             node_identity,
@@ -663,7 +704,7 @@ fn update_failover_state(
 
 async fn run_replication_position_monitor(
     local: NodeIdentity,
-    peers: Vec<(SocketAddr, NodeId)>,
+    peers: Vec<(SocketAddr, NodeIdentity)>,
     context: FailoverStateContext,
     interval_duration: Duration,
     mut shutdown: watch::Receiver<bool>,
@@ -680,7 +721,7 @@ async fn run_replication_position_monitor(
             _ = interval.tick() => {
                 for (peer_addr, peer_id) in &peers {
                     let position = *context.local_position.read();
-                    match server::probe_replication_position_at(
+                    match server::probe_replication_position_at_with_identity(
                         *peer_addr,
                         local,
                         position,
@@ -690,17 +731,20 @@ async fn run_replication_position_monitor(
                     .await
                     {
                         Ok(message) => {
-                            failures.remove(peer_id);
+                            failures.remove(&peer_id.node_id);
+                            observe_peer_identity(&context, message.identity());
                             update_failover_state(
                                 local,
-                                *peer_id,
+                                peer_id.node_id,
                                 FailureState::Alive,
                                 message.position(),
                             &context,
                             );
                         }
                         Err(error) => {
-                            let first_failure = failures.entry(*peer_id).or_insert_with(Instant::now);
+                            let first_failure = failures
+                                .entry(peer_id.node_id)
+                                .or_insert_with(Instant::now);
                             let elapsed = first_failure.elapsed();
                             let state = if elapsed >= Duration::from_secs(10) {
                                 FailureState::Down
@@ -711,7 +755,7 @@ async fn run_replication_position_monitor(
                             };
                             update_failover_state(
                                 local,
-                                *peer_id,
+                                peer_id.node_id,
                                 state,
                                 None,
                                 &context,
@@ -723,6 +767,20 @@ async fn run_replication_position_monitor(
             }
         }
     }
+}
+
+fn observe_peer_identity(context: &FailoverStateContext, identity: NodeIdentity) {
+    let mut membership = context.membership.lock();
+    let Some(mut member) = membership.get(identity.node_id) else {
+        return;
+    };
+    if identity.cluster_id != member.identity.cluster_id
+        || identity.incarnation < member.identity.incarnation
+    {
+        return;
+    }
+    member.identity = identity;
+    let _ = membership.update(member);
 }
 
 async fn run_replication_log_maintenance(
@@ -760,7 +818,7 @@ async fn run_replication_log_maintenance(
 
 async fn run_replication_handoff_loop(
     local: NodeIdentity,
-    peers: Vec<(SocketAddr, NodeId)>,
+    peers: Vec<(SocketAddr, NodeIdentity)>,
     log: ReplicationLogHandle,
     database: Arc<ShardedDb>,
     active_candidate: Arc<Mutex<Option<PeerMember>>>,
@@ -785,17 +843,17 @@ async fn run_replication_handoff_loop(
                 if applied_source == Some(candidate.identity.node_id) {
                     continue;
                 }
-                let Some((peer_addr, _)) = peers.iter().find(|(_, peer_id)| {
-                    *peer_id == candidate.identity.node_id
+                let Some((peer_addr, expected_peer)) = peers.iter().find(|(_, peer_id)| {
+                    peer_id.node_id == candidate.identity.node_id
                 }) else {
                     tracing::warn!(candidate = ?candidate.identity.node_id, "R5 handoff candidate has no configured transport");
                     continue;
                 };
                 let local_last = *local_position.read();
-                let handoff = match server::probe_replication_handoff(
+                let handoff = match server::probe_replication_handoff_with_identity(
                     *peer_addr,
                     local,
-                    candidate.identity.node_id,
+                    *expected_peer,
                     local_last,
                     Duration::from_secs(2),
                 )

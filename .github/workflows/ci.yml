@@ -343,8 +343,10 @@ jobs:
         run: |
           position=$(grep -E 'R5_POSITION_EXCHANGE ' /tmp/rudis-test.log | tail -n 1 || true)
           handoff=$(grep -E 'R5_HANDOFF ' /tmp/rudis-test.log | tail -n 1 || true)
-          if [ -z "$position" ] || [ -z "$handoff" ]; then
-            echo "R5 replication handoff diagnostics were not emitted" >&2
+          leader_guard=$(grep -E 'R5_HANDOFF .*leader_guard=true' /tmp/rudis-test.log | tail -n 1 || true)
+          term_guard=$(grep -E 'R5_HANDOFF .*term_guard=true' /tmp/rudis-test.log | tail -n 1 || true)
+          if [ -z "$position" ] || [ -z "$handoff" ] || [ -z "$leader_guard" ] || [ -z "$term_guard" ]; then
+            echo "R5 replication handoff diagnostics were not emitted or missing leader/term guards" >&2
             exit 1
           fi
           {

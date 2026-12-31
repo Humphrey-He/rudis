@@ -163,7 +163,73 @@ fn r5_handoff_rejects_down_mismatch_divergence_and_bad_suffix() {
         Err(ReplicationError::ChecksumMismatch { index: 2 })
     );
     assert_eq!(target.last_position(), Some(LogPosition::new(2, 1)));
+
+    let leader_guard_candidate = PeerMember::new(
+        identity(3),
+        FailureState::Alive,
+        Some(LogPosition::new(2, 2)),
+    )
+    .unwrap();
+    let mut leader_guard_target =
+        ReplicationLog::for_leader(leader_guard_candidate.identity.node_id);
+    leader_guard_target
+        .append(entry(leader_guard_candidate.identity.node_id, 1))
+        .unwrap();
+    let leader_guard_handoff = ReplicationHandoff::prepare(
+        protocol,
+        local,
+        leader_guard_target.last_position(),
+        leader_guard_candidate,
+    )
+    .unwrap();
+    let leader_mismatch = ReplicationLogEntry::new(
+        LogPosition::new(2, 2),
+        node(9),
+        LogEntryKind::Command,
+        Bytes::from_static(b"SET handoff:leader-mismatch 2"),
+    );
+    let leader_guard = leader_guard_handoff.apply_suffix(&mut leader_guard_target, &[leader_mismatch])
+        == Err(ReplicationError::LeaderMismatch);
+    assert!(leader_guard);
+    assert_eq!(
+        leader_guard_target.last_position(),
+        Some(LogPosition::new(2, 1))
+    );
+
+    let term_guard_candidate = PeerMember::new(
+        identity(3),
+        FailureState::Alive,
+        Some(LogPosition::new(2, 2)),
+    )
+    .unwrap();
+    let mut term_guard_target =
+        ReplicationLog::for_leader(term_guard_candidate.identity.node_id);
+    term_guard_target
+        .append(entry(term_guard_candidate.identity.node_id, 1))
+        .unwrap();
+    let term_guard_leader = term_guard_candidate.identity.node_id;
+    let term_guard_handoff = ReplicationHandoff::prepare(
+        protocol,
+        local,
+        term_guard_target.last_position(),
+        term_guard_candidate,
+    )
+    .unwrap();
+    let term_regression = ReplicationLogEntry::new(
+        LogPosition::new(1, 2),
+        term_guard_leader,
+        LogEntryKind::Command,
+        Bytes::from_static(b"SET handoff:term-regression 2"),
+    );
+    let term_guard = term_guard_handoff.apply_suffix(&mut term_guard_target, &[term_regression])
+        == Err(ReplicationError::TermRegression);
+    assert!(term_guard);
+    assert_eq!(
+        term_guard_target.last_position(),
+        Some(LogPosition::new(2, 1))
+    );
     println!(
-        "R5_HANDOFF rejection_down=true cluster_guard=true divergence_guard=true checksum_guard=true replay_safe=true"
+        "R5_HANDOFF rejection_down=true cluster_guard=true divergence_guard=true checksum_guard=true leader_guard={} term_guard={} replay_safe=true",
+        leader_guard, term_guard
     );
 }
