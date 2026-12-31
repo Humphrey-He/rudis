@@ -2,12 +2,14 @@ use crate::{
     metrics::MetricsRegistry,
     protocol::Decoder,
     replication::{
-        FailureDetector, FailureState, HeartbeatMessage, NodeId, NodeIdentity, HEARTBEAT_WIRE_LEN,
+        FailureDetector, FailureState, HeartbeatMessage, LogPosition, NodeId, NodeIdentity,
+        ReplicationPositionMessage, HEARTBEAT_WIRE_LEN, REPLICATION_POSITION_WIRE_LEN,
     },
     CommandExecutor,
 };
 use crate::{protocol::Frame, CommandExecution};
 use bytes::BytesMut;
+use parking_lot::RwLock;
 use std::{
     collections::HashMap,
     future::Future,
@@ -109,6 +111,140 @@ pub async fn probe_peer_once(
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "heartbeat probe timed out"))??;
     Ok(response)
+}
+
+/// Probe a peer for its current R5 replication log position.
+///
+/// The exchange uses a dedicated control-plane listener and never enters the
+/// RESP2 command path. The request position is optional so a node can join the
+/// exchange before its local replication log has an entry.
+pub async fn probe_replication_position_at(
+    peer_addr: SocketAddr,
+    local: NodeIdentity,
+    local_position: Option<LogPosition>,
+    expected_peer: NodeId,
+    timeout_duration: std::time::Duration,
+) -> io::Result<ReplicationPositionMessage> {
+    let request = ReplicationPositionMessage::new(local, local_position)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    let response = timeout(timeout_duration, async {
+        let mut stream = TcpStream::connect(peer_addr).await?;
+        stream.write_all(&request.encode()).await?;
+        stream.flush().await?;
+        let mut bytes = [0_u8; REPLICATION_POSITION_WIRE_LEN];
+        stream.read_exact(&mut bytes).await?;
+        let message = ReplicationPositionMessage::decode(&bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+        let identity = message.identity();
+        if identity.cluster_id != local.cluster_id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "replication position cluster identity mismatch",
+            ));
+        }
+        if identity.node_id != expected_peer {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "replication position peer identity mismatch",
+            ));
+        }
+        Ok(message)
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "replication position probe timed out"))??;
+    Ok(response)
+}
+
+/// Probe a peer for its current R5 replication log position without a local
+/// position hint.
+pub async fn probe_replication_position_once(
+    peer_addr: SocketAddr,
+    local: NodeIdentity,
+    expected_peer: NodeId,
+    timeout_duration: std::time::Duration,
+) -> io::Result<ReplicationPositionMessage> {
+    probe_replication_position_at(
+        peer_addr,
+        local,
+        None,
+        expected_peer,
+        timeout_duration,
+    )
+    .await
+}
+
+/// Serve R5 replication position exchanges on a dedicated control-plane port.
+pub async fn serve_replication_position(
+    listener: TcpListener,
+    local: NodeIdentity,
+    position: Arc<RwLock<Option<LogPosition>>>,
+    mut shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    let mut connections = JoinSet::new();
+    let mut is_shutting_down = *shutdown.borrow_and_update();
+    while !is_shutting_down || !connections.is_empty() {
+        tokio::select! {
+            changed = shutdown.changed(), if !is_shutting_down => {
+                if changed.is_err() || *shutdown.borrow_and_update() {
+                    is_shutting_down = true;
+                }
+            }
+            accepted = listener.accept(), if !is_shutting_down => {
+                let (stream, _) = accepted?;
+                let current_position = Arc::clone(&position);
+                connections.spawn(handle_replication_position_connection(
+                    stream,
+                    local,
+                    current_position,
+                ));
+            }
+            completed = connections.join_next(), if !connections.is_empty() => {
+                if let Some(result) = completed {
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            tracing::debug!(error = %error, "replication position connection failed");
+                        }
+                        Err(error) => {
+                            tracing::debug!(error = %error, "replication position task failed");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    while let Some(result) = connections.join_next().await {
+        if let Err(error) = result {
+            tracing::debug!(error = %error, "replication position task failed during shutdown");
+        }
+    }
+    Ok(())
+}
+
+async fn handle_replication_position_connection(
+    mut stream: TcpStream,
+    local: NodeIdentity,
+    position: Arc<RwLock<Option<LogPosition>>>,
+) -> io::Result<()> {
+    let mut request = [0_u8; REPLICATION_POSITION_WIRE_LEN];
+    timeout(
+        std::time::Duration::from_secs(5),
+        stream.read_exact(&mut request),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "replication position request timed out"))??;
+    let message = ReplicationPositionMessage::decode(&request)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    if message.identity().cluster_id != local.cluster_id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "replication position cluster identity mismatch",
+        ));
+    }
+    let response = ReplicationPositionMessage::new(local, *position.read())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    stream.write_all(&response.encode()).await?;
+    stream.shutdown().await
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -673,13 +809,14 @@ where
 mod tests {
     use super::{
         monitor_peer_heartbeat, monitor_peer_heartbeats, probe_peer_once, serve_heartbeat,
-        serve_with_metrics_and_limits, write_response, HeartbeatMembershipUpdate,
-        HeartbeatMonitorConfig, ServerLimits,
+        probe_replication_position_at, probe_replication_position_once,
+        serve_replication_position, serve_with_metrics_and_limits, write_response,
+        HeartbeatMembershipUpdate, HeartbeatMonitorConfig, RwLock, ServerLimits,
     };
     use crate::{
         cmd::Dispatcher,
         protocol::{Decoder, Frame},
-        replication::{FailureState, NodeId, NodeIdentity},
+        replication::{FailureState, LogPosition, NodeId, NodeIdentity},
         storage::ShardedDb,
         CommandExecution, CommandExecutor,
     };
@@ -1422,6 +1559,87 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        shutdown_tx.send(true).unwrap();
+        timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn replication_position_probe_round_trips_over_dedicated_listener() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_identity = heartbeat_identity(11, 2);
+        let client_identity = heartbeat_identity(11, 1);
+        let position = Arc::new(RwLock::new(Some(LogPosition::new(3, 12))));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(serve_replication_position(
+            listener,
+            server_identity,
+            Arc::clone(&position),
+            shutdown_rx,
+        ));
+
+        let observed = probe_replication_position_at(
+            address,
+            client_identity,
+            Some(LogPosition::new(3, 10)),
+            server_identity.node_id,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(observed.identity(), server_identity);
+        assert_eq!(observed.position(), Some(LogPosition::new(3, 12)));
+
+        shutdown_tx.send(true).unwrap();
+        timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn replication_position_probe_rejects_wrong_cluster_and_peer() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_identity = heartbeat_identity(12, 2);
+        let client_identity = heartbeat_identity(13, 1);
+        let position = Arc::new(RwLock::new(None));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(serve_replication_position(
+            listener,
+            server_identity,
+            Arc::clone(&position),
+            shutdown_rx,
+        ));
+
+        assert!(
+            probe_replication_position_once(
+                address,
+                client_identity,
+                server_identity.node_id,
+                Duration::from_secs(1),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            probe_replication_position_once(
+                address,
+                server_identity,
+                NodeId::from_bytes([9; 16]),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidData
+        );
 
         shutdown_tx.send(true).unwrap();
         timeout(Duration::from_secs(1), task)
