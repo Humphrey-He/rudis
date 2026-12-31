@@ -131,6 +131,12 @@ jobs:
             tail -n 200 /tmp/rudis-test.log || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          while IFS= read -r line; do
+            line=${line//'%'/'%25'}
+            line=${line//$'\r'/'%0D'}
+            line=${line//$'\n'/'%0A'}
+            echo "::error file=tests,line=1::$line"
+          done < <(tail -n 200 /tmp/rudis-test.log || true)
       - name: Publish R3 AOF recovery diagnostics
         if: success()
         run: |
