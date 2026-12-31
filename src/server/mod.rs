@@ -306,7 +306,7 @@ pub async fn serve_replication_position(
     listener: TcpListener,
     local: NodeIdentity,
     position: Arc<RwLock<Option<LogPosition>>>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
     serve_replication_position_inner(listener, local, position, None, shutdown).await
 }
@@ -394,7 +394,7 @@ async fn handle_replication_position_connection(
     validate_request_identity(
         message.identity(),
         local,
-        allowed_peers.as_deref(),
+        allowed_peers.as_ref().map(|peers| peers.as_slice()),
         "replication position",
     )?;
     let response = ReplicationPositionMessage::new(local, *position.read())
@@ -592,7 +592,7 @@ pub async fn serve_replication_handoff(
     listener: TcpListener,
     local: NodeIdentity,
     log: Arc<Mutex<ReplicationLog>>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
     serve_replication_handoff_inner(listener, local, log, None, shutdown).await
 }
@@ -675,7 +675,7 @@ async fn handle_replication_handoff_connection(
     validate_request_identity(
         request.identity(),
         local,
-        allowed_peers.as_deref(),
+        allowed_peers.as_ref().map(|peers| peers.as_slice()),
         "replication handoff",
     )?;
     let from_index = request
