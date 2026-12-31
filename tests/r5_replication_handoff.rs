@@ -188,7 +188,8 @@ fn r5_handoff_rejects_down_mismatch_divergence_and_bad_suffix() {
         LogEntryKind::Command,
         Bytes::from_static(b"SET handoff:leader-mismatch 2"),
     );
-    let leader_guard = leader_guard_handoff.apply_suffix(&mut leader_guard_target, &[leader_mismatch])
+    let leader_guard = leader_guard_handoff
+        .apply_suffix(&mut leader_guard_target, &[leader_mismatch])
         == Err(ReplicationError::LeaderMismatch);
     assert!(leader_guard);
     assert_eq!(
@@ -202,8 +203,7 @@ fn r5_handoff_rejects_down_mismatch_divergence_and_bad_suffix() {
         Some(LogPosition::new(2, 2)),
     )
     .unwrap();
-    let mut term_guard_target =
-        ReplicationLog::for_leader(term_guard_candidate.identity.node_id);
+    let mut term_guard_target = ReplicationLog::for_leader(term_guard_candidate.identity.node_id);
     term_guard_target
         .append(entry(term_guard_candidate.identity.node_id, 1))
         .unwrap();

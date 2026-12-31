@@ -391,7 +391,12 @@ async fn handle_replication_position_connection(
     })??;
     let message = ReplicationPositionMessage::decode(&request)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
-    validate_request_identity(message.identity(), local, allowed_peers.as_deref(), "replication position")?;
+    validate_request_identity(
+        message.identity(),
+        local,
+        allowed_peers.as_deref(),
+        "replication position",
+    )?;
     let response = ReplicationPositionMessage::new(local, *position.read())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     stream.write_all(&response.encode()).await?;
@@ -667,7 +672,12 @@ async fn handle_replication_handoff_connection(
     })??;
     let request = ReplicationPositionMessage::decode(&request_bytes)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
-    validate_request_identity(request.identity(), local, allowed_peers.as_deref(), "replication handoff")?;
+    validate_request_identity(
+        request.identity(),
+        local,
+        allowed_peers.as_deref(),
+        "replication handoff",
+    )?;
     let from_index = request
         .position()
         .map(|position| position.index.checked_add(1))
