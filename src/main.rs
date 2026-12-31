@@ -281,10 +281,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         FailureState::Alive | FailureState::Suspect => {}
                     }
                     let failed_leader_id = *failed_leader_guard;
-                    let decision = (*failed_leader_guard).map_or(
-                        FailoverDecision::NoCandidate,
-                        |leader| membership_guard.select_failover_candidate(leader),
-                    );
+                    let decision = (*failed_leader_guard)
+                        .map_or(FailoverDecision::NoCandidate, |leader| {
+                            membership_guard.select_failover_candidate(leader)
+                        });
                     match decision {
                         FailoverDecision::Candidate(candidate) => {
                             let mut active_candidate = failover_candidate.lock();
