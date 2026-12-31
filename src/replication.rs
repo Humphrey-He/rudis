@@ -944,7 +944,7 @@ impl ReplicationHandoff {
                         actual: actual_count,
                     });
                 }
-                let expected_previous = from_index.checked_sub(1).unwrap_or(0);
+                let expected_previous = from_index.saturating_sub(1);
                 let actual_previous = target.last_position().map_or(0, |position| position.index);
                 if actual_previous != expected_previous {
                     return Err(ReplicationError::HandoffLogPositionMismatch {
