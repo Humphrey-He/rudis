@@ -121,6 +121,16 @@ jobs:
           cargo test --all-targets -- --nocapture 2>&1 | tee /tmp/rudis-test.log
           status=${PIPESTATUS[0]}
           exit "$status"
+      - name: Publish test failure diagnostics
+        if: failure()
+        run: |
+          {
+            echo "### Test failure diagnostics"
+            echo
+            echo '```text'
+            tail -n 200 /tmp/rudis-test.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Publish R3 AOF recovery diagnostics
         if: success()
         run: |
