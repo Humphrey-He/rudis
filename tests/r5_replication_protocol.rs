@@ -286,6 +286,81 @@ fn r5_recovery_protocol_rejects_source_with_older_term_at_a_longer_index() {
 }
 
 #[test]
+fn r5_recovery_protocol_gates_down_peer_after_integrity_checks() {
+    let local = identity(2);
+    let source = identity(3);
+    let protocol = RecoveryProtocol::new(8, Duration::from_secs(30));
+    for state in [FailureState::Alive, FailureState::Suspect] {
+        let plan = protocol
+            .plan_with_peer_state(
+                local,
+                source,
+                Some(LogPosition::new(2, 4)),
+                Some(LogPosition::new(2, 8)),
+                state,
+            )
+            .expect("build available-peer recovery plan");
+        assert_eq!(
+            plan.decision,
+            RecoveryDecision::ApplySuffix {
+                from_index: 5,
+                to_index: 8,
+            }
+        );
+        assert_eq!(plan.rpo_entries, 4);
+    }
+
+    let down = protocol
+        .plan_with_peer_state(
+            local,
+            source,
+            Some(LogPosition::new(2, 4)),
+            Some(LogPosition::new(2, 8)),
+            FailureState::Down,
+        )
+        .expect("build down-peer recovery plan");
+    assert_eq!(
+        down.decision,
+        RecoveryDecision::Reject(RecoveryRejectReason::PeerUnavailable)
+    );
+    assert_eq!(down.rpo_entries, 0);
+
+    let cluster_mismatch = protocol
+        .plan_with_peer_state(
+            local,
+            NodeIdentity {
+                cluster_id: node(9),
+                ..source
+            },
+            None,
+            None,
+            FailureState::Down,
+        )
+        .expect("preserve cluster mismatch");
+    assert_eq!(
+        cluster_mismatch.decision,
+        RecoveryDecision::Reject(RecoveryRejectReason::ClusterMismatch)
+    );
+
+    let divergent = protocol
+        .plan_with_peer_state(
+            local,
+            source,
+            Some(LogPosition::new(2, 4)),
+            Some(LogPosition::new(1, 4)),
+            FailureState::Down,
+        )
+        .expect("preserve log divergence");
+    assert_eq!(
+        divergent.decision,
+        RecoveryDecision::Reject(RecoveryRejectReason::LogDiverged)
+    );
+    println!(
+        "R5_RECOVERY_PEER_GATE alive_and_suspect_preserved=true down_rejected=true integrity_priority=true"
+    );
+}
+
+#[test]
 fn r5_recovery_protocol_handles_maximum_safe_log_index_without_wrapping() {
     let local = identity(2);
     let source = identity(3);

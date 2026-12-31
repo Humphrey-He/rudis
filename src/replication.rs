@@ -350,6 +350,7 @@ pub enum RecoveryRejectReason {
     LogDiverged,
     GapExceedsRpo,
     SourceBehindLocal,
+    PeerUnavailable,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -381,6 +382,28 @@ impl RecoveryProtocol {
             self.max_rpo_entries,
             self.rto_target,
         )
+    }
+
+    pub fn plan_with_peer_state(
+        self,
+        local: NodeIdentity,
+        source: NodeIdentity,
+        local_last: Option<LogPosition>,
+        source_last: Option<LogPosition>,
+        peer_state: FailureState,
+    ) -> Result<RecoveryPlan, ReplicationError> {
+        let mut plan = self.plan(local, source, local_last, source_last)?;
+        if peer_state == FailureState::Down
+            && !matches!(
+                plan.decision,
+                RecoveryDecision::Reject(RecoveryRejectReason::ClusterMismatch)
+                    | RecoveryDecision::Reject(RecoveryRejectReason::LogDiverged)
+            )
+        {
+            plan.decision = RecoveryDecision::Reject(RecoveryRejectReason::PeerUnavailable);
+            plan.rpo_entries = 0;
+        }
+        Ok(plan)
     }
 }
 
