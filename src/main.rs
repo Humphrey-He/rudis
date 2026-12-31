@@ -14,11 +14,15 @@ use rudis::{
     cmd::Dispatcher,
     metrics::MetricsRegistry,
     persistence::{self, AofWriter, AppendFsync},
-    replication::{FailureDetector, FailureState, NodeId},
+    replication::{
+        FailoverDecision, FailureDetector, FailureState, NodeId, NodeIdentity, PeerMember,
+        PeerMembership, RecoveryProtocol,
+    },
     server,
     server::ServerLimits,
     storage::ShardedDb,
 };
+use parking_lot::Mutex;
 use tokio::{net::TcpListener, sync::watch};
 
 #[derive(Debug, Parser)]
@@ -71,9 +75,9 @@ struct Args {
     #[arg(long)]
     heartbeat_listen: Option<SocketAddr>,
 
-    /// Peer heartbeat target in the form <node-id>@<socket-addr>.
+    /// Peer heartbeat target in the form <node-id>@<socket-addr>. Repeat for membership peers.
     #[arg(long, value_parser = parse_heartbeat_peer)]
-    heartbeat_peer: Option<HeartbeatPeer>,
+    heartbeat_peer: Vec<HeartbeatPeer>,
 
     /// Interval between outbound peer heartbeat probes in milliseconds.
     #[arg(long, default_value_t = 1000, value_parser = parse_positive_u64)]
@@ -217,23 +221,110 @@ async fn main() -> Result<(), Box<dyn Error>> {
     });
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let heartbeat_peer = args.heartbeat_peer.clone();
-    let failure_state = Arc::new(AtomicU8::new(u8::from(heartbeat_peer.is_some())));
-    let failure_state_scope = if heartbeat_peer.is_some() {
-        "peer"
-    } else {
+    let heartbeat_peers = args.heartbeat_peer.clone();
+    let failure_state = Arc::new(AtomicU8::new(u8::from(!heartbeat_peers.is_empty())));
+    let failure_state_scope = if heartbeat_peers.is_empty() {
         "local_runtime"
+    } else {
+        "peer_membership"
     };
     let heartbeat_interval = Duration::from_millis(args.heartbeat_interval_ms);
-    let failure_task = if let Some(peer) = heartbeat_peer.clone() {
+    let membership = if heartbeat_peers.is_empty() {
+        None
+    } else {
+        let mut membership = PeerMembership::new(heartbeat_peers.len())?;
+        for peer in &heartbeat_peers {
+            membership.add(PeerMember::new(
+                NodeIdentity {
+                    cluster_id: node_identity.cluster_id,
+                    node_id: peer.node_id,
+                    incarnation: 1,
+                },
+                FailureState::Suspect,
+                None,
+            )?)?;
+        }
+        Some(Arc::new(Mutex::new(membership)))
+    };
+    let failover_candidate = Arc::new(Mutex::new(None::<PeerMember>));
+    let failed_leader = Arc::new(Mutex::new(None::<NodeId>));
+    let failure_task = if !heartbeat_peers.is_empty() {
         let state = Arc::clone(&failure_state);
         let local = node_identity;
         let shutdown = shutdown_rx.clone();
+        let peers = heartbeat_peers
+            .iter()
+            .map(|peer| (peer.addr, peer.node_id))
+            .collect::<Vec<_>>();
+        let membership = Arc::clone(membership.as_ref().expect("membership configured"));
+        let failover_candidate = Arc::clone(&failover_candidate);
+        let failed_leader = Arc::clone(&failed_leader);
         Some(tokio::spawn(async move {
-            if let Err(error) = server::monitor_peer_heartbeat(
+            let membership_update: server::HeartbeatMembershipUpdate = Arc::new(move |node_id, state| {
+                let mut membership_guard = membership.lock();
+                let Some(peer) = membership_guard.get(node_id) else {
+                    return;
+                };
+                if membership_guard
+                    .update_state(node_id, state, peer.last_log)
+                    .is_err()
+                {
+                    return;
+                }
+                let mut failed_leader_guard = failed_leader.lock();
+                match state {
+                    FailureState::Down => *failed_leader_guard = Some(node_id),
+                    FailureState::Alive if *failed_leader_guard == Some(node_id) => {
+                        *failed_leader_guard = None
+                    }
+                    FailureState::Alive | FailureState::Suspect => {}
+                }
+                let failed_leader_id = *failed_leader_guard;
+                let decision = (*failed_leader_guard)
+                    .map_or(FailoverDecision::NoCandidate, |leader| {
+                        membership_guard.select_failover_candidate(leader)
+                    });
+                match decision {
+                    FailoverDecision::Candidate(candidate) => {
+                        let mut active_candidate = failover_candidate.lock();
+                        if *active_candidate != Some(candidate) {
+                            let plan = RecoveryProtocol::new(8, Duration::from_secs(30))
+                                .plan_with_peer_member(local, None, candidate);
+                            match plan {
+                                Ok(plan) => {
+                                    tracing::info!(
+                                        failed_leader = ?failed_leader_id,
+                                        candidate = ?candidate.identity.node_id,
+                                        recovery_decision = ?plan.decision,
+                                        "automatic R5 failover candidate selected"
+                                    );
+                                    *active_candidate = Some(candidate);
+                                }
+                                Err(error) => {
+                                    tracing::warn!(
+                                        error = %error,
+                                        "automatic R5 failover candidate rejected"
+                                    );
+                                    *active_candidate = None;
+                                }
+                            }
+                        }
+                    }
+                    FailoverDecision::NoCandidate => {
+                        let mut active_candidate = failover_candidate.lock();
+                        if active_candidate.is_some() {
+                            *active_candidate = None;
+                            tracing::info!(
+                                failed_leader = ?failed_leader_id,
+                                "automatic R5 failover candidate cleared"
+                            );
+                        }
+                    }
+                }
+            });
+            if let Err(error) = server::monitor_peer_heartbeats(
                 local,
-                peer.addr,
-                peer.node_id,
+                peers,
                 state,
                 server::HeartbeatMonitorConfig {
                     interval: heartbeat_interval,
@@ -241,10 +332,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     down_after: Duration::from_secs(10),
                 },
                 shutdown,
+                Some(membership_update),
             )
             .await
             {
-                tracing::warn!(error = %error, "peer heartbeat monitor stopped");
+                tracing::warn!(error = %error, "peer heartbeat membership monitor stopped");
             }
         }))
     } else {

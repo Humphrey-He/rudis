@@ -47,11 +47,11 @@ Use `--help` to see all server options. `--maxmemory` sets the approximate total
 
 ### R5 peer heartbeat
 
-Rudis can monitor one configured peer through a dedicated TCP heartbeat listener. The heartbeat frame carries the cluster ID, node ID, and incarnation. It uses a separate port from Redis RESP2 traffic, so command parsing and pipeline execution keep their existing path.
+Rudis can monitor multiple configured peers through a dedicated TCP heartbeat listener. The heartbeat frame carries the cluster ID, node ID, and incarnation. It uses a separate port from Redis RESP2 traffic, so command parsing and pipeline execution keep their existing path.
 
-Configure a node to answer heartbeat probes with `--heartbeat-listen 127.0.0.1:16379`. Configure a monitoring node with `--heartbeat-peer <32-hex-node-id>@127.0.0.1:16379`. `--heartbeat-interval-ms` controls the probe interval and defaults to 1000 milliseconds. The peer node ID comes from the node's persisted identity and the cluster ID must match both nodes. Configure the peer option on both nodes when bidirectional monitoring is required.
+Configure a node to answer heartbeat probes with `--heartbeat-listen 127.0.0.1:16379`. Configure a monitoring node with one or more repeated `--heartbeat-peer <32-hex-node-id>@127.0.0.1:16379` options. `--heartbeat-interval-ms` controls the probe interval and defaults to 1000 milliseconds. The peer node ID comes from the node's persisted identity and the cluster ID must match all nodes. Configure the peer options on each node when bidirectional monitoring is required.
 
-The Admin overview and metrics expose `failure_state_scope` as `peer` when peer monitoring is configured. The current stage supports one peer per process and liveness monitoring. R5 recovery remains an internal Rudis protocol, while Redis REPLICAOF, PSYNC, and Cluster wire protocols remain outside the compatibility boundary.
+The Admin overview and metrics expose `failure_state_scope` as `peer_membership` when peer monitoring is configured. A Down peer triggers deterministic candidate selection from Alive peers, ordered by the highest R5 log position and then node ID. The selected candidate is passed through the R5 recovery gate before the control-plane failover decision is recorded. RESP2 command traffic stays on the current process, and Redis REPLICAOF, PSYNC, Sentinel, and Cluster wire protocols remain outside the compatibility boundary.
 
 ## Build and release provenance
 
