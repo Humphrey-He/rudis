@@ -310,6 +310,24 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           echo "::notice file=tests/r5_multi_peer.rs,line=1,title=R5 multi-peer membership::$membership"
           echo "::notice file=tests/r5_multi_peer.rs,line=1,title=R5 failover recovery gate::$gate"
+      - name: Publish R5 replication handoff diagnostics
+        if: success()
+        run: |
+          position=$(grep -E 'R5_POSITION_EXCHANGE ' /tmp/rudis-test.log | tail -n 1 || true)
+          handoff=$(grep -E 'R5_HANDOFF ' /tmp/rudis-test.log | tail -n 1 || true)
+          if [ -z "$position" ] || [ -z "$handoff" ]; then
+            echo "R5 replication handoff diagnostics were not emitted" >&2
+            exit 1
+          fi
+          {
+            echo "### R5 replication position exchange and handoff"
+            echo
+            echo "\`$position\`"
+            echo
+            echo "\`$handoff\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice file=tests/r5_replication_handoff.rs,line=1,title=R5 position exchange::$position"
+          echo "::notice file=tests/r5_replication_handoff.rs,line=1,title=R5 replication handoff::$handoff"
       - name: Download Go compatibility dependencies
         working-directory: tests/compat_goredis
         run: go mod download
