@@ -62,12 +62,12 @@ jobs:
             echo "### Rustfmt diagnostics"
             echo
             echo '```diff'
-            git diff -- src/main.rs src/server/mod.rs src/admin/mod.rs src/replication.rs tests/r5_replication_protocol.rs tests/r5_multi_peer.rs | sed -n '1,360p'
+            git diff -- src/main.rs src/server/mod.rs src/admin/mod.rs src/replication.rs tests/r5_replication_protocol.rs tests/r5_multi_peer.rs tests/r5_replication_handoff.rs | sed -n '1,360p'
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           while IFS= read -r path; do
             echo "::error file=$path,line=1::rustfmt changed this file"
-          done < <(git diff --name-only -- src/main.rs src/server/mod.rs src/admin/mod.rs src/replication.rs tests/r5_replication_protocol.rs tests/r5_multi_peer.rs)
+          done < <(git diff --name-only -- src/main.rs src/server/mod.rs src/admin/mod.rs src/replication.rs tests/r5_replication_protocol.rs tests/r5_multi_peer.rs tests/r5_replication_handoff.rs)
           diff=$(git diff -- src/main.rs | sed -n '1,160p' | tr '\n' ' ')
           diff=${diff//'%'/'%25'}
           diff=${diff//$'\r'/'%0D'}
@@ -83,6 +83,11 @@ jobs:
           replication_diff=${replication_diff//$'\r'/'%0D'}
           replication_diff=${replication_diff//$'\n'/'%0A'}
           echo "::error file=src/replication.rs,line=1::$replication_diff"
+          handoff_test_diff=$(git diff -- tests/r5_replication_handoff.rs | sed -n '1,160p' | tr '\n' ' ')
+          handoff_test_diff=${handoff_test_diff//'%'/'%25'}
+          handoff_test_diff=${handoff_test_diff//$'\r'/'%0D'}
+          handoff_test_diff=${handoff_test_diff//$'\n'/'%0A'}
+          echo "::error file=tests/r5_replication_handoff.rs,line=1::$handoff_test_diff"
           multi_peer_diff=$(git diff -- tests/r5_multi_peer.rs | sed -n '1,160p' | tr '\n' ' ')
           multi_peer_diff=${multi_peer_diff//'%'/'%25'}
           multi_peer_diff=${multi_peer_diff//$'\r'/'%0D'}
