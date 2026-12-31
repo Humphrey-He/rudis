@@ -149,7 +149,7 @@ fn r5_handoff_rejects_down_mismatch_divergence_and_bad_suffix() {
     let candidate = PeerMember::new(
         identity(3),
         FailureState::Alive,
-        Some(LogPosition::new(2, 3)),
+        Some(LogPosition::new(2, 2)),
     )
     .unwrap();
     let mut target = ReplicationLog::for_leader(candidate.identity.node_id);
