@@ -2,14 +2,15 @@ use crate::{
     metrics::MetricsRegistry,
     protocol::Decoder,
     replication::{
-        FailureDetector, FailureState, HeartbeatMessage, LogPosition, NodeId, NodeIdentity,
-        ReplicationPositionMessage, HEARTBEAT_WIRE_LEN, REPLICATION_POSITION_WIRE_LEN,
+        FailureDetector, FailureState, HeartbeatMessage, LogEntryKind, LogPosition, NodeId,
+        NodeIdentity, ReplicationLog, ReplicationLogEntry, ReplicationPositionMessage,
+        HEARTBEAT_WIRE_LEN, REPLICATION_POSITION_WIRE_LEN,
     },
     CommandExecutor,
 };
 use crate::{protocol::Frame, CommandExecution};
-use bytes::BytesMut;
-use parking_lot::RwLock;
+use bytes::{Bytes, BytesMut};
+use parking_lot::{Mutex, RwLock};
 use std::{
     collections::HashMap,
     future::Future,
@@ -31,6 +32,9 @@ use tokio::{
 const READ_BUFFER_CAPACITY: usize = 16 * 1024;
 const WRITE_BUFFER_CAPACITY: usize = 16 * 1024;
 const MAX_RETAINED_BUFFER_CAPACITY: usize = 64 * 1024;
+const HANDOFF_ENTRY_HEADER_LEN: usize = 8 + 8 + 16 + 1 + 8 + 4;
+const MAX_HANDOFF_ENTRIES: usize = 1024;
+const MAX_HANDOFF_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ServerLimits {
@@ -244,6 +248,239 @@ async fn handle_replication_position_connection(
     let response = ReplicationPositionMessage::new(local, *position.read())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     stream.write_all(&response.encode()).await?;
+    stream.shutdown().await
+}
+
+/// Probe a peer and fetch the suffix after the supplied local log position.
+///
+/// The request and response headers use the fixed replication-position frame.
+/// Entry records remain on the dedicated handoff channel and never enter the
+/// RESP2 command listener.
+pub async fn probe_replication_handoff(
+    peer_addr: SocketAddr,
+    local: NodeIdentity,
+    expected_peer: NodeId,
+    local_position: Option<LogPosition>,
+    timeout_duration: std::time::Duration,
+) -> io::Result<(ReplicationPositionMessage, Vec<ReplicationLogEntry>)> {
+    let request = ReplicationPositionMessage::new(local, local_position)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    timeout(timeout_duration, async {
+        let mut stream = TcpStream::connect(peer_addr).await?;
+        stream.write_all(&request.encode()).await?;
+        stream.flush().await?;
+
+        let mut header = [0_u8; REPLICATION_POSITION_WIRE_LEN];
+        stream.read_exact(&mut header).await?;
+        let response = ReplicationPositionMessage::decode(&header)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+        let identity = response.identity();
+        if identity.cluster_id != local.cluster_id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "replication handoff cluster identity mismatch",
+            ));
+        }
+        if identity.node_id != expected_peer {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "replication handoff peer identity mismatch",
+            ));
+        }
+        let mut count_bytes = [0_u8; 4];
+        stream.read_exact(&mut count_bytes).await?;
+        let count = usize::try_from(u32::from_be_bytes(count_bytes))
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid handoff count"))?;
+        if count > MAX_HANDOFF_ENTRIES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "replication handoff entry count exceeds limit",
+            ));
+        }
+        let request_next = local_position
+            .map(|position| position.index.checked_add(1))
+            .unwrap_or(Some(1))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "handoff index overflow"))?;
+        let mut entries = Vec::with_capacity(count);
+        let mut total_bytes = 0_usize;
+        for offset in 0..count {
+            let mut fixed = [0_u8; HANDOFF_ENTRY_HEADER_LEN];
+            stream.read_exact(&mut fixed).await?;
+            let term = u64::from_be_bytes(fixed[..8].try_into().unwrap());
+            let index = u64::from_be_bytes(fixed[8..16].try_into().unwrap());
+            let leader_id = NodeId::from_bytes(fixed[16..32].try_into().unwrap());
+            let kind = match fixed[32] {
+                1 => LogEntryKind::Command,
+                2 => LogEntryKind::Checkpoint,
+                3 => LogEntryKind::RecoveryBarrier,
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid replication handoff entry kind",
+                    ));
+                }
+            };
+            let checksum = u64::from_be_bytes(fixed[33..41].try_into().unwrap());
+            let payload_len = usize::try_from(u32::from_be_bytes(fixed[41..45].try_into().unwrap()))
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid handoff payload length"))?;
+            total_bytes = total_bytes
+                .checked_add(HANDOFF_ENTRY_HEADER_LEN)
+                .and_then(|value| value.checked_add(payload_len))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "handoff payload overflow"))?;
+            if total_bytes > MAX_HANDOFF_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "replication handoff payload exceeds limit",
+                ));
+            }
+            let mut payload = vec![0_u8; payload_len];
+            stream.read_exact(&mut payload).await?;
+            let expected_index = request_next
+                .checked_add(u64::try_from(offset).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "handoff entry index overflow")
+                })?)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "handoff index overflow"))?;
+            if index != expected_index || leader_id != expected_peer {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "replication handoff entry identity or index mismatch",
+                ));
+            }
+            let entry = ReplicationLogEntry {
+                position: LogPosition::new(term, index),
+                leader_id,
+                kind,
+                payload: Bytes::from(payload),
+                checksum,
+            };
+            entry
+                .verify()
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+            entries.push(entry);
+        }
+        Ok((response, entries))
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "replication handoff timed out"))?
+}
+
+/// Serve R5 replication suffix handoffs on a dedicated control-plane port.
+pub async fn serve_replication_handoff(
+    listener: TcpListener,
+    local: NodeIdentity,
+    log: Arc<Mutex<ReplicationLog>>,
+    mut shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    let mut connections = JoinSet::new();
+    let mut is_shutting_down = *shutdown.borrow_and_update();
+    while !is_shutting_down || !connections.is_empty() {
+        tokio::select! {
+            changed = shutdown.changed(), if !is_shutting_down => {
+                if changed.is_err() || *shutdown.borrow_and_update() {
+                    is_shutting_down = true;
+                }
+            }
+            accepted = listener.accept(), if !is_shutting_down => {
+                let (stream, _) = accepted?;
+                connections.spawn(handle_replication_handoff_connection(
+                    stream,
+                    local,
+                    Arc::clone(&log),
+                ));
+            }
+            completed = connections.join_next(), if !connections.is_empty() => {
+                if let Some(result) = completed {
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => tracing::debug!(error = %error, "replication handoff connection failed"),
+                        Err(error) => tracing::debug!(error = %error, "replication handoff task failed"),
+                    }
+                }
+            }
+        }
+    }
+    while let Some(result) = connections.join_next().await {
+        if let Err(error) = result {
+            tracing::debug!(error = %error, "replication handoff task failed during shutdown");
+        }
+    }
+    Ok(())
+}
+
+async fn handle_replication_handoff_connection(
+    mut stream: TcpStream,
+    local: NodeIdentity,
+    log: Arc<Mutex<ReplicationLog>>,
+) -> io::Result<()> {
+    let mut request_bytes = [0_u8; REPLICATION_POSITION_WIRE_LEN];
+    timeout(
+        std::time::Duration::from_secs(5),
+        stream.read_exact(&mut request_bytes),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "replication handoff request timed out"))??;
+    let request = ReplicationPositionMessage::decode(&request_bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    if request.identity().cluster_id != local.cluster_id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "replication handoff cluster identity mismatch",
+        ));
+    }
+    let from_index = request
+        .position()
+        .map(|position| position.index.checked_add(1))
+        .unwrap_or(Some(1))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "handoff index overflow"))?;
+    let (last_position, entries) = {
+        let guard = log.lock();
+        let last = guard.last_position();
+        let suffix = guard
+            .suffix_from(from_index)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+        if suffix.len() > MAX_HANDOFF_ENTRIES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "replication handoff entry count exceeds limit",
+            ));
+        }
+        let total_bytes = suffix.iter().try_fold(0_usize, |total, entry| {
+            total
+                .checked_add(HANDOFF_ENTRY_HEADER_LEN)
+                .and_then(|value| value.checked_add(entry.payload.len()))
+                .ok_or(())
+        });
+        if !matches!(total_bytes, Ok(value) if value <= MAX_HANDOFF_BYTES) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "replication handoff payload exceeds limit",
+            ));
+        }
+        (last, suffix.to_vec())
+    };
+    let response = ReplicationPositionMessage::new(local, last_position)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    stream.write_all(&response.encode()).await?;
+    let count = u32::try_from(entries.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "handoff entry count overflow"))?;
+    stream.write_all(&count.to_be_bytes()).await?;
+    for entry in entries {
+        let payload_len = u32::try_from(entry.payload.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "handoff payload length overflow"))?;
+        let mut fixed = [0_u8; HANDOFF_ENTRY_HEADER_LEN];
+        fixed[..8].copy_from_slice(&entry.position.term.to_be_bytes());
+        fixed[8..16].copy_from_slice(&entry.position.index.to_be_bytes());
+        fixed[16..32].copy_from_slice(&entry.leader_id.as_bytes());
+        fixed[32] = match entry.kind {
+            LogEntryKind::Command => 1,
+            LogEntryKind::Checkpoint => 2,
+            LogEntryKind::RecoveryBarrier => 3,
+        };
+        fixed[33..41].copy_from_slice(&entry.checksum.to_be_bytes());
+        fixed[41..45].copy_from_slice(&payload_len.to_be_bytes());
+        stream.write_all(&fixed).await?;
+        stream.write_all(&entry.payload).await?;
+    }
     stream.shutdown().await
 }
 
@@ -810,17 +1047,22 @@ mod tests {
     use super::{
         monitor_peer_heartbeat, monitor_peer_heartbeats, probe_peer_once, serve_heartbeat,
         probe_replication_position_at, probe_replication_position_once,
-        serve_replication_position, serve_with_metrics_and_limits, write_response,
+        probe_replication_handoff, serve_replication_handoff, serve_replication_position,
+        serve_with_metrics_and_limits, write_response,
         HeartbeatMembershipUpdate, HeartbeatMonitorConfig, RwLock, ServerLimits,
     };
     use crate::{
         cmd::Dispatcher,
         protocol::{Decoder, Frame},
-        replication::{FailureState, LogPosition, NodeId, NodeIdentity},
+        replication::{
+            FailureState, LogEntryKind, LogPosition, NodeId, NodeIdentity, ReplicationLog,
+            ReplicationLogEntry,
+        },
         storage::ShardedDb,
         CommandExecution, CommandExecutor,
     };
     use bytes::{Bytes, BytesMut};
+    use parking_lot::Mutex as ParkingMutex;
     use std::{
         collections::HashMap,
         io,
@@ -1640,6 +1882,89 @@ mod tests {
             .kind(),
             io::ErrorKind::InvalidData
         );
+
+        shutdown_tx.send(true).unwrap();
+        timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn replication_handoff_probe_round_trips_verified_suffix() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_identity = heartbeat_identity(14, 2);
+        let client_identity = heartbeat_identity(14, 1);
+        let mut log = ReplicationLog::for_leader(server_identity.node_id);
+        for index in 1..=3 {
+            log.append(ReplicationLogEntry::new(
+                LogPosition::new(2, index),
+                server_identity.node_id,
+                LogEntryKind::Command,
+                Bytes::from(format!("SET handoff:{index} {index}")),
+            ))
+            .unwrap();
+        }
+        let log = Arc::new(ParkingMutex::new(log));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(serve_replication_handoff(
+            listener,
+            server_identity,
+            Arc::clone(&log),
+            shutdown_rx,
+        ));
+
+        let (observed, entries) = probe_replication_handoff(
+            address,
+            client_identity,
+            server_identity.node_id,
+            Some(LogPosition::new(2, 1)),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(observed.position(), Some(LogPosition::new(2, 3)));
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].position, LogPosition::new(2, 2));
+        assert_eq!(entries[1].position, LogPosition::new(2, 3));
+
+        shutdown_tx.send(true).unwrap();
+        timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn replication_handoff_probe_rejects_wrong_identity() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_identity = heartbeat_identity(15, 2);
+        let client_identity = heartbeat_identity(16, 1);
+        let log = Arc::new(ParkingMutex::new(ReplicationLog::for_leader(
+            server_identity.node_id,
+        )));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(serve_replication_handoff(
+            listener,
+            server_identity,
+            log,
+            shutdown_rx,
+        ));
+
+        let error = probe_replication_handoff(
+            address,
+            client_identity,
+            server_identity.node_id,
+            None,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 
         shutdown_tx.send(true).unwrap();
         timeout(Duration::from_secs(1), task)
