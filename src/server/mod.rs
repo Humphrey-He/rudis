@@ -9,6 +9,7 @@ use crate::{
 use crate::{protocol::Frame, CommandExecution};
 use bytes::BytesMut;
 use std::{
+    collections::HashMap,
     future::Future,
     io,
     net::SocketAddr,
@@ -20,7 +21,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::{watch, OwnedSemaphorePermit, Semaphore},
+    sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
     time::timeout,
 };
@@ -124,7 +125,29 @@ pub async fn monitor_peer_heartbeat(
     peer_id: NodeId,
     state: Arc<AtomicU8>,
     config: HeartbeatMonitorConfig,
+    shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    monitor_peer_heartbeats(
+        local,
+        vec![(peer_addr, peer_id)],
+        state,
+        config,
+        shutdown,
+        None,
+    )
+    .await
+}
+
+pub type HeartbeatMembershipUpdate = Arc<dyn Fn(NodeId, FailureState) + Send + Sync>;
+
+/// Monitor multiple configured peers with independent failure detectors.
+pub async fn monitor_peer_heartbeats(
+    local: NodeIdentity,
+    peers: Vec<(SocketAddr, NodeId)>,
+    state: Arc<AtomicU8>,
+    config: HeartbeatMonitorConfig,
     mut shutdown: watch::Receiver<bool>,
+    membership_update: Option<HeartbeatMembershipUpdate>,
 ) -> io::Result<()> {
     if config.interval.is_zero() {
         return Err(io::Error::new(
@@ -132,6 +155,77 @@ pub async fn monitor_peer_heartbeat(
             "heartbeat interval must be greater than zero",
         ));
     }
+    if config.suspect_after.is_zero() || config.down_after <= config.suspect_after {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "heartbeat failure timeouts are invalid",
+        ));
+    }
+    if peers.is_empty() {
+        state.store(0, Ordering::Relaxed);
+        return Ok(());
+    }
+
+    let (update_tx, mut update_rx) = mpsc::unbounded_channel();
+    let mut tasks = JoinSet::new();
+    let mut states = HashMap::with_capacity(peers.len());
+    for (peer_addr, peer_id) in peers {
+        states.insert(peer_id, FailureState::Suspect);
+        tasks.spawn(monitor_one_peer(
+            local,
+            peer_addr,
+            peer_id,
+            config,
+            shutdown.clone(),
+            update_tx.clone(),
+        ));
+    }
+    drop(update_tx);
+    state.store(1, Ordering::Relaxed);
+    let mut is_shutting_down = *shutdown.borrow_and_update();
+    while !is_shutting_down || !tasks.is_empty() {
+        tokio::select! {
+            changed = shutdown.changed(), if !is_shutting_down => {
+                if changed.is_err() || *shutdown.borrow_and_update() {
+                    is_shutting_down = true;
+                }
+            }
+            update = update_rx.recv(), if !is_shutting_down => {
+                match update {
+                    Some((peer_id, peer_state)) => {
+                        states.insert(peer_id, peer_state);
+                        let aggregate = states
+                            .values()
+                            .copied()
+                            .max_by_key(|value| failure_state_value(*value))
+                            .unwrap_or(FailureState::Alive);
+                        state.store(failure_state_value(aggregate), Ordering::Relaxed);
+                        if let Some(callback) = &membership_update {
+                            callback(peer_id, peer_state);
+                        }
+                    }
+                    None => is_shutting_down = true,
+                }
+            }
+            completed = tasks.join_next(), if !tasks.is_empty() => {
+                if let Some(Err(error)) = completed {
+                    tracing::debug!(error = %error, "heartbeat peer monitor task failed");
+                }
+            }
+        }
+    }
+    while tasks.join_next().await.is_some() {}
+    Ok(())
+}
+
+async fn monitor_one_peer(
+    local: NodeIdentity,
+    peer_addr: SocketAddr,
+    peer_id: NodeId,
+    config: HeartbeatMonitorConfig,
+    mut shutdown: watch::Receiver<bool>,
+    update_tx: mpsc::UnboundedSender<(NodeId, FailureState)>,
+) -> io::Result<()> {
     let expected_peer = NodeIdentity {
         cluster_id: local.cluster_id,
         node_id: peer_id,
@@ -150,18 +244,11 @@ pub async fn monitor_peer_heartbeat(
             }
             _ = interval.tick() => {
                 let now = std::time::Instant::now();
-                if let Ok(identity) = probe_peer_once(
-                    peer_addr,
-                    local,
-                    peer_id,
-                    probe_timeout,
-                ).await {
+                if let Ok(identity) = probe_peer_once(peer_addr, local, peer_id, probe_timeout).await {
                     let _ = detector.observe(identity, now);
                 }
-                state.store(
-                    failure_state_value(detector.state_at(std::time::Instant::now())),
-                    Ordering::Relaxed,
-                );
+                let peer_state = detector.state_at(std::time::Instant::now());
+                let _ = update_tx.send((peer_id, peer_state));
             }
         }
     }
@@ -585,18 +672,20 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        monitor_peer_heartbeat, probe_peer_once, serve_heartbeat, serve_with_metrics_and_limits,
-        write_response, HeartbeatMonitorConfig, ServerLimits,
+        monitor_peer_heartbeat, monitor_peer_heartbeats, probe_peer_once, serve_heartbeat,
+        serve_with_metrics_and_limits, write_response, HeartbeatMembershipUpdate,
+        HeartbeatMonitorConfig, ServerLimits,
     };
     use crate::{
         cmd::Dispatcher,
         protocol::{Decoder, Frame},
-        replication::{NodeId, NodeIdentity},
+        replication::{FailureState, NodeId, NodeIdentity},
         storage::ShardedDb,
         CommandExecution, CommandExecutor,
     };
     use bytes::{Bytes, BytesMut};
     use std::{
+        collections::HashMap,
         io,
         pin::Pin,
         sync::{
@@ -1399,6 +1488,115 @@ mod tests {
         .unwrap();
 
         monitor_shutdown_tx.send(true).unwrap();
+        timeout(Duration::from_secs(1), monitor_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn heartbeat_monitors_isolate_peer_failure_and_recover() {
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address_a = listener_a.local_addr().unwrap();
+        let address_b = listener_b.local_addr().unwrap();
+        let peer_a = heartbeat_identity(10, 2);
+        let peer_b = heartbeat_identity(10, 3);
+        let local = heartbeat_identity(10, 1);
+        let (shutdown_a_tx, shutdown_a_rx) = watch::channel(false);
+        let (shutdown_b_tx, shutdown_b_rx) = watch::channel(false);
+        let task_a = tokio::spawn(serve_heartbeat(listener_a, peer_a, shutdown_a_rx));
+        let task_b = tokio::spawn(serve_heartbeat(listener_b, peer_b, shutdown_b_rx));
+        let aggregate = Arc::new(AtomicU8::new(1));
+        let updates = Arc::new(Mutex::new(HashMap::new()));
+        let callback_updates = Arc::clone(&updates);
+        let callback: HeartbeatMembershipUpdate = Arc::new(move |node_id, state| {
+            callback_updates.lock().unwrap().insert(node_id, state);
+        });
+        let (monitor_shutdown_tx, monitor_shutdown_rx) = watch::channel(false);
+        let monitor_task = tokio::spawn(monitor_peer_heartbeats(
+            local,
+            vec![(address_a, peer_a.node_id), (address_b, peer_b.node_id)],
+            Arc::clone(&aggregate),
+            HeartbeatMonitorConfig {
+                interval: Duration::from_millis(10),
+                suspect_after: Duration::from_millis(20),
+                down_after: Duration::from_millis(60),
+            },
+            monitor_shutdown_rx,
+            Some(callback),
+        ));
+
+        timeout(Duration::from_secs(1), async {
+            loop {
+                let updates = updates.lock().unwrap();
+                if updates.get(&peer_a.node_id) == Some(&FailureState::Alive)
+                    && updates.get(&peer_b.node_id) == Some(&FailureState::Alive)
+                {
+                    break;
+                }
+                drop(updates);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(aggregate.load(Ordering::Relaxed), 0);
+
+        shutdown_b_tx.send(true).unwrap();
+        timeout(Duration::from_secs(1), task_b)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        timeout(Duration::from_secs(1), async {
+            loop {
+                let updates = updates.lock().unwrap();
+                if updates.get(&peer_b.node_id) == Some(&FailureState::Down)
+                    && updates.get(&peer_a.node_id) == Some(&FailureState::Alive)
+                {
+                    break;
+                }
+                drop(updates);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(aggregate.load(Ordering::Relaxed), 2);
+
+        let listener_b = TcpListener::bind(address_b).await.unwrap();
+        let (restart_b_tx, restart_b_rx) = watch::channel(false);
+        let restart_b_task = tokio::spawn(serve_heartbeat(listener_b, peer_b, restart_b_rx));
+        timeout(Duration::from_secs(1), async {
+            loop {
+                let updates = updates.lock().unwrap();
+                if updates.get(&peer_b.node_id) == Some(&FailureState::Alive) {
+                    break;
+                }
+                drop(updates);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(aggregate.load(Ordering::Relaxed), 0);
+
+        shutdown_a_tx.send(true).unwrap();
+        restart_b_tx.send(true).unwrap();
+        monitor_shutdown_tx.send(true).unwrap();
+        timeout(Duration::from_secs(1), task_a)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(1), restart_b_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         timeout(Duration::from_secs(1), monitor_task)
             .await
             .unwrap()
