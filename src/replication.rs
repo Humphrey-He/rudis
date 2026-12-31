@@ -8,6 +8,9 @@ use thiserror::Error;
 pub const HEARTBEAT_WIRE_LEN: usize = 49;
 const HEARTBEAT_MAGIC: &[u8; 8] = b"RUDIS-HB";
 const HEARTBEAT_VERSION: u8 = 1;
+pub const REPLICATION_POSITION_WIRE_LEN: usize = 66;
+const REPLICATION_POSITION_MAGIC: &[u8; 8] = b"RUDIS-RP";
+const REPLICATION_POSITION_VERSION: u8 = 1;
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct NodeId([u8; 16]);
@@ -107,6 +110,115 @@ impl HeartbeatMessage {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReplicationPositionMessage {
+    identity: NodeIdentity,
+    position: Option<LogPosition>,
+}
+
+impl ReplicationPositionMessage {
+    pub fn new(
+        identity: NodeIdentity,
+        position: Option<LogPosition>,
+    ) -> Result<Self, ReplicationError> {
+        identity.validate()?;
+        if let Some(position) = position {
+            validate_log_position(position)?;
+        }
+        Ok(Self { identity, position })
+    }
+
+    pub const fn identity(self) -> NodeIdentity {
+        self.identity
+    }
+
+    pub const fn position(self) -> Option<LogPosition> {
+        self.position
+    }
+
+    pub fn encode(self) -> [u8; REPLICATION_POSITION_WIRE_LEN] {
+        let mut bytes = [0_u8; REPLICATION_POSITION_WIRE_LEN];
+        bytes[..REPLICATION_POSITION_MAGIC.len()].copy_from_slice(REPLICATION_POSITION_MAGIC);
+        bytes[REPLICATION_POSITION_MAGIC.len()] = REPLICATION_POSITION_VERSION;
+        let cluster_start = REPLICATION_POSITION_MAGIC.len() + 1;
+        let node_start = cluster_start + 16;
+        let incarnation_start = node_start + 16;
+        let presence_offset = incarnation_start + 8;
+        let term_offset = presence_offset + 1;
+        let index_offset = term_offset + 8;
+        bytes[cluster_start..node_start].copy_from_slice(&self.identity.cluster_id.as_bytes());
+        bytes[node_start..incarnation_start].copy_from_slice(&self.identity.node_id.as_bytes());
+        bytes[incarnation_start..presence_offset]
+            .copy_from_slice(&self.identity.incarnation.to_be_bytes());
+        if let Some(position) = self.position {
+            bytes[presence_offset] = 1;
+            bytes[term_offset..index_offset].copy_from_slice(&position.term.to_be_bytes());
+            bytes[index_offset..].copy_from_slice(&position.index.to_be_bytes());
+        }
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ReplicationError> {
+        if bytes.len() != REPLICATION_POSITION_WIRE_LEN {
+            return Err(ReplicationError::InvalidReplicationPositionLength {
+                expected: REPLICATION_POSITION_WIRE_LEN,
+                actual: bytes.len(),
+            });
+        }
+        if &bytes[..REPLICATION_POSITION_MAGIC.len()] != REPLICATION_POSITION_MAGIC {
+            return Err(ReplicationError::InvalidReplicationPositionMagic);
+        }
+        if bytes[REPLICATION_POSITION_MAGIC.len()] != REPLICATION_POSITION_VERSION {
+            return Err(ReplicationError::UnsupportedReplicationPositionVersion {
+                version: bytes[REPLICATION_POSITION_MAGIC.len()],
+            });
+        }
+        let cluster_start = REPLICATION_POSITION_MAGIC.len() + 1;
+        let node_start = cluster_start + 16;
+        let incarnation_start = node_start + 16;
+        let presence_offset = incarnation_start + 8;
+        let term_offset = presence_offset + 1;
+        let index_offset = term_offset + 8;
+        let mut cluster_id = [0_u8; 16];
+        let mut node_id = [0_u8; 16];
+        cluster_id.copy_from_slice(&bytes[cluster_start..node_start]);
+        node_id.copy_from_slice(&bytes[node_start..incarnation_start]);
+        let mut incarnation = [0_u8; 8];
+        incarnation.copy_from_slice(&bytes[incarnation_start..presence_offset]);
+        let position = match bytes[presence_offset] {
+            0 => {
+                if bytes[term_offset..].iter().any(|byte| *byte != 0) {
+                    return Err(ReplicationError::InvalidReplicationPositionPresence);
+                }
+                None
+            }
+            1 => {
+                let mut term = [0_u8; 8];
+                let mut index = [0_u8; 8];
+                term.copy_from_slice(&bytes[term_offset..index_offset]);
+                index.copy_from_slice(&bytes[index_offset..]);
+                Some(LogPosition::new(
+                    u64::from_be_bytes(term),
+                    u64::from_be_bytes(index),
+                ))
+            }
+            presence => {
+                return Err(ReplicationError::InvalidReplicationPositionPresenceValue {
+                    value: presence,
+                });
+            }
+        };
+        Self::new(
+            NodeIdentity {
+                cluster_id: NodeId::from_bytes(cluster_id),
+                node_id: NodeId::from_bytes(node_id),
+                incarnation: u64::from_be_bytes(incarnation),
+            },
+            position,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LogPosition {
     pub term: u64,
     pub index: u64,
@@ -116,6 +228,13 @@ impl LogPosition {
     pub const fn new(term: u64, index: u64) -> Self {
         Self { term, index }
     }
+}
+
+fn validate_log_position(position: LogPosition) -> Result<(), ReplicationError> {
+    if position.term == 0 || position.index == 0 {
+        return Err(ReplicationError::InvalidLogPosition);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -237,6 +356,42 @@ impl ReplicationLog {
 
     pub fn last_position(&self) -> Option<LogPosition> {
         self.entries.last().map(|entry| entry.position)
+    }
+
+    pub const fn leader_id(&self) -> Option<NodeId> {
+        self.leader_id
+    }
+
+    pub fn promote(&mut self, leader_id: NodeId, term: u64) -> Result<(), ReplicationError> {
+        if leader_id.is_zero() {
+            return Err(ReplicationError::InvalidIdentity);
+        }
+        if term == 0 {
+            return Err(ReplicationError::InvalidLogPosition);
+        }
+        if let Some(last) = self.last_position() {
+            if term <= last.term {
+                return Err(ReplicationError::TermRegression);
+            }
+        }
+        self.leader_id = Some(leader_id);
+        Ok(())
+    }
+
+    pub fn suffix_from(&self, from_index: u64) -> Result<&[ReplicationLogEntry], ReplicationError> {
+        let last_index = self.last_position().map_or(0, |position| position.index);
+        let next_index = last_index
+            .checked_add(1)
+            .ok_or(ReplicationError::InvalidLogPosition)?;
+        if from_index == 0 || from_index > next_index {
+            return Err(ReplicationError::LogGap {
+                expected: next_index,
+                actual: from_index,
+            });
+        }
+        let offset = usize::try_from(from_index - 1)
+            .map_err(|_| ReplicationError::InvalidLogPosition)?;
+        Ok(&self.entries[offset..])
     }
 
     pub fn commit_index(&self) -> u64 {
@@ -696,6 +851,131 @@ impl RecoveryPlan {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReplicationHandoff {
+    local: NodeIdentity,
+    candidate: NodeIdentity,
+    plan: RecoveryPlan,
+}
+
+impl ReplicationHandoff {
+    pub fn prepare(
+        protocol: RecoveryProtocol,
+        local: NodeIdentity,
+        local_last: Option<LogPosition>,
+        candidate: PeerMember,
+    ) -> Result<Self, ReplicationError> {
+        let plan = protocol.plan_with_peer_member(local, local_last, candidate)?;
+        match plan.decision {
+            RecoveryDecision::Reject(reason) => {
+                return Err(ReplicationError::HandoffRejected { reason });
+            }
+            RecoveryDecision::Noop | RecoveryDecision::ApplySuffix { .. } => {}
+        }
+        if candidate.state != FailureState::Alive {
+            return Err(ReplicationError::HandoffRejected {
+                reason: RecoveryRejectReason::PeerUnavailable,
+            });
+        }
+        Ok(Self {
+            local,
+            candidate: candidate.identity,
+            plan,
+        })
+    }
+
+    pub const fn candidate(&self) -> NodeIdentity {
+        self.candidate
+    }
+
+    pub const fn plan(&self) -> RecoveryPlan {
+        self.plan
+    }
+
+    pub fn complete_takeover(
+        &self,
+        target: &mut ReplicationLog,
+        new_term: u64,
+    ) -> Result<LogPosition, ReplicationError> {
+        let expected_index = match self.plan.decision {
+            RecoveryDecision::Noop => target.last_position().map_or(0, |position| position.index),
+            RecoveryDecision::ApplySuffix { to_index, .. } => to_index,
+            RecoveryDecision::Reject(reason) => {
+                return Err(ReplicationError::HandoffRejected { reason });
+            }
+        };
+        let actual_index = target.last_position().map_or(0, |position| position.index);
+        if actual_index != expected_index {
+            return Err(ReplicationError::HandoffLogPositionMismatch {
+                expected: expected_index,
+                actual: actual_index,
+            });
+        }
+        target.promote(self.local.node_id, new_term)?;
+        Ok(LogPosition::new(new_term, actual_index))
+    }
+
+    pub fn apply_suffix(
+        &self,
+        target: &mut ReplicationLog,
+        entries: &[ReplicationLogEntry],
+    ) -> Result<Option<LogPosition>, ReplicationError> {
+        match self.plan.decision {
+            RecoveryDecision::Noop => {
+                if entries.is_empty() {
+                    return Ok(target.last_position());
+                }
+                return Err(ReplicationError::HandoffUnexpectedEntries);
+            }
+            RecoveryDecision::ApplySuffix { from_index, to_index } => {
+                let expected_count = to_index
+                    .checked_sub(from_index)
+                    .and_then(|count| count.checked_add(1))
+                    .ok_or(ReplicationError::InvalidLogPosition)?;
+                let actual_count = u64::try_from(entries.len())
+                    .map_err(|_| ReplicationError::InvalidLogPosition)?;
+                if actual_count != expected_count {
+                    return Err(ReplicationError::HandoffEntryCount {
+                        expected: expected_count,
+                        actual: actual_count,
+                    });
+                }
+                let expected_previous = from_index.checked_sub(1).unwrap_or(0);
+                let actual_previous = target.last_position().map_or(0, |position| position.index);
+                if actual_previous != expected_previous {
+                    return Err(ReplicationError::HandoffLogPositionMismatch {
+                        expected: expected_previous,
+                        actual: actual_previous,
+                    });
+                }
+                let mut staged = target.clone();
+                for (offset, entry) in entries.iter().enumerate() {
+                    let offset = u64::try_from(offset)
+                        .map_err(|_| ReplicationError::InvalidLogPosition)?;
+                    let expected_index = from_index
+                        .checked_add(offset)
+                        .ok_or(ReplicationError::InvalidLogPosition)?;
+                    if entry.position.index != expected_index {
+                        return Err(ReplicationError::LogGap {
+                            expected: expected_index,
+                            actual: entry.position.index,
+                        });
+                    }
+                    if entry.leader_id != self.candidate.node_id {
+                        return Err(ReplicationError::LeaderMismatch);
+                    }
+                    staged.append(entry.clone())?;
+                }
+                staged.commit_to(to_index)?;
+                staged.apply_to(to_index)?;
+                *target = staged;
+                Ok(target.last_position())
+            }
+            RecoveryDecision::Reject(reason) => Err(ReplicationError::HandoffRejected { reason }),
+        }
+    }
+}
+
 #[derive(Debug, Error, Eq, PartialEq)]
 pub enum ReplicationError {
     #[error("cluster and node identities must be non-zero")]
@@ -738,6 +1018,24 @@ pub enum ReplicationError {
     PeerNotFound,
     #[error("peer membership capacity {capacity} exceeded")]
     MembershipCapacityExceeded { capacity: usize },
+    #[error("replication handoff rejected: {reason:?}")]
+    HandoffRejected { reason: RecoveryRejectReason },
+    #[error("replication handoff expected {expected} entries, got {actual}")]
+    HandoffEntryCount { expected: u64, actual: u64 },
+    #[error("replication handoff expected previous index {expected}, got {actual}")]
+    HandoffLogPositionMismatch { expected: u64, actual: u64 },
+    #[error("replication handoff received entries for a no-op plan")]
+    HandoffUnexpectedEntries,
+    #[error("replication position frame length must be {expected} bytes, got {actual}")]
+    InvalidReplicationPositionLength { expected: usize, actual: usize },
+    #[error("replication position frame magic is invalid")]
+    InvalidReplicationPositionMagic,
+    #[error("replication position frame version {version} is unsupported")]
+    UnsupportedReplicationPositionVersion { version: u8 },
+    #[error("replication position frame position presence is invalid")]
+    InvalidReplicationPositionPresence,
+    #[error("replication position frame presence value {value} is invalid")]
+    InvalidReplicationPositionPresenceValue { value: u8 },
 }
 
 fn checksum(position: LogPosition, leader_id: NodeId, kind: LogEntryKind, payload: &[u8]) -> u64 {
@@ -855,6 +1153,195 @@ mod tests {
                 to_index: 8
             }
         );
+    }
+
+    #[test]
+    fn replication_position_wire_round_trips_and_rejects_corruption() {
+        let message = ReplicationPositionMessage::new(
+            identity(3),
+            Some(LogPosition::new(4, 9)),
+        )
+        .unwrap();
+        let encoded = message.encode();
+        assert_eq!(encoded.len(), REPLICATION_POSITION_WIRE_LEN);
+        assert_eq!(ReplicationPositionMessage::decode(&encoded), Ok(message));
+
+        let empty = ReplicationPositionMessage::new(identity(3), None).unwrap();
+        let empty_encoded = empty.encode();
+        assert_eq!(
+            ReplicationPositionMessage::decode(&empty_encoded),
+            Ok(empty)
+        );
+
+        assert_eq!(
+            ReplicationPositionMessage::decode(&encoded[..encoded.len() - 1]),
+            Err(ReplicationError::InvalidReplicationPositionLength {
+                expected: REPLICATION_POSITION_WIRE_LEN,
+                actual: REPLICATION_POSITION_WIRE_LEN - 1,
+            })
+        );
+        let mut bad_magic = encoded;
+        bad_magic[0] ^= 1;
+        assert_eq!(
+            ReplicationPositionMessage::decode(&bad_magic),
+            Err(ReplicationError::InvalidReplicationPositionMagic)
+        );
+        let mut bad_presence = encoded;
+        bad_presence[49] = 2;
+        assert_eq!(
+            ReplicationPositionMessage::decode(&bad_presence),
+            Err(ReplicationError::InvalidReplicationPositionPresenceValue { value: 2 })
+        );
+    }
+
+    #[test]
+    fn replication_handoff_applies_verified_suffix() {
+        let local = identity(2);
+        let candidate = PeerMember::new(
+            identity(3),
+            FailureState::Alive,
+            Some(LogPosition::new(2, 8)),
+        )
+        .unwrap();
+        let mut target = ReplicationLog::for_leader(candidate.identity.node_id);
+        for index in 1..=4 {
+            target
+                .append(ReplicationLogEntry::new(
+                    LogPosition::new(2, index),
+                    candidate.identity.node_id,
+                    LogEntryKind::Command,
+                    Bytes::from(format!("SET k{index} {index}")),
+                ))
+                .unwrap();
+        }
+        let handoff = ReplicationHandoff::prepare(
+            RecoveryProtocol::new(8, Duration::from_secs(30)),
+            local,
+            target.last_position(),
+            candidate,
+        )
+        .unwrap();
+        assert_eq!(
+            handoff.plan().decision,
+            RecoveryDecision::ApplySuffix {
+                from_index: 5,
+                to_index: 8,
+            }
+        );
+        let entries = (5..=8)
+            .map(|index| {
+                ReplicationLogEntry::new(
+                    LogPosition::new(2, index),
+                    candidate.identity.node_id,
+                    LogEntryKind::Command,
+                    Bytes::from(format!("SET k{index} {index}")),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            handoff.apply_suffix(&mut target, &entries),
+            Ok(Some(LogPosition::new(2, 8)))
+        );
+        assert_eq!(target.commit_index(), 8);
+        assert_eq!(target.applied_index(), 8);
+        assert_eq!(target.suffix_from(5).unwrap().len(), 4);
+        assert_eq!(
+            handoff.complete_takeover(&mut target, 3),
+            Ok(LogPosition::new(3, 8))
+        );
+        assert_eq!(target.leader_id(), Some(local.node_id));
+        target
+            .append(ReplicationLogEntry::new(
+                LogPosition::new(3, 9),
+                local.node_id,
+                LogEntryKind::Command,
+                Bytes::from_static(b"SET promoted 1"),
+            ))
+            .unwrap();
+        assert_eq!(target.last_position(), Some(LogPosition::new(3, 9)));
+    }
+
+    #[test]
+    fn replication_handoff_rejects_unavailable_integrity_and_replay() {
+        let local = identity(2);
+        let protocol = RecoveryProtocol::new(8, Duration::from_secs(30));
+        let down = PeerMember::new(
+            identity(3),
+            FailureState::Down,
+            Some(LogPosition::new(2, 8)),
+        )
+        .unwrap();
+        assert_eq!(
+            ReplicationHandoff::prepare(protocol, local, Some(LogPosition::new(2, 4)), down),
+            Err(ReplicationError::HandoffRejected {
+                reason: RecoveryRejectReason::PeerUnavailable,
+            })
+        );
+
+        let mismatch = PeerMember::new(
+            NodeIdentity {
+                cluster_id: node(9),
+                node_id: node(3),
+                incarnation: 1,
+            },
+            FailureState::Alive,
+            Some(LogPosition::new(2, 8)),
+        )
+        .unwrap();
+        assert_eq!(
+            ReplicationHandoff::prepare(protocol, local, Some(LogPosition::new(2, 4)), mismatch),
+            Err(ReplicationError::HandoffRejected {
+                reason: RecoveryRejectReason::ClusterMismatch,
+            })
+        );
+
+        let diverged = PeerMember::new(
+            identity(3),
+            FailureState::Alive,
+            Some(LogPosition::new(1, 8)),
+        )
+        .unwrap();
+        assert_eq!(
+            ReplicationHandoff::prepare(protocol, local, Some(LogPosition::new(2, 4)), diverged),
+            Err(ReplicationError::HandoffRejected {
+                reason: RecoveryRejectReason::LogDiverged,
+            })
+        );
+
+        let candidate = PeerMember::new(
+            identity(3),
+            FailureState::Alive,
+            Some(LogPosition::new(2, 5)),
+        )
+        .unwrap();
+        let mut target = ReplicationLog::for_leader(candidate.identity.node_id);
+        target
+            .append(ReplicationLogEntry::new(
+                LogPosition::new(2, 1),
+                candidate.identity.node_id,
+                LogEntryKind::Command,
+                Bytes::from_static(b"SET a 1"),
+            ))
+            .unwrap();
+        let handoff = ReplicationHandoff::prepare(
+            protocol,
+            local,
+            target.last_position(),
+            candidate,
+        )
+        .unwrap();
+        let mut bad = ReplicationLogEntry::new(
+            LogPosition::new(2, 2),
+            candidate.identity.node_id,
+            LogEntryKind::Command,
+            Bytes::from_static(b"SET b 2"),
+        );
+        bad.checksum ^= 1;
+        assert_eq!(
+            handoff.apply_suffix(&mut target, &[bad]),
+            Err(ReplicationError::ChecksumMismatch { index: 2 })
+        );
+        assert_eq!(target.last_position(), Some(LogPosition::new(2, 1)));
     }
 
     #[test]
