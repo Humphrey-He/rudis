@@ -481,8 +481,12 @@ async fn handle_replication_handoff_connection(
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "handoff entry count overflow"))?;
     stream.write_all(&count.to_be_bytes()).await?;
     for entry in entries {
-        let payload_len = u32::try_from(entry.payload.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "handoff payload length overflow"))?;
+        let payload_len = u32::try_from(entry.payload.len()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "handoff payload length overflow",
+            )
+        })?;
         let mut fixed = [0_u8; HANDOFF_ENTRY_HEADER_LEN];
         fixed[..8].copy_from_slice(&entry.position.term.to_be_bytes());
         fixed[8..16].copy_from_slice(&entry.position.index.to_be_bytes());
@@ -1061,11 +1065,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        monitor_peer_heartbeat, monitor_peer_heartbeats, probe_peer_once, serve_heartbeat,
-        probe_replication_position_at, probe_replication_position_once,
-        probe_replication_handoff, serve_replication_handoff, serve_replication_position,
-        serve_with_metrics_and_limits, write_response,
-        HeartbeatMembershipUpdate, HeartbeatMonitorConfig, RwLock, ServerLimits,
+        monitor_peer_heartbeat, monitor_peer_heartbeats, probe_peer_once,
+        probe_replication_handoff, probe_replication_position_at, probe_replication_position_once,
+        serve_heartbeat, serve_replication_handoff, serve_replication_position,
+        serve_with_metrics_and_limits, write_response, HeartbeatMembershipUpdate,
+        HeartbeatMonitorConfig, RwLock, ServerLimits,
     };
     use crate::{
         cmd::Dispatcher,
@@ -1876,16 +1880,14 @@ mod tests {
             shutdown_rx,
         ));
 
-        assert!(
-            probe_replication_position_once(
-                address,
-                client_identity,
-                server_identity.node_id,
-                Duration::from_secs(1),
-            )
-            .await
-            .is_err()
-        );
+        assert!(probe_replication_position_once(
+            address,
+            client_identity,
+            server_identity.node_id,
+            Duration::from_secs(1),
+        )
+        .await
+        .is_err());
         assert_eq!(
             probe_replication_position_once(
                 address,
