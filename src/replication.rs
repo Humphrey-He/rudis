@@ -1349,7 +1349,7 @@ mod tests {
         let candidate = PeerMember::new(
             identity(3),
             FailureState::Alive,
-            Some(LogPosition::new(2, 5)),
+            Some(LogPosition::new(2, 2)),
         )
         .unwrap();
         let mut target = ReplicationLog::for_leader(candidate.identity.node_id);
