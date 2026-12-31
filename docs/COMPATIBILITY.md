@@ -59,7 +59,7 @@ INFO 不冒充完整 Redis 的 memory/stats/replication 等信息集。管理观
 
 Rudis provides an optional dedicated TCP heartbeat channel for one configured peer. `--heartbeat-listen <socket-addr>` binds the response listener, and `--heartbeat-peer <node-id>@<socket-addr>` enables outbound probes. `--heartbeat-interval-ms` defaults to 1000 milliseconds. Heartbeat frames carry the cluster ID, node ID, and incarnation and are validated before a response is accepted.
 
-The heartbeat channel uses a separate port from the RESP2 listener and does not add work to Redis command execution. `failure_state_scope` reports `peer` for configured peer monitoring and `local_runtime` for the default local liveness loop. Current peer monitoring covers one configured peer per process. R5 recovery uses the same identity and incarnation model, while Redis REPLICAOF/PSYNC and Cluster wire compatibility remain outside this document's command contract.
+The heartbeat channel uses a separate port from the RESP2 listener and does not add work to Redis command execution. `failure_state_scope` reports `peer` for configured peer monitoring and `local_runtime` for the default local liveness loop. Current peer monitoring covers one configured peer per process. `RecoveryProtocol::plan_with_peer_state` rejects a `Down` peer with `PeerUnavailable` and clears the planned RPO. `Alive` and `Suspect` preserve the existing recovery plan, while cluster and log divergence checks retain priority. R5 recovery uses the same identity and incarnation model, while Redis REPLICAOF/PSYNC and Cluster wire compatibility remain outside this document's command contract.
 
 ## String
 
