@@ -17,7 +17,7 @@ use rudis::{
     cmd::{Dispatcher, ReplicationLogHandle},
     metrics::MetricsRegistry,
     persistence::{self, AofWriter, AppendFsync},
-    protocol::{Frame, Parser},
+    protocol::{Frame, Parser as RespParser},
     replication::{
         FailoverDecision, FailureDetector, FailureState, LogPosition, NodeId, NodeIdentity,
         PeerMember, PeerMembership, RecoveryProtocol, ReplicationHandoff, ReplicationLog,
@@ -861,7 +861,7 @@ async fn run_replication_handoff_loop(
                         break;
                     }
                     let mut payload = BytesMut::from(entry.payload.as_ref());
-                    let frame = match Parser::parse(&mut payload) {
+                    let frame = match RespParser::parse(&mut payload) {
                         Ok(Some(frame)) if payload.is_empty() => frame,
                         Ok(Some(_)) => {
                             replay_failed = Some("R5 handoff command contains trailing RESP bytes".to_owned());
