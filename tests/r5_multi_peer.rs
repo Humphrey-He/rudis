@@ -1,6 +1,6 @@
 use rudis::replication::{
-    FailoverDecision, FailureState, LogPosition, NodeId, NodeIdentity, PeerMember,
-    PeerMembership, RecoveryDecision, RecoveryProtocol, RecoveryRejectReason,
+    FailoverDecision, FailureState, LogPosition, NodeId, NodeIdentity, PeerMember, PeerMembership,
+    RecoveryDecision, RecoveryProtocol, RecoveryRejectReason,
 };
 use std::time::Duration;
 
@@ -17,12 +17,8 @@ fn identity(seed: u8) -> NodeIdentity {
 }
 
 fn member(seed: u8, state: FailureState, term: u64, index: u64) -> PeerMember {
-    PeerMember::new(
-        identity(seed),
-        state,
-        Some(LogPosition::new(term, index)),
-    )
-    .expect("valid peer member")
+    PeerMember::new(identity(seed), state, Some(LogPosition::new(term, index)))
+        .expect("valid peer member")
 }
 
 #[test]
