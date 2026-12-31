@@ -427,8 +427,7 @@ impl PeerMembership {
         self.members
             .iter()
             .filter(|member| {
-                member.state == FailureState::Alive
-                    && member.identity.node_id != current_leader
+                member.state == FailureState::Alive && member.identity.node_id != current_leader
             })
             .min_by(|left, right| compare_failover_candidates(left, right))
             .copied()
@@ -594,13 +593,7 @@ impl RecoveryProtocol {
         local_last: Option<LogPosition>,
         peer: PeerMember,
     ) -> Result<RecoveryPlan, ReplicationError> {
-        self.plan_with_peer_state(
-            local,
-            peer.identity,
-            local_last,
-            peer.last_log,
-            peer.state,
-        )
+        self.plan_with_peer_state(local, peer.identity, local_last, peer.last_log, peer.state)
     }
 }
 
@@ -874,7 +867,10 @@ mod tests {
         )
         .unwrap();
         membership.add(peer).unwrap();
-        assert_eq!(membership.add(peer), Err(ReplicationError::PeerAlreadyKnown));
+        assert_eq!(
+            membership.add(peer),
+            Err(ReplicationError::PeerAlreadyKnown)
+        );
         membership
             .update_state(node(3), FailureState::Suspect, Some(LogPosition::new(2, 5)))
             .unwrap();
@@ -945,7 +941,11 @@ mod tests {
             .update_state(node(3), FailureState::Down, Some(LogPosition::new(4, 10)))
             .unwrap();
         membership
-            .update_state(node(4), FailureState::Suspect, Some(LogPosition::new(4, 10)))
+            .update_state(
+                node(4),
+                FailureState::Suspect,
+                Some(LogPosition::new(4, 10)),
+            )
             .unwrap();
         assert_eq!(
             membership.select_failover_candidate(node(2)),
