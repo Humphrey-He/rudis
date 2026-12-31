@@ -10,6 +10,7 @@ use std::{
 };
 
 use clap::{Parser, ValueEnum};
+use parking_lot::Mutex;
 use rudis::{
     cmd::Dispatcher,
     metrics::MetricsRegistry,
@@ -22,7 +23,6 @@ use rudis::{
     server::ServerLimits,
     storage::ShardedDb,
 };
-use parking_lot::Mutex;
 use tokio::{net::TcpListener, sync::watch};
 
 #[derive(Debug, Parser)]
@@ -260,68 +260,69 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let failover_candidate = Arc::clone(&failover_candidate);
         let failed_leader = Arc::clone(&failed_leader);
         Some(tokio::spawn(async move {
-            let membership_update: server::HeartbeatMembershipUpdate = Arc::new(move |node_id, state| {
-                let mut membership_guard = membership.lock();
-                let Some(peer) = membership_guard.get(node_id) else {
-                    return;
-                };
-                if membership_guard
-                    .update_state(node_id, state, peer.last_log)
-                    .is_err()
-                {
-                    return;
-                }
-                let mut failed_leader_guard = failed_leader.lock();
-                match state {
-                    FailureState::Down => *failed_leader_guard = Some(node_id),
-                    FailureState::Alive if *failed_leader_guard == Some(node_id) => {
-                        *failed_leader_guard = None
+            let membership_update: server::HeartbeatMembershipUpdate =
+                Arc::new(move |node_id, state| {
+                    let mut membership_guard = membership.lock();
+                    let Some(peer) = membership_guard.get(node_id) else {
+                        return;
+                    };
+                    if membership_guard
+                        .update_state(node_id, state, peer.last_log)
+                        .is_err()
+                    {
+                        return;
                     }
-                    FailureState::Alive | FailureState::Suspect => {}
-                }
-                let failed_leader_id = *failed_leader_guard;
-                let decision = (*failed_leader_guard)
-                    .map_or(FailoverDecision::NoCandidate, |leader| {
-                        membership_guard.select_failover_candidate(leader)
-                    });
-                match decision {
-                    FailoverDecision::Candidate(candidate) => {
-                        let mut active_candidate = failover_candidate.lock();
-                        if *active_candidate != Some(candidate) {
-                            let plan = RecoveryProtocol::new(8, Duration::from_secs(30))
-                                .plan_with_peer_member(local, None, candidate);
-                            match plan {
-                                Ok(plan) => {
-                                    tracing::info!(
-                                        failed_leader = ?failed_leader_id,
-                                        candidate = ?candidate.identity.node_id,
-                                        recovery_decision = ?plan.decision,
-                                        "automatic R5 failover candidate selected"
-                                    );
-                                    *active_candidate = Some(candidate);
-                                }
-                                Err(error) => {
-                                    tracing::warn!(
-                                        error = %error,
-                                        "automatic R5 failover candidate rejected"
-                                    );
-                                    *active_candidate = None;
+                    let mut failed_leader_guard = failed_leader.lock();
+                    match state {
+                        FailureState::Down => *failed_leader_guard = Some(node_id),
+                        FailureState::Alive if *failed_leader_guard == Some(node_id) => {
+                            *failed_leader_guard = None
+                        }
+                        FailureState::Alive | FailureState::Suspect => {}
+                    }
+                    let failed_leader_id = *failed_leader_guard;
+                    let decision = (*failed_leader_guard).map_or(
+                        FailoverDecision::NoCandidate,
+                        |leader| membership_guard.select_failover_candidate(leader),
+                    );
+                    match decision {
+                        FailoverDecision::Candidate(candidate) => {
+                            let mut active_candidate = failover_candidate.lock();
+                            if *active_candidate != Some(candidate) {
+                                let plan = RecoveryProtocol::new(8, Duration::from_secs(30))
+                                    .plan_with_peer_member(local, None, candidate);
+                                match plan {
+                                    Ok(plan) => {
+                                        tracing::info!(
+                                            failed_leader = ?failed_leader_id,
+                                            candidate = ?candidate.identity.node_id,
+                                            recovery_decision = ?plan.decision,
+                                            "automatic R5 failover candidate selected"
+                                        );
+                                        *active_candidate = Some(candidate);
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(
+                                            error = %error,
+                                            "automatic R5 failover candidate rejected"
+                                        );
+                                        *active_candidate = None;
+                                    }
                                 }
                             }
                         }
-                    }
-                    FailoverDecision::NoCandidate => {
-                        let mut active_candidate = failover_candidate.lock();
-                        if active_candidate.is_some() {
-                            *active_candidate = None;
-                            tracing::info!(
-                                failed_leader = ?failed_leader_id,
-                                "automatic R5 failover candidate cleared"
-                            );
+                        FailoverDecision::NoCandidate => {
+                            let mut active_candidate = failover_candidate.lock();
+                            if active_candidate.is_some() {
+                                *active_candidate = None;
+                                tracing::info!(
+                                    failed_leader = ?failed_leader_id,
+                                    "automatic R5 failover candidate cleared"
+                                );
+                            }
                         }
                     }
-                }
-            });
+                });
             if let Err(error) = server::monitor_peer_heartbeats(
                 local,
                 peers,

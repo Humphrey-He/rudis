@@ -886,7 +886,10 @@ mod tests {
                 down: 0,
             }
         );
-        assert_eq!(membership.get(node(3)).unwrap().last_log, Some(LogPosition::new(2, 5)));
+        assert_eq!(
+            membership.get(node(3)).unwrap().last_log,
+            Some(LogPosition::new(2, 5))
+        );
         assert_eq!(membership.remove(node(3)).unwrap().identity, identity(3));
         assert!(membership.is_empty());
     }
