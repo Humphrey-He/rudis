@@ -1300,12 +1300,16 @@ impl Dispatcher {
     }
 
     fn record_replication(&self, request: &Frame, response: &Frame) {
-        let Some(replication_log) = self.replication_log.as_ref() else {
-            return;
-        };
         if !is_successful_mutation(request, response) {
             return;
         }
+        self.append_replication_record(request);
+    }
+
+    fn append_replication_record(&self, request: &Frame) {
+        let Some(replication_log) = self.replication_log.as_ref() else {
+            return;
+        };
         let mut payload = BytesMut::new();
         request.encode(&mut payload);
         let mut log = replication_log.lock();
@@ -3894,8 +3898,8 @@ impl Dispatcher {
                 response = error(&format!("MISCONF AOF write failed: {aof_error}"));
                 break;
             }
+            self.append_replication_record(&record);
         }
-        self.record_replication(&original, &response);
         self.record_execution(
             command.as_deref(),
             &response,
