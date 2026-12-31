@@ -923,9 +923,10 @@ impl ReplicationHandoff {
         match self.plan.decision {
             RecoveryDecision::Noop => {
                 if entries.is_empty() {
-                    return Ok(target.last_position());
+                    Ok(target.last_position())
+                } else {
+                    Err(ReplicationError::HandoffUnexpectedEntries)
                 }
-                return Err(ReplicationError::HandoffUnexpectedEntries);
             }
             RecoveryDecision::ApplySuffix {
                 from_index,
