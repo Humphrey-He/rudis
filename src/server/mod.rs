@@ -1530,13 +1530,14 @@ mod tests {
 
         timeout(Duration::from_secs(1), async {
             loop {
-                let updates = updates.lock().unwrap();
-                if updates.get(&peer_a.node_id) == Some(&FailureState::Alive)
-                    && updates.get(&peer_b.node_id) == Some(&FailureState::Alive)
-                {
+                let ready = {
+                    let updates = updates.lock().unwrap();
+                    updates.get(&peer_a.node_id) == Some(&FailureState::Alive)
+                        && updates.get(&peer_b.node_id) == Some(&FailureState::Alive)
+                };
+                if ready {
                     break;
                 }
-                drop(updates);
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -1553,13 +1554,14 @@ mod tests {
 
         timeout(Duration::from_secs(1), async {
             loop {
-                let updates = updates.lock().unwrap();
-                if updates.get(&peer_b.node_id) == Some(&FailureState::Down)
-                    && updates.get(&peer_a.node_id) == Some(&FailureState::Alive)
-                {
+                let ready = {
+                    let updates = updates.lock().unwrap();
+                    updates.get(&peer_b.node_id) == Some(&FailureState::Down)
+                        && updates.get(&peer_a.node_id) == Some(&FailureState::Alive)
+                };
+                if ready {
                     break;
                 }
-                drop(updates);
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -1572,11 +1574,13 @@ mod tests {
         let restart_b_task = tokio::spawn(serve_heartbeat(listener_b, peer_b, restart_b_rx));
         timeout(Duration::from_secs(1), async {
             loop {
-                let updates = updates.lock().unwrap();
-                if updates.get(&peer_b.node_id) == Some(&FailureState::Alive) {
+                let ready = {
+                    let updates = updates.lock().unwrap();
+                    updates.get(&peer_b.node_id) == Some(&FailureState::Alive)
+                };
+                if ready {
                     break;
                 }
-                drop(updates);
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
